@@ -17,6 +17,7 @@ import {
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ModalShell } from "./ModalShell";
 import { cn } from "../lib/cn";
 import { Button } from "./ui/Button";
 
@@ -103,17 +104,6 @@ export function OpenRouterProviderPinModal({
     void loadEndpoints(false);
   }, [open, modelId, initialRouting, loadEndpoints]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !saving) {
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, saving, onClose]);
-
   const pinnedLowerSet = useMemo(
     () => new Set(pinnedTags.map((t) => t.toLowerCase())),
     [pinnedTags],
@@ -151,8 +141,6 @@ export function OpenRouterProviderPinModal({
       return a.tag.localeCompare(b.tag);
     });
   }, [endpoints, filter, sortBy]);
-
-  if (!open) return null;
 
   const toggleTag = (tag: string) => {
     const lower = tag.toLowerCase();
@@ -207,18 +195,17 @@ export function OpenRouterProviderPinModal({
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-[2px] p-3 sm:p-4"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget && !saving) onClose();
-      }}
+    <ModalShell
+      open={open}
+      onClose={() => { if (!saving) onClose(); }}
+      ariaLabel="Pin Provider OpenRouter"
+      panelClassName="sm:max-w-2xl sm:max-h-[88vh] bg-agy-canvas border border-white/[0.08] shadow-[0_24px_64px_rgba(0,0,0,0.65)] flex flex-col overflow-hidden"
     >
-      <div className="w-full max-w-2xl max-h-[88vh] flex flex-col rounded-2xl bg-agy-canvas border border-white/[0.1] shadow-2xl overflow-hidden">
         {/* Header */}
         <div className="px-4 py-3 border-b border-white/[0.06] bg-agy-sidebar flex items-center justify-between gap-3">
           <div className="min-w-0">
             <div className="flex items-center gap-2">
-              <Pin className="w-4 h-4 text-agy-accent shrink-0" />
+              <Pin aria-hidden="true" className="w-4 h-4 text-agy-accent shrink-0" />
               <h3 className="text-sm font-semibold text-zinc-100 truncate">
                 Pin Provider OpenRouter
               </h3>
@@ -239,16 +226,16 @@ export function OpenRouterProviderPinModal({
             onClick={onClose}
             aria-label="Đóng"
           >
-            <X className="w-4 h-4" />
+            <X aria-hidden="true" className="w-4 h-4" />
           </Button>
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-4 space-y-3.5">
+        <div className="flex-1 overflow-y-auto overscroll-contain p-4 space-y-3.5">
           {/* Active pinned queue */}
           <div className="rounded-xl bg-agy-surface border border-white/[0.08] p-3 space-y-2.5">
             <div className="flex items-center justify-between gap-2 flex-wrap">
-              <span className="text-[11px] font-semibold text-zinc-200">
+              <span className="tabular-nums text-[11px] font-semibold text-zinc-200">
                 Thứ tự ưu tiên đã pin ({pinnedTags.length})
               </span>
               {pinnedTags.length > 0 && (
@@ -282,7 +269,7 @@ export function OpenRouterProviderPinModal({
                       aria-label={`Đưa ${tag} lên`}
                       className="p-0.5 rounded-full text-zinc-400 hover:text-zinc-100 disabled:opacity-30"
                     >
-                      <ArrowUp className="w-3 h-3" />
+                      <ArrowUp aria-hidden="true" className="w-3 h-3" />
                     </button>
                     <button
                       type="button"
@@ -291,7 +278,7 @@ export function OpenRouterProviderPinModal({
                       aria-label={`Đưa ${tag} xuống`}
                       className="p-0.5 rounded-full text-zinc-400 hover:text-zinc-100 disabled:opacity-30"
                     >
-                      <ArrowDown className="w-3 h-3" />
+                      <ArrowDown aria-hidden="true" className="w-3 h-3" />
                     </button>
                     <button
                       type="button"
@@ -299,7 +286,7 @@ export function OpenRouterProviderPinModal({
                       aria-label={`Bỏ pin ${tag}`}
                       className="p-0.5 rounded-full text-zinc-400 hover:text-rose-300"
                     >
-                      <X className="w-3 h-3" />
+                      <X aria-hidden="true" className="w-3 h-3" />
                     </button>
                   </div>
                 ))}
@@ -324,6 +311,9 @@ export function OpenRouterProviderPinModal({
             {/* Manual tag input */}
             <div className="flex items-center gap-1.5 pt-0.5">
               <input
+                aria-label="Tag provider thủ công"
+                spellCheck={false}
+                autoComplete="off"
                 type="text"
                 value={manualTag}
                 onChange={(e) => setManualTag(e.target.value)}
@@ -333,8 +323,8 @@ export function OpenRouterProviderPinModal({
                     handleAddManual();
                   }
                 }}
-                placeholder="Thêm tag thủ công (vd: fireworks/spot/flex, cloudflare)..."
-                className="flex-1 rounded-lg bg-agy-code border border-white/[0.08] px-2.5 py-1.5 text-[11px] font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-agy-accent/50"
+                placeholder="Thêm tag thủ công (vd: fireworks/spot/flex, cloudflare)…"
+                className="flex-1 rounded-lg bg-agy-code border border-white/[0.08] px-2.5 py-1.5 text-[11px] font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-agy-accent/50"
               />
               <Button
                 size="sm"
@@ -343,7 +333,7 @@ export function OpenRouterProviderPinModal({
                 onClick={handleAddManual}
                 className="gap-1 shrink-0"
               >
-                <Plus className="w-3.5 h-3.5" />
+                <Plus aria-hidden="true" className="w-3.5 h-3.5" />
                 <span>Thêm</span>
               </Button>
             </div>
@@ -353,7 +343,7 @@ export function OpenRouterProviderPinModal({
           <div className="space-y-2">
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <div className="flex items-center gap-1.5 flex-wrap">
-                <span className="text-[11px] font-semibold text-zinc-300">
+                <span className="tabular-nums text-[11px] font-semibold text-zinc-300">
                   Endpoint live từ OpenRouter ({endpoints.length})
                 </span>
                 <div className="inline-flex items-center rounded-full bg-agy-surface border border-white/[0.08] p-0.5">
@@ -367,9 +357,10 @@ export function OpenRouterProviderPinModal({
                     <button
                       key={key}
                       type="button"
+                      aria-pressed={sortBy === key}
                       onClick={() => setSortBy(key)}
                       className={cn(
-                        "px-2 py-0.5 rounded-full text-[10px] font-medium transition-colors",
+                        "px-2 py-0.5 rounded-full text-[10px] font-medium transition-colors duration-150",
                         sortBy === key
                           ? "bg-agy-elevated text-agy-accent"
                           : "text-zinc-400 hover:text-zinc-200",
@@ -388,19 +379,22 @@ export function OpenRouterProviderPinModal({
                 onClick={() => void loadEndpoints(true)}
                 className="gap-1.5 text-[11px]"
               >
-                <RefreshCw className={cn("w-3 h-3", loading && "animate-spin")} />
+                <RefreshCw aria-hidden="true" className={cn("w-3 h-3", loading && "animate-spin")} />
                 <span>Làm mới</span>
               </Button>
             </div>
 
             <div className="relative flex items-center">
-              <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-2.5 pointer-events-none" />
+              <Search aria-hidden="true" className="w-3.5 h-3.5 text-zinc-500 absolute left-2.5 pointer-events-none" />
               <input
+                aria-label="Lọc endpoint"
+                spellCheck={false}
+                autoComplete="off"
                 type="text"
                 value={filter}
                 onChange={(e) => setFilter(e.target.value)}
-                placeholder="Lọc theo tag, tên provider, quant (fp4/fp8)..."
-                className="w-full rounded-lg bg-agy-code border border-white/[0.08] pl-8 pr-3 py-1.5 text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-agy-accent/50"
+                placeholder="Lọc theo tag, tên provider, quant (fp4/fp8)…"
+                className="w-full rounded-lg bg-agy-code border border-white/[0.08] pl-8 pr-3 py-1.5 text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-agy-accent/50"
               />
             </div>
 
@@ -410,11 +404,11 @@ export function OpenRouterProviderPinModal({
               </div>
             )}
 
-            <div className="rounded-xl bg-agy-code/70 border border-white/[0.07] divide-y divide-white/[0.06] max-h-72 overflow-y-auto">
+            <div className="rounded-xl bg-agy-code/70 border border-white/[0.07] divide-y divide-white/[0.06] max-h-72 overflow-y-auto overscroll-contain">
               {loading && endpoints.length === 0 ? (
                 <div className="px-4 py-8 flex items-center justify-center gap-2 text-xs text-zinc-400">
-                  <Loader2 className="w-4 h-4 animate-spin text-agy-accent" />
-                  <span>Đang tải danh sách endpoint live từ OpenRouter...</span>
+                  <Loader2 aria-hidden="true" className="w-4 h-4 animate-spin text-agy-accent" />
+                  <span>Đang tải danh sách endpoint live từ OpenRouter…</span>
                 </div>
               ) : visibleEndpoints.length === 0 ? (
                 <div className="px-4 py-6 text-center text-[11px] text-zinc-500">
@@ -466,7 +460,7 @@ export function OpenRouterProviderPinModal({
                             </span>
                           )}
                         </div>
-                        <div className="flex items-center gap-2 flex-wrap font-mono text-[10.5px] text-zinc-400">
+                        <div className="tabular-nums flex items-center gap-2 flex-wrap font-mono text-[10.5px] text-zinc-400">
                           <span>
                             in <strong className="text-zinc-200">{formatUsdPerM(ep.inputPerMillion)}</strong>
                           </span>
@@ -492,13 +486,13 @@ export function OpenRouterProviderPinModal({
 
                       <div className="shrink-0">
                         {isPinned ? (
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-coastal-500 text-white text-[10px] font-semibold">
-                            <Check className="w-3 h-3" />
+                          <span className="tabular-nums inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-coastal-500 text-white text-[10px] font-semibold">
+                            <Check aria-hidden="true" className="w-3 h-3" />
                             <span>#{pinIndex + 1}</span>
                           </span>
                         ) : (
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-white/[0.1] text-zinc-400 text-[10px]">
-                            <Pin className="w-2.5 h-2.5" />
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-zinc-700 text-zinc-100 font-medium text-[10px]">
+                            <Pin aria-hidden="true" className="w-2.5 h-2.5" />
                             <span>Pin</span>
                           </span>
                         )}
@@ -514,7 +508,7 @@ export function OpenRouterProviderPinModal({
         {/* Footer */}
         <div className="px-4 py-3 border-t border-white/[0.06] bg-agy-sidebar flex items-center justify-between gap-2 flex-wrap">
           <div className="flex items-center gap-1.5 text-[10.5px] text-zinc-400">
-            <ShieldCheck className="w-3.5 h-3.5 text-agy-secondary shrink-0" />
+            <ShieldCheck aria-hidden="true" className="w-3.5 h-3.5 text-agy-secondary shrink-0" />
             <span>Áp dụng trực tiếp qua proxy khi gọi model này.</span>
           </div>
           <div className="flex items-center gap-1.5">
@@ -538,12 +532,11 @@ export function OpenRouterProviderPinModal({
               onClick={handleSaveClick}
               className="gap-1.5"
             >
-              {saving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              {saving && <Loader2 aria-hidden="true" className="w-3.5 h-3.5 animate-spin" />}
               <span>Lưu pin</span>
             </Button>
           </div>
         </div>
-      </div>
-    </div>
+    </ModalShell>
   );
 }

@@ -42,7 +42,7 @@ export function DefaultProviderLogo({
   className?: string;
 }) {
   if (adapterId === "muse") {
-    return <img src={museLogo} alt="" className={className} />;
+    return <img width={16} height={16} aria-hidden="true" src={museLogo} alt="" className={className} />;
   }
   if (adapterId === "codex-openai" || adapterId === "codex") {
     return (
@@ -61,7 +61,7 @@ export function DefaultProviderLogo({
     );
   }
   const src = adapterId === "agy-acp" ? antigravityLogo : claudeLogo;
-  return <img src={src} alt="" className={className} />;
+  return <img width={16} height={16} aria-hidden="true" src={src} alt="" className={className} />;
 }
 
 interface DefaultModelPickerProps {
@@ -139,8 +139,8 @@ export function DefaultModelPicker({
 
   const thinkingSelectClass =
     variant === "global"
-      ? "w-full appearance-none bg-agy-surface border border-white/[0.09] rounded-xl pl-3 pr-8 py-2.5 sm:py-2 text-xs text-zinc-100 focus:outline-none focus:border-amber-400/50"
-      : "w-full appearance-none bg-agy-canvas border border-white/[0.09] rounded-lg pl-2.5 pr-8 py-2 sm:py-1.5 text-xs text-zinc-100 focus:outline-none focus:border-amber-400/50";
+      ? "w-full appearance-none bg-agy-surface border border-white/[0.09] rounded-xl pl-3 pr-8 py-2.5 sm:py-2 text-xs text-zinc-100 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50"
+      : "w-full appearance-none bg-agy-canvas border border-white/[0.09] rounded-lg pl-2.5 pr-8 py-2 sm:py-1.5 text-xs text-zinc-100 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50";
 
   const handleModelChange = (raw: string) => {
     const { adapterId, modelId } = decodeOptionValue(raw);
@@ -159,7 +159,7 @@ export function DefaultModelPicker({
   return (
     <div className="space-y-2">
       <div className="flex items-center gap-1.5">
-        <div className={cn("relative flex-1 min-w-0 transition-colors", selectShellClass)}>
+        <div className={cn("relative flex-1 min-w-0 transition-colors focus-within:ring-2 focus-within:ring-agy-accent/40", selectShellClass)}>
           <span
             className={cn(
               "pointer-events-none absolute top-1/2 -translate-y-1/2 flex items-center",
@@ -220,7 +220,7 @@ export function DefaultModelPicker({
             aria-label="Sync models from all providers"
             className="shrink-0 h-9 w-9 sm:h-8 sm:w-8 rounded-xl bg-agy-surface border border-white/[0.09] text-zinc-400 hover:text-zinc-100 hover:border-white/[0.14] flex items-center justify-center transition-colors disabled:opacity-50"
           >
-            <RefreshCw className={cn("w-3.5 h-3.5", loadingProviders && "animate-spin")} />
+            <RefreshCw aria-hidden="true" className={cn("w-3.5 h-3.5", loadingProviders && "animate-spin")} />
           </button>
         )}
       </div>
@@ -228,13 +228,13 @@ export function DefaultModelPicker({
       {supportsThinking && (
         <div className="space-y-1">
           <div className="flex items-center justify-between gap-2">
-            <label className="text-[11px] font-medium text-zinc-400">
+            <span className="text-[11px] font-medium text-zinc-400">
               {value.adapterId === "agy-acp"
                 ? "Thinking Level"
                 : value.adapterId === "claude-code"
                   ? "Effort"
                   : "Reasoning Effort"}
-            </label>
+            </span>
             {selectedMeta?.defaultThinkingLevel && (
               <span className="text-[10px] font-mono text-zinc-500">
                 default:{" "}
@@ -282,8 +282,8 @@ export function DefaultModelPicker({
 
       {loadingProviders && catalog.codexOpenAi.length === 0 && catalog.agy.length === 0 && (
         <div className="flex items-center gap-1.5 text-[11px] text-zinc-500">
-          <Loader2 className="w-3 h-3 animate-spin shrink-0" />
-          <span>Đang tải danh sách model từ Codex & Antigravity...</span>
+          <Loader2 aria-hidden="true" className="w-3 h-3 animate-spin shrink-0" />
+          <span>Đang tải danh sách model từ Codex & Antigravity…</span>
         </div>
       )}
     </div>

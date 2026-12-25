@@ -57,7 +57,7 @@ export function AndroidAppSettingsTab({ onToast }: Props) {
       <div className="p-3.5 rounded-xl bg-agy-surface/75 border border-white/[0.07] space-y-3">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-xs font-medium text-zinc-200">
-            <Smartphone className="w-3.5 h-3.5 text-amber-400" />
+            <Smartphone aria-hidden="true" className="w-3.5 h-3.5 text-amber-400" />
             <span>Ứng dụng K Studio (Android APK)</span>
           </div>
           <Button
@@ -66,22 +66,22 @@ export function AndroidAppSettingsTab({ onToast }: Props) {
             disabled={loading || refreshing}
             onClick={() => void load(true)}
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? "animate-spin" : ""}`} />
+            <RefreshCw aria-hidden="true" className={`w-3.5 h-3.5 ${refreshing ? "animate-spin" : ""}`} />
             <span>Làm mới</span>
           </Button>
         </div>
 
         {loading && !info ? (
-          <p className="text-xs text-zinc-500">Đang kiểm tra bản phát hành mới nhất...</p>
+          <p role="status" className="text-xs text-zinc-500">Đang kiểm tra bản phát hành mới nhất…</p>
         ) : info?.available ? (
           <div className="space-y-3">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="text-xs font-semibold text-zinc-100">
+              <span className="tabular-nums text-xs font-semibold text-zinc-100">
                 v{info.versionName ?? "1.0.0"} · Build #{info.versionCode ?? "?"}
               </span>
               {info.buildType === "release" ? (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-400 text-zinc-950 text-[10.5px] font-medium">
-                  <ShieldCheck className="w-3 h-3" /> Release (ký cố định)
+                  <ShieldCheck aria-hidden="true" className="w-3 h-3" /> Release (ký cố định)
                 </span>
               ) : (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-400 text-zinc-950 text-[10.5px] font-medium">
@@ -102,7 +102,7 @@ export function AndroidAppSettingsTab({ onToast }: Props) {
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11.5px]">
               <div className="p-2 rounded-lg bg-agy-canvas/60 border border-white/[0.05]">
                 <div className="text-zinc-500">Dung lượng</div>
-                <div className="text-zinc-200 font-mono">{formatBytes(info.sizeBytes)}</div>
+                <div className="tabular-nums text-zinc-200 font-mono">{formatBytes(info.sizeBytes)}</div>
               </div>
               <div className="p-2 rounded-lg bg-agy-canvas/60 border border-white/[0.05]">
                 <div className="text-zinc-500">Commit</div>
@@ -126,7 +126,7 @@ export function AndroidAppSettingsTab({ onToast }: Props) {
 
             <div>
               <Button size="sm" variant="primary" onClick={handleDownload}>
-                <Download className="w-3.5 h-3.5" />
+                <Download aria-hidden="true" className="w-3.5 h-3.5" />
                 <span>Tải K Studio (.apk)</span>
               </Button>
             </div>

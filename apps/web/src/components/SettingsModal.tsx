@@ -39,7 +39,7 @@ import {
   Volume2,
   X,
 } from "lucide-react";
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { syncPinnedModelsFromServer } from "../lib/pinnedModels";
 import { useProviderOrder } from "../hooks/useProviderOrder";
 import { api, type SettingsResponse } from "../lib/api";
@@ -61,6 +61,7 @@ import { lazyWithRetry } from "../lib/lazyWithRetry";
 import { AndroidAppSettingsTab } from "./AndroidAppSettingsTab";
 import { DefaultModelPicker, DefaultProviderLogo } from "./DefaultModelPicker";
 import { McpSettingsTab, RulesSettingsTab, SkillsSettingsTab } from "./ExtensionsSettingsTabs";
+import { handleTabListKeyDown } from "./ui/InlineConfirm";
 import { ModalShell } from "./ModalShell";
 import { NotificationsSettingsTab } from "./NotificationsSettingsTab";
 import { RuntimeSettingsTab } from "./RuntimeSettingsTab";
@@ -137,6 +138,7 @@ interface SettingsModalProps {
 }
 
 function DomainSubTabs({
+  idPrefix,
   value,
   onChange,
   skillsCount = 0,
@@ -145,6 +147,7 @@ function DomainSubTabs({
   showRuntime = false,
   showSkillsRules = true,
 }: {
+  idPrefix: string;
   value: SettingsDomainSubTab;
   onChange: (next: SettingsDomainSubTab) => void;
   skillsCount?: number;
@@ -193,9 +196,10 @@ function DomainSubTabs({
   return (
     <SlidingTabList
       role="tablist"
+      onKeyDown={handleTabListKeyDown}
       aria-label="Domain sections"
       activeKey={value}
-      className="inline-flex max-w-full items-center gap-0.5 p-1 rounded-full bg-agy-sidebar border border-white/[0.06] overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+      className="inline-flex max-w-full items-center gap-0.5 p-1 rounded-full bg-agy-sidebar border border-white/[0.06] overflow-x-auto overscroll-contain [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
     >
       {items.map((item) => {
         const Icon = item.icon;
@@ -204,6 +208,9 @@ function DomainSubTabs({
           <Button
             key={item.id}
             role="tab"
+            id={`${idPrefix}-tab-${item.id}`}
+            aria-controls={`${idPrefix}-panel-${item.id}`}
+            tabIndex={active ? 0 : -1}
             variant="bare"
             size="auto"
             aria-selected={active}
@@ -214,10 +221,10 @@ function DomainSubTabs({
                 : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.03]"
             }`}
           >
-            <Icon className={`w-3.5 h-3.5 transition-colors duration-200 ${active ? "text-amber-400" : "text-zinc-500"}`} />
+            <Icon aria-hidden="true" className={`w-3.5 h-3.5 transition-colors duration-200 ${active ? "text-amber-400" : "text-zinc-500"}`} />
             <span>{item.label}</span>
             {item.badge && (
-              <span className="px-1.5 py-px rounded-full bg-zinc-700 text-zinc-100 text-[10px] font-mono">
+              <span className="tabular-nums px-1.5 py-px rounded-full bg-zinc-700 text-zinc-100 text-[10px] font-mono">
                 {item.badge}
               </span>
             )}
@@ -280,6 +287,12 @@ export function SettingsModal({
   const providerOrder = useProviderOrder();
   const [prevOpen, setPrevOpen] = useState(open);
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
+  const settingsId = useId();
+  const globalId = useId();
+  const projectId = useId();
+  const nodeIdPrefix = useId();
+  const colorId = useId();
+  const promptId = useId();
   const [settings, setSettings] = useState<SettingsResponse | null>(null);
   const [globalSubTab, setGlobalSubTab] = useState<SettingsDomainSubTab>(
     initialTab === "global" ? initialSubTab : "general",
@@ -876,15 +889,15 @@ export function SettingsModal({
       <div className="px-4 sm:px-5 pt-3.5 pb-3 border-b border-white/[0.06] space-y-3 shrink-0">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
-            <SlidersHorizontal className="w-4 h-4 text-amber-400" />
+            <SlidersHorizontal aria-hidden="true" className="w-4 h-4 text-amber-400" />
             <span>Settings</span>
           </div>
           <Button size="icon-md" onClick={onClose} aria-label="Close settings">
-            <X className="w-5 h-5 sm:w-4 sm:h-4" />
+            <X aria-hidden="true" className="w-5 h-5 sm:w-4 sm:h-4" />
           </Button>
         </div>
 
-        <div className="min-w-0 overflow-hidden rounded-full bg-agy-sidebar border border-white/[0.06]">
+        <div onKeyDown={handleTabListKeyDown} className="min-w-0 overflow-hidden rounded-full bg-agy-sidebar border border-white/[0.06]">
           <TabRail
             role="tablist"
             ariaLabel="Settings sections"
@@ -899,6 +912,9 @@ export function SettingsModal({
               <Button
                 key={t.id}
                 role="tab"
+                id={`${settingsId}-tab-${t.id}`}
+                aria-controls={`${settingsId}-panel-${t.id}`}
+                tabIndex={active ? 0 : -1}
                 variant="bare"
                 size="auto"
                 aria-selected={active}
@@ -909,10 +925,10 @@ export function SettingsModal({
                     : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.03]"
                 }`}
               >
-                <Icon className={`w-3.5 h-3.5 transition-colors duration-200 ${active ? "text-amber-400" : "text-zinc-500"}`} />
+                <Icon aria-hidden="true" className={`w-3.5 h-3.5 transition-colors duration-200 ${active ? "text-amber-400" : "text-zinc-500"}`} />
                 <span>{t.label}</span>
                 {t.badge && (
-                  <span className="px-1.5 py-px rounded-full bg-zinc-700 text-zinc-100 text-[10px] font-mono">
+                  <span className="tabular-nums px-1.5 py-px rounded-full bg-zinc-700 text-zinc-100 text-[10px] font-mono">
                     {t.badge}
                   </span>
                 )}
@@ -924,21 +940,21 @@ export function SettingsModal({
       </div>
 
       {/* Tab Body */}
-      <div
+      <div role="tabpanel" id={`${settingsId}-panel-${activeTab}`} aria-labelledby={`${settingsId}-tab-${activeTab}`}
         className={
           activeTab === "observability"
             ? "flex-1 min-h-0 flex flex-col overflow-hidden"
-            : "flex-1 min-h-0 overflow-y-auto p-4 sm:p-5"
+            : "flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 sm:p-5"
         }
       >
         {activeTab === "observability" ? (
           <div className="px-4 sm:px-5 pt-3.5 pb-3 border-b border-white/[0.06] flex items-center gap-2 text-sm font-semibold text-zinc-100 shrink-0">
-            <ActiveTabIcon className="w-4 h-4 text-amber-400 shrink-0" />
+            <ActiveTabIcon aria-hidden="true" className="w-4 h-4 text-amber-400 shrink-0" />
             <span>{activeTabMeta.label}</span>
           </div>
         ) : (
           <div className="pb-3 mb-4 border-b border-white/[0.06] flex items-center gap-2 text-sm font-semibold text-zinc-100">
-            <ActiveTabIcon className="w-4 h-4 text-amber-400 shrink-0" />
+            <ActiveTabIcon aria-hidden="true" className="w-4 h-4 text-amber-400 shrink-0" />
             <span>{activeTabMeta.label}</span>
           </div>
         )}
@@ -957,25 +973,28 @@ export function SettingsModal({
         )}
         {/* TAB 1: GLOBAL */}
         {activeTab === "global" && (
-          <div className="space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <DomainSubTabs
-                value={globalSubTab}
-                onChange={setGlobalSubTab}
-                showRuntime
-                skillsCount={globalSkills.length}
-                rulesCount={globalRules.length}
-                mcpCount={mcpServers.length}
-              />
-            </div>
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+            <DomainSubTabs
+              idPrefix={globalId}
+              value={globalSubTab}
+              onChange={setGlobalSubTab}
+              showRuntime
+              skillsCount={globalSkills.length}
+              rulesCount={globalRules.length}
+              mcpCount={mcpServers.length}
+            />
+          </div>
+        )}
+        {activeTab === "global" && (
+          <div role="tabpanel" id={`${globalId}-panel-${globalSubTab}`} aria-labelledby={`${globalId}-tab-${globalSubTab}`} className="space-y-4">
 
             {globalSubTab === "general" && (
               <div className="space-y-5">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div className="space-y-1.5">
-                    <label className="text-xs font-medium text-zinc-200">
+                    <span className="text-xs font-medium text-zinc-200">
                       Global Default Model
-                    </label>
+                    </span>
                     <DefaultModelPicker
                       value={defaultSelection}
                       catalog={providerModelsCatalog}
@@ -991,18 +1010,19 @@ export function SettingsModal({
                   </div>
 
                   <div className="space-y-1.5">
-                    <label className="text-xs font-medium text-zinc-200">
+                    <label htmlFor={colorId} className="text-xs font-medium text-zinc-200">
                       Inline Code Color (chat)
                     </label>
                     <div className="relative">
                       <select
+                        id={colorId}
                         value={inlineCodeColor}
                         onChange={(e) =>
                           setInlineCodeColor(
                             e.target.value as "coastal" | "amber" | "zinc" | "accent" | "custom",
                           )
                         }
-                        className="w-full appearance-none bg-agy-surface border border-white/[0.09] rounded-xl pl-3 pr-9 py-2.5 sm:py-2 text-xs text-zinc-100 cursor-pointer focus:outline-none focus:border-amber-400/50 [color-scheme:dark]"
+                        className="w-full appearance-none bg-agy-surface border border-white/[0.09] rounded-xl pl-3 pr-9 py-2.5 sm:py-2 text-xs text-zinc-100 cursor-pointer focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50 [color-scheme:dark]"
                       >
                         <option value="amber" className="bg-agy-surface">
                           Champagne amber
@@ -1020,7 +1040,7 @@ export function SettingsModal({
                           Custom… (tự chọn màu chữ)
                         </option>
                       </select>
-                      <ChevronDown className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-zinc-400" />
+                      <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-zinc-400" />
                     </div>
                     {inlineCodeColor === "custom" && (
                       <div className="flex items-center gap-2">
@@ -1036,6 +1056,8 @@ export function SettingsModal({
                           className="w-9 h-9 shrink-0 rounded-lg border border-white/[0.12] bg-agy-surface cursor-pointer p-0.5"
                         />
                         <input
+                          spellCheck={false}
+                          autoComplete="off"
                           value={inlineCodeCustomColor}
                           onChange={(e) => {
                             const v = e.target.value.trim();
@@ -1047,7 +1069,7 @@ export function SettingsModal({
                             }
                           }}
                           aria-label="Custom chip color hex"
-                          className="w-28 bg-agy-surface border border-white/[0.09] rounded-lg px-2 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
+                          className="w-28 bg-agy-surface border border-white/[0.09] rounded-lg px-2 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50"
                         />
                       </div>
                     )}
@@ -1135,6 +1157,7 @@ export function SettingsModal({
                           <span>{item.label}</span>
                         </label>
                         <input
+                          inputMode="numeric"
                           id={`concurrency-${item.key}`}
                           type="number"
                           min={1}
@@ -1162,7 +1185,7 @@ export function SettingsModal({
                               ),
                             }))
                           }
-                          className="w-full bg-agy-canvas border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
+                          className="tabular-nums w-full bg-agy-canvas border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50"
                         />
                         <p className="text-[10.5px] text-zinc-500">{item.hint}</p>
                       </div>
@@ -1172,19 +1195,20 @@ export function SettingsModal({
 
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between gap-2">
-                    <label className="text-xs font-medium text-zinc-200">
+                    <label htmlFor={promptId} className="text-xs font-medium text-zinc-200">
                       Global System Prompt
                     </label>
-                    <span className="text-[11px] font-mono text-zinc-500">
+                    <span className="tabular-nums text-[11px] font-mono text-zinc-500">
                       {systemPrompt.length.toLocaleString()} chars
                     </span>
                   </div>
                   <textarea
+                    id={promptId}
                     rows={9}
                     value={systemPrompt}
                     onChange={(e) => setSystemPrompt(e.target.value)}
-                    placeholder="Ví dụ: Luôn trả lời ngắn gọn bằng tiếng Việt, ưu tiên kiểm chứng bằng test trước khi báo xong..."
-                    className="w-full resize-y bg-agy-surface border border-white/[0.09] rounded-xl px-3.5 py-2.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50 leading-relaxed"
+                    placeholder="Ví dụ: Luôn trả lời ngắn gọn bằng tiếng Việt, ưu tiên kiểm chứng bằng test trước khi báo xong…"
+                    className="w-full resize-y bg-agy-surface border border-white/[0.09] rounded-xl px-3.5 py-2.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50 leading-relaxed"
                   />
                   <p className="text-[11px] text-zinc-500 leading-relaxed">
                     Tự động nạp vào <code className="font-mono text-zinc-300">developer_instructions</code> (Codex / OpenAI Compat) hoặc <code className="font-mono text-zinc-300">--append-system-prompt</code> (Anthropic Compat) cho tất cả cuộc hội thoại và các Project chưa ghi đè riêng.
@@ -1294,14 +1318,14 @@ export function SettingsModal({
               <>
                 <div className="flex flex-wrap items-center justify-between gap-2.5">
                   <div className="inline-flex items-center gap-2 min-w-0">
-                    <FolderGit2 className="w-4 h-4 text-amber-400 shrink-0" />
+                    <FolderGit2 aria-hidden="true" className="w-4 h-4 text-amber-400 shrink-0" />
                     <div className="relative inline-flex min-w-0">
                       <select
                         aria-label="Project"
                         value={selectedProject?.id ?? ""}
                         onChange={(e) => setSelectedProjectId(e.target.value)}
                         title={selectedProject?.path}
-                        className="min-w-0 max-w-64 sm:max-w-72 appearance-none bg-agy-surface border border-white/[0.09] rounded-full pl-3 pr-8 py-1.5 text-xs font-medium text-zinc-100 cursor-pointer focus:outline-none focus:border-amber-400/50 [color-scheme:dark]"
+                        className="min-w-0 max-w-64 sm:max-w-72 appearance-none bg-agy-surface border border-white/[0.09] rounded-full pl-3 pr-8 py-1.5 text-xs font-medium text-zinc-100 cursor-pointer focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50 [color-scheme:dark]"
                       >
                         {projects.map((p) => (
                           <option key={p.id} value={p.id} className="bg-agy-surface">
@@ -1309,12 +1333,13 @@ export function SettingsModal({
                           </option>
                         ))}
                       </select>
-                      <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400" />
+                      <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400" />
                     </div>
                   </div>
 
                   {selectedProject && (
                     <DomainSubTabs
+                      idPrefix={projectId}
                       value={projectSubTab}
                       onChange={setProjectSubTab}
                       skillsCount={projectSkills.length}
@@ -1325,7 +1350,7 @@ export function SettingsModal({
                 </div>
 
                 {selectedProject && (
-                  <div className="space-y-3">
+                  <div role="tabpanel" id={`${projectId}-panel-${projectSubTab}`} aria-labelledby={`${projectId}-tab-${projectSubTab}`} className="space-y-3">
                     {projectSubTab === "general" && (
                       <>
                         {/* Project Default Model */}
@@ -1448,24 +1473,25 @@ export function SettingsModal({
                               disabled={!projPromptOverride}
                               className="h-7 px-2 gap-1 text-[11px]"
                             >
-                              <RotateCcw className="w-3 h-3" />
+                              <RotateCcw aria-hidden="true" className="w-3 h-3" />
                               <span>Clear</span>
                             </Button>
                           </div>
 
                           <textarea
+                            aria-label="Project system prompt"
                             rows={4}
                             value={projPromptOverride}
                             onChange={(e) => setProjPromptOverride(e.target.value)}
-                            placeholder={`Prompt riêng cho ${selectedProject.name}...`}
-                            className="w-full resize-y bg-agy-canvas border border-white/[0.09] rounded-lg px-3 py-2 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50 leading-relaxed"
+                            placeholder={`Prompt riêng cho ${selectedProject.name}…`}
+                            className="w-full resize-y bg-agy-canvas border border-white/[0.09] rounded-lg px-3 py-2 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50 leading-relaxed"
                           />
 
                           <div className="rounded-lg bg-agy-code/60 border border-white/[0.06] px-2.5 py-2">
                             <div className="text-[10px] font-mono text-zinc-500 mb-0.5">
                               Effective prompt ({projComposedPrompt.length.toLocaleString()} chars)
                             </div>
-                            <pre className="text-[10.5px] font-mono text-zinc-400 whitespace-pre-wrap break-words max-h-24 overflow-y-auto">
+                            <pre className="text-[10.5px] font-mono text-zinc-400 whitespace-pre-wrap break-words max-h-24 overflow-y-auto overscroll-contain">
                               {projComposedPrompt || "(trống)"}
                             </pre>
                           </div>
@@ -1548,14 +1574,14 @@ export function SettingsModal({
           <div className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2.5">
               <div className="flex flex-wrap items-center gap-2.5 px-3 py-2 rounded-xl bg-agy-surface/70 border border-white/[0.07] min-w-0 flex-1">
-                <Server className="w-4 h-4 text-amber-400 shrink-0" />
+                <Server aria-hidden="true" className="w-4 h-4 text-amber-400 shrink-0" />
                 <span className="text-xs font-medium text-zinc-300 shrink-0">Node</span>
                 <div className="relative flex-1 min-w-0 sm:max-w-72">
                   <select
                     aria-label="Node"
                     value={selectedNode?.id ?? ""}
                     onChange={(e) => setSelectedNodeId(e.target.value)}
-                    className="w-full appearance-none bg-agy-surface border border-white/[0.09] rounded-full pl-3 pr-8 py-1.5 text-xs font-medium text-zinc-100 cursor-pointer focus:outline-none focus:border-amber-400/50 [color-scheme:dark]"
+                    className="w-full appearance-none bg-agy-surface border border-white/[0.09] rounded-full pl-3 pr-8 py-1.5 text-xs font-medium text-zinc-100 cursor-pointer focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50 [color-scheme:dark]"
                   >
                     {nodes.map((n) => (
                       <option key={n.id} value={n.id} className="bg-agy-surface">
@@ -1564,7 +1590,7 @@ export function SettingsModal({
                       </option>
                     ))}
                   </select>
-                  <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400" />
+                  <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400" />
                 </div>
                 {selectedNode && (
                   <span className="hidden sm:inline-flex items-center gap-1.5 ml-auto text-[11px] font-mono text-zinc-500 shrink-0">
@@ -1582,6 +1608,7 @@ export function SettingsModal({
 
               {selectedNode && (
                 <DomainSubTabs
+                  idPrefix={nodeIdPrefix}
                   value={nodeSubTab}
                   onChange={setNodeSubTab}
                   showSkillsRules={false}
@@ -1590,7 +1617,7 @@ export function SettingsModal({
               )}
             </div>
             {selectedNode && nodeSubTab === "general" && (
-              <div className="grid grid-cols-1 md:grid-cols-[minmax(0,1fr)_minmax(0,1.35fr)] gap-3">
+              <div role="tabpanel" id={`${nodeIdPrefix}-panel-${nodeSubTab}`} aria-labelledby={`${nodeIdPrefix}-tab-${nodeSubTab}`} className="grid grid-cols-1 md:grid-cols-[minmax(0,1fr)_minmax(0,1.35fr)] gap-3">
                 {/* Left: model override + node facts */}
                 <div className="flex flex-col gap-3">
                 <div className="p-3 rounded-xl bg-agy-surface/60 border border-white/[0.07] space-y-2">
@@ -1720,24 +1747,25 @@ export function SettingsModal({
                       disabled={!nodePromptOverride}
                       className="h-7 px-2 gap-1 text-[11px]"
                     >
-                      <RotateCcw className="w-3 h-3" />
+                      <RotateCcw aria-hidden="true" className="w-3 h-3" />
                       <span>Clear</span>
                     </Button>
                   </div>
 
                   <textarea
+                    aria-label="Node system prompt"
                     value={nodePromptOverride}
                     onChange={(e) => setNodePromptOverride(e.target.value)}
                     rows={5}
-                    placeholder={`Prompt riêng cho node ${selectedNode.name}...`}
-                    className="w-full min-h-24 max-h-48 resize-y bg-agy-canvas border border-white/[0.09] rounded-lg px-3 py-2 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50 leading-relaxed"
+                    placeholder={`Prompt riêng cho node ${selectedNode.name}…`}
+                    className="w-full min-h-24 max-h-48 resize-y bg-agy-canvas border border-white/[0.09] rounded-lg px-3 py-2 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50 leading-relaxed"
                   />
 
                   <div className="rounded-lg bg-agy-code/60 border border-white/[0.06] overflow-hidden">
                     <div className="px-2.5 py-1.5 border-b border-white/[0.05] text-[10px] font-mono text-zinc-500">
                       Effective prompt ({nodeComposedPrompt.length.toLocaleString()} chars)
                     </div>
-                    <pre className="px-2.5 py-2 text-[10.5px] font-mono text-zinc-400 whitespace-pre-wrap break-words max-h-44 overflow-y-auto">
+                    <pre className="px-2.5 py-2 text-[10.5px] font-mono text-zinc-400 whitespace-pre-wrap break-words max-h-44 overflow-y-auto overscroll-contain">
                       {nodeComposedPrompt || "(trống)"}
                     </pre>
                   </div>
@@ -1747,7 +1775,7 @@ export function SettingsModal({
                 <div className="p-3 rounded-xl bg-agy-surface/60 border border-white/[0.07] space-y-2">
                   <div>
                     <div className="text-xs font-medium text-zinc-200 flex items-center gap-1.5">
-                      <Sparkles className="w-3.5 h-3.5 text-agy-secondary" />
+                      <Sparkles aria-hidden="true" className="w-3.5 h-3.5 text-agy-secondary" />
                       <span>Antigravity CLI binary (`agy acp`)</span>
                     </div>
                     <p className="text-[11px] text-zinc-500 mt-0.5">
@@ -1756,18 +1784,21 @@ export function SettingsModal({
                     </p>
                   </div>
                   <input
+                    spellCheck={false}
+                    autoComplete="off"
+                    aria-label="Đường dẫn agy binary"
                     type="text"
                     value={nodeAgyBinary}
                     onChange={(e) => setNodeAgyBinary(e.target.value)}
                     placeholder="agy (mặc định theo PATH của node)"
-                    className="w-full bg-agy-canvas border border-white/[0.09] rounded-lg px-3 py-2 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-agy-accent/50"
+                    className="w-full bg-agy-canvas border border-white/[0.09] rounded-lg px-3 py-2 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-agy-accent/50"
                   />
                 </div>
               </div>
             )}
 
             {selectedNode && nodeSubTab === "mcp" && (
-              <div className="p-3 rounded-xl bg-agy-surface/60 border border-white/[0.07]">
+              <div role="tabpanel" id={`${nodeIdPrefix}-panel-${nodeSubTab}`} aria-labelledby={`${nodeIdPrefix}-tab-${nodeSubTab}`} className="p-3 rounded-xl bg-agy-surface/60 border border-white/[0.07]">
                 <McpSettingsTab
                   scope="node"
                   nodeId={selectedNode.id}
@@ -1834,8 +1865,8 @@ export function SettingsModal({
                 onClick={() => void handleSaveProject()}
                 className="gap-1.5 font-semibold"
               >
-                <Save className="w-3.5 h-3.5" />
-                <span>{saving ? "Saving..." : "Save Project Settings"}</span>
+                <Save aria-hidden="true" className="w-3.5 h-3.5" />
+                <span>{saving ? "Saving…" : "Save Project Settings"}</span>
               </Button>
             ) : null
           ) : activeTab === "nodes" ? (
@@ -1847,8 +1878,8 @@ export function SettingsModal({
                 onClick={() => void handleSaveNode()}
                 className="gap-1.5 font-semibold"
               >
-                <Save className="w-3.5 h-3.5" />
-                <span>{saving ? "Saving..." : "Save Node Settings"}</span>
+                <Save aria-hidden="true" className="w-3.5 h-3.5" />
+                <span>{saving ? "Saving…" : "Save Node Settings"}</span>
               </Button>
             ) : null
           ) : (activeTab === "global" && globalSubTab !== "general") ||
@@ -1863,8 +1894,8 @@ export function SettingsModal({
               onClick={() => void handleSaveGlobal()}
               className="gap-1.5 font-semibold"
             >
-              <Save className="w-3.5 h-3.5" />
-              <span>{saving ? "Saving..." : "Save Global Settings"}</span>
+              <Save aria-hidden="true" className="w-3.5 h-3.5" />
+              <span>{saving ? "Saving…" : "Save Global Settings"}</span>
             </Button>
           )}
         </div>

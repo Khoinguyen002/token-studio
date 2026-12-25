@@ -39,11 +39,12 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { api } from "../lib/api";
 import { cn } from "../lib/cn";
 import { canWakeNode, getPowerStateMeta } from "../lib/node-status";
 import { CodeWorkspace, type OpenTab } from "./CodeWorkspace";
+import { InlineConfirm, handleTabListKeyDown } from "./ui/InlineConfirm";
 import { ModalShell } from "./ModalShell";
 import { TerminalDrawer } from "./TerminalDrawer";
 import type { NotifyFn } from "./ToastViewport";
@@ -138,7 +139,7 @@ function CopyButton({
       className="gap-1 shrink-0"
       onClick={() => void doCopy()}
     >
-      {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+      {copied ? <Check aria-hidden="true" className="w-3.5 h-3.5 text-emerald-400" /> : <Copy aria-hidden="true" className="w-3.5 h-3.5" />}
       <span>{copied ? "Copied" : label}</span>
     </Button>
   );
@@ -237,6 +238,7 @@ function ConnectDevicePanel({
   const [osTab, setOsTab] = useState<ConnectOsTab>(() =>
     typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent) ? "win" : "unix",
   );
+  const installId = useId();
   const [showManualCfOverride, setShowManualCfOverride] = useState(false);
   const [now, setNow] = useState(() => Date.now());
 
@@ -270,20 +272,21 @@ function ConnectDevicePanel({
     <div className="flex flex-col min-h-0 max-h-[88dvh]">
       <div className="px-4 py-3 border-b border-white/[0.06] bg-agy-surface/70 flex items-center justify-between gap-2 shrink-0">
         <div className="flex items-center gap-2 min-w-0">
-          <Cable className="w-4 h-4 text-amber-300 shrink-0" />
+          <Cable aria-hidden="true" className="w-4 h-4 text-amber-300 shrink-0" />
           <span className="text-sm font-semibold text-zinc-100 truncate">
             Connect New Machine (ssh-fleet)
           </span>
         </div>
         <Button size="icon-sm" onClick={onClose} aria-label="Close connect dialog">
-          <X className="w-4 h-4" />
+          <X aria-hidden="true" className="w-4 h-4" />
         </Button>
       </div>
 
-      <div className="p-4 space-y-3 overflow-y-auto min-h-0">
+      <div className="p-4 space-y-3 overflow-y-auto overscroll-contain min-h-0">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <SlidingTabList
             role="tablist"
+            onKeyDown={handleTabListKeyDown}
             aria-label="Install OS"
             activeKey={osTab}
             indicatorClassName="rounded-full bg-agy-elevated"
@@ -301,6 +304,9 @@ function ConnectDevicePanel({
                 variant="bare"
                 size="auto"
                 role="tab"
+                id={`${installId}-tab-${k}`}
+                aria-controls={`${installId}-panel-${k}`}
+                tabIndex={osTab === k ? 0 : -1}
                 aria-selected={osTab === k}
                 onClick={() => setOsTab(k)}
                 className={cn(
@@ -327,7 +333,7 @@ function ConnectDevicePanel({
               </span>
             )}
             <Button variant="primary" size="sm" disabled={issuing} onClick={() => void onIssue(osTab)}>
-              {issuing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Cable className="w-3.5 h-3.5" />}
+              {issuing ? <Loader2 aria-hidden="true" className="w-3.5 h-3.5 animate-spin" /> : <Cable aria-hidden="true" className="w-3.5 h-3.5" />}
               <span>{joinInfo ? "Mint Fresh Token" : "Generate Join Command"}</span>
             </Button>
           </div>
@@ -345,7 +351,7 @@ function ConnectDevicePanel({
           <div className="flex flex-wrap items-center justify-between gap-2">
             {cfEmbedded ? (
               <span className="inline-flex items-center gap-1.5 text-[11px] text-emerald-300/90">
-                <Check className="w-3.5 h-3.5 shrink-0" />
+                <Check aria-hidden="true" className="w-3.5 h-3.5 shrink-0" />
                 <span>
                   CF Access Service Token đã tự điền từ server env (<code>SF_CF_CLIENT_ID</code> /{" "}
                   <code>SF_CF_CLIENT_SECRET</code>)
@@ -381,6 +387,7 @@ function ConnectDevicePanel({
           {(!cfEmbedded || showManualCfOverride) && (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
               <input
+                aria-label="CF Access Client ID"
                 type="text"
                 value={cfClientId}
                 onChange={(e) => onCfClientIdChange(e.target.value)}
@@ -392,9 +399,10 @@ function ConnectDevicePanel({
                     ? "Để trống để dùng SF_CF_CLIENT_ID từ server"
                     : "CF-Access-Client-Id (vd: ...access)"
                 }
-                className="h-8 px-2.5 rounded-md bg-agy-canvas border border-white/[0.08] text-[11px] font-mono text-zinc-100 placeholder:text-zinc-600 outline-none focus:border-agy-accent/50 disabled:opacity-45"
+                className="h-8 px-2.5 rounded-md bg-agy-canvas border border-white/[0.08] text-[11px] font-mono text-zinc-100 placeholder:text-zinc-500 outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-agy-accent/50 disabled:opacity-45"
               />
               <input
+                aria-label="CF Access Client Secret"
                 type="password"
                 value={cfClientSecret}
                 onChange={(e) => onCfClientSecretChange(e.target.value)}
@@ -406,16 +414,16 @@ function ConnectDevicePanel({
                     ? "Để trống để dùng SF_CF_CLIENT_SECRET từ server"
                     : "CF-Access-Client-Secret"
                 }
-                className="h-8 px-2.5 rounded-md bg-agy-canvas border border-white/[0.08] text-[11px] font-mono text-zinc-100 placeholder:text-zinc-600 outline-none focus:border-agy-accent/50 disabled:opacity-45"
+                className="h-8 px-2.5 rounded-md bg-agy-canvas border border-white/[0.08] text-[11px] font-mono text-zinc-100 placeholder:text-zinc-500 outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-agy-accent/50 disabled:opacity-45"
               />
             </div>
           )}
         </div>
 
         {joinInfo ? (
-          <div className="space-y-2">
+          <div role="tabpanel" id={`${installId}-panel-${osTab}`} aria-labelledby={`${installId}-tab-${osTab}`} className="space-y-2">
             <div className="flex items-start gap-2">
-              <code className="flex-1 min-w-0 max-h-40 overflow-y-auto break-all whitespace-pre-wrap rounded-lg border border-white/[0.08] bg-agy-surface px-3 py-2 text-[11.5px] font-mono text-amber-200/90 select-all">
+              <code className="flex-1 min-w-0 max-h-40 overflow-y-auto overscroll-contain break-all whitespace-pre-wrap rounded-lg border border-white/[0.08] bg-agy-surface px-3 py-2 text-[11.5px] font-mono text-amber-200/90 select-all">
                 {activeCmd}
               </code>
               <CopyButton
@@ -461,7 +469,7 @@ function ConnectDevicePanel({
             </p>
           </div>
         ) : (
-          <p className="text-[11.5px] text-zinc-400">
+          <p role="tabpanel" id={`${installId}-panel-${osTab}`} aria-labelledby={`${installId}-tab-${osTab}`} className="text-[11.5px] text-zinc-400">
             Bấm <span className="text-zinc-200 font-medium">Generate Join Command</span> để xin one-time join token từ{" "}
             <code className="text-amber-200/90">sf hub</code> và copy lệnh cài + kết nối 1 dòng.
           </p>
@@ -471,6 +479,17 @@ function ConnectDevicePanel({
   );
 }
 
+type PendingConfirm = {
+  trigger: HTMLButtonElement;
+  message: string;
+  confirmLabel: string;
+} & (
+  | { kind: "removeNode"; node: RemoteNodeSummary }
+  | { kind: "power"; node: RemoteNodeSummary; action: "hard-sleep" | "poweroff" }
+  | { kind: "rotateRelay" | "removeRelay"; relay: WakeRelaySummary }
+  | { kind: "removeEntry"; nodeId: string; entry: RemoteDirEntry }
+);
+
 export function NodesModal({
   open,
   onClose,
@@ -479,6 +498,8 @@ export function NodesModal({
   onNodesChanged,
 }: NodesModalProps) {
   const [topTab, setTopTab] = useState<TopTab>("machines");
+  const sectionId = useId();
+  const wolId = useId();
   const [hub, setHub] = useState<FleetHubInfo | null>(null);
   const [nodes, setNodes] = useState<RemoteNodeSummary[]>([]);
   const [wakeRelays, setWakeRelays] = useState<WakeRelaySummary[]>([]);
@@ -538,6 +559,11 @@ export function NodesModal({
   const [creatingRelay, setCreatingRelay] = useState(false);
   const [revealedRelay, setRevealedRelay] = useState<CreateWakeRelayResult | null>(null);
   const [relayBusyId, setRelayBusyId] = useState<string | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
+
+  useEffect(() => {
+    setPendingConfirm(null);
+  }, [open, selectedId, topTab, detailTab, cwd, connectOpen]);
 
   const selectedIdRef = useRef<string | null>(null);
   selectedIdRef.current = selectedId;
@@ -825,14 +851,27 @@ export function NodesModal({
     }
   };
 
-  const removeNode = async (node: RemoteNodeSummary) => {
-    if (
-      !window.confirm(
-        `Xoá machine "${node.name}" khỏi ssh-fleet & Token Studio? Toàn bộ project và chat gắn với node này sẽ bị xoá.`,
-      )
-    ) {
+  const runPowerAction = (
+    node: RemoteNodeSummary,
+    action: NodePowerAction,
+    opts?: { trigger?: HTMLButtonElement; keyringPassword?: string },
+  ) => {
+    if (powerBusy) return;
+    if (action === "hard-sleep" || action === "poweroff") {
+      if (!opts?.trigger) return;
+      setPendingConfirm({
+        kind: "power", node, action, trigger: opts.trigger,
+        confirmLabel: action === "hard-sleep" ? "Hard Sleep" : "Power Off",
+        message: action === "hard-sleep"
+          ? `Đưa "${node.name}" vào Hard Sleep (S3)? Nếu không có ESP32 Wake Relay cùng LAN sẽ không wake từ xa được.`
+          : `Tắt nguồn hoàn toàn "${node.name}"?`,
+      });
       return;
     }
+    void executePowerAction(node, action, opts);
+  };
+
+  const removeNode = async (node: RemoteNodeSummary) => {
     try {
       await api.deleteNode(node.id);
       if (selectedIdRef.current === node.id) selectNode(null);
@@ -844,13 +883,12 @@ export function NodesModal({
     }
   };
 
-  const runPowerAction = async (
+  const executePowerAction = async (
     node: RemoteNodeSummary,
     action: NodePowerAction,
-    opts?: { confirmMsg?: string; keyringPassword?: string },
+    opts?: { keyringPassword?: string },
   ) => {
     if (powerBusy) return;
-    if (opts?.confirmMsg && !window.confirm(opts.confirmMsg)) return;
     setPowerBusy(true);
     const pw = opts?.keyringPassword;
     setWakeKeyringPassword("");
@@ -992,9 +1030,6 @@ export function NodesModal({
   };
 
   const rotateRelay = async (relay: WakeRelaySummary) => {
-    if (!window.confirm(`Rotate token của relay "${relay.name}"? Token cũ sẽ bị ngắt ngay lập tức.`)) {
-      return;
-    }
     setRelayBusyId(relay.id);
     try {
       const res = await api.rotateWakeRelay(relay.id);
@@ -1009,7 +1044,6 @@ export function NodesModal({
   };
 
   const removeRelay = async (relay: WakeRelaySummary) => {
-    if (!window.confirm(`Xoá Wake Relay "${relay.name}" (${relay.id})?`)) return;
     setRelayBusyId(relay.id);
     try {
       await api.deleteWakeRelay(relay.id);
@@ -1113,19 +1147,16 @@ export function NodesModal({
     }
   };
 
-  const removeEntry = async (entry: RemoteDirEntry) => {
-    if (!selectedId) return;
-    const label = entry.type === "directory" ? "thư mục (đệ quy)" : "file";
-    if (!window.confirm(`Xoá ${label} "${entry.path}" trên máy remote?`)) return;
+  const removeEntry = async (nodeId: string, entry: RemoteDirEntry) => {
     try {
-      await api.nodeDelete(selectedId, entry.path);
+      await api.nodeDelete(nodeId, entry.path);
       setTabs((prev) =>
         prev.filter((t) => t.path !== entry.path && !t.path.startsWith(`${entry.path}/`)),
       );
       setActivePath((prev) =>
         prev && (prev === entry.path || prev.startsWith(`${entry.path}/`)) ? null : prev,
       );
-      await loadDir(selectedId, cwdRef.current);
+      await loadDir(nodeId, cwdRef.current);
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Failed to delete", "error");
     }
@@ -1142,31 +1173,34 @@ export function NodesModal({
               : "text-zinc-300 hover:bg-white/[0.045]",
           )}
           style={{ paddingLeft: `${6 + depth * 12}px` }}
-          onClick={() => void loadDir(nodeId, entry.path)}
         >
           <button
             type="button"
             aria-label={expanded[entry.path] ? `Collapse ${entry.name}` : `Expand ${entry.name}`}
-            onClick={(e) => {
-              e.stopPropagation();
-              void toggleTreeExpand(nodeId, entry.path);
-            }}
+            aria-expanded={!!expanded[entry.path]}
+            onClick={() => void toggleTreeExpand(nodeId, entry.path)}
             className="shrink-0 w-5 h-5 flex items-center justify-center text-zinc-500 hover:text-zinc-200"
           >
             {treeLoading[entry.path] ? (
-              <Loader2 className="w-3 h-3 animate-spin" />
+              <Loader2 aria-hidden="true" className="w-3 h-3 animate-spin" />
             ) : expanded[entry.path] ? (
-              <ChevronDown className="w-3 h-3" />
+              <ChevronDown aria-hidden="true" className="w-3 h-3" />
             ) : (
-              <ChevronRight className="w-3 h-3" />
+              <ChevronRight aria-hidden="true" className="w-3 h-3" />
             )}
           </button>
-          {/^[A-Za-z]:$/.test(entry.path) ? (
-            <HardDrive className="w-3.5 h-3.5 text-coastal-300 shrink-0" />
-          ) : (
-            <Folder className="w-3.5 h-3.5 text-amber-400/75 shrink-0" />
-          )}
-          <span className="truncate text-xs font-mono">{entry.name}</span>
+          <button
+            type="button"
+            className="flex flex-1 items-center gap-1 min-w-0 text-left truncate"
+            onClick={() => void loadDir(nodeId, entry.path)}
+          >
+            {/^[A-Za-z]:$/.test(entry.path) ? (
+              <HardDrive aria-hidden="true" className="w-3.5 h-3.5 text-coastal-300 shrink-0" />
+            ) : (
+              <Folder aria-hidden="true" className="w-3.5 h-3.5 text-amber-400/75 shrink-0" />
+            )}
+            <span className="truncate text-xs font-mono">{entry.name}</span>
+          </button>
         </div>
         {expanded[entry.path] && renderFolderTree(nodeId, entry.path, depth + 1)}
       </div>
@@ -1188,6 +1222,39 @@ export function NodesModal({
     }
   }, [connectOpen, onClose]);
 
+  const confirmation = pendingConfirm && (
+    <InlineConfirm
+      key={pendingConfirm.message}
+      danger
+      message={pendingConfirm.message}
+      confirmLabel={pendingConfirm.confirmLabel}
+      busy={
+        pendingConfirm.kind === "power"
+          ? powerBusy
+          : "relay" in pendingConfirm && relayBusyId === pendingConfirm.relay.id
+      }
+      onCancel={() => {
+        setPendingConfirm(null);
+        pendingConfirm.trigger.focus();
+      }}
+      onConfirm={() => {
+        setPendingConfirm(null);
+        switch (pendingConfirm.kind) {
+          case "removeNode":
+            return void removeNode(pendingConfirm.node);
+          case "power":
+            return void executePowerAction(pendingConfirm.node, pendingConfirm.action);
+          case "rotateRelay":
+            return void rotateRelay(pendingConfirm.relay);
+          case "removeRelay":
+            return void removeRelay(pendingConfirm.relay);
+          case "removeEntry":
+            return void removeEntry(pendingConfirm.nodeId, pendingConfirm.entry);
+        }
+      }}
+    />
+  );
+
   return (
     <>
     <ModalShell
@@ -1201,7 +1268,7 @@ export function NodesModal({
       <div className="px-3 sm:px-4 py-2 sm:py-1.5 sm:min-h-12 flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-white/[0.06] shrink-0">
         <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1 sm:flex-none">
           <div className="flex items-center gap-2 min-w-0">
-            <Laptop className="w-4 h-4 text-amber-300 shrink-0" />
+            <Laptop aria-hidden="true" className="w-4 h-4 text-amber-300 shrink-0" />
             <span className="text-sm font-semibold text-zinc-100 truncate">
               Fleet &amp; Remote Nodes
             </span>
@@ -1219,13 +1286,14 @@ export function NodesModal({
             <Button
               size="icon-sm"
               title="Refresh Fleet"
+              aria-label="Refresh Fleet"
               onClick={() => void refreshAll(true)}
               disabled={loadingFleet}
             >
-              <RefreshCw className={cn("w-4 h-4", loadingFleet && "animate-spin")} />
+              <RefreshCw aria-hidden="true" className={cn("w-4 h-4", loadingFleet && "animate-spin")} />
             </Button>
             <Button size="icon-sm" onClick={onClose} aria-label="Close">
-              <X className="w-4 h-4" />
+              <X aria-hidden="true" className="w-4 h-4" />
             </Button>
           </div>
         </div>
@@ -1233,6 +1301,7 @@ export function NodesModal({
         <div className="flex items-center gap-2 w-full sm:w-auto sm:contents">
           <SlidingTabList
             role="tablist"
+            onKeyDown={handleTabListKeyDown}
             aria-label="Nodes sections"
             activeKey={topTab}
             indicatorClassName="rounded-full bg-agy-elevated"
@@ -1242,6 +1311,9 @@ export function NodesModal({
               variant="bare"
               size="auto"
               role="tab"
+              id={`${sectionId}-tab-machines`}
+              aria-controls={`${sectionId}-panel-machines`}
+              tabIndex={topTab === "machines" ? 0 : -1}
               aria-selected={topTab === "machines"}
               onClick={() => setTopTab("machines")}
               className={cn(
@@ -1252,12 +1324,15 @@ export function NodesModal({
               )}
             >
               <span>Machines</span>
-              <span className="text-[10.5px] font-mono text-zinc-400">{nodes.length}</span>
+              <span className="tabular-nums text-[10.5px] font-mono text-zinc-400">{nodes.length}</span>
             </Button>
             <Button
               variant="bare"
               size="auto"
               role="tab"
+              id={`${sectionId}-tab-relays`}
+              aria-controls={`${sectionId}-panel-relays`}
+              tabIndex={topTab === "relays" ? 0 : -1}
               aria-selected={topTab === "relays"}
               onClick={() => setTopTab("relays")}
               className={cn(
@@ -1267,9 +1342,9 @@ export function NodesModal({
                   : "text-zinc-400 hover:text-zinc-200",
               )}
             >
-              <Radio className="w-3.5 h-3.5 text-amber-300" />
+              <Radio aria-hidden="true" className="w-3.5 h-3.5 text-amber-300" />
               <span>Wake Relays</span>
-              <span className="text-[10.5px] font-mono text-zinc-400">
+              <span className="tabular-nums text-[10.5px] font-mono text-zinc-400">
                 {onlineRelaysCount}/{wakeRelays.length}
               </span>
             </Button>
@@ -1281,7 +1356,7 @@ export function NodesModal({
             variant={connectOpen ? "primary" : "secondary"}
             onClick={() => setConnectOpen((v) => !v)}
           >
-            <Cable className="w-3.5 h-3.5" />
+            <Cable aria-hidden="true" className="w-3.5 h-3.5" />
             <span>Connect</span>
           </Button>
         </div>
@@ -1292,19 +1367,20 @@ export function NodesModal({
             variant={connectOpen ? "primary" : "secondary"}
             onClick={() => setConnectOpen((v) => !v)}
           >
-            <Cable className="w-3.5 h-3.5" />
+            <Cable aria-hidden="true" className="w-3.5 h-3.5" />
             <span>Connect Device</span>
           </Button>
           <Button
             size="icon-sm"
             title="Refresh Fleet"
+            aria-label="Refresh Fleet"
             onClick={() => void refreshAll(true)}
             disabled={loadingFleet}
           >
-            <RefreshCw className={cn("w-4 h-4", loadingFleet && "animate-spin")} />
+            <RefreshCw aria-hidden="true" className={cn("w-4 h-4", loadingFleet && "animate-spin")} />
           </Button>
           <Button size="icon-sm" onClick={onClose} aria-label="Close">
-            <X className="w-4 h-4" />
+            <X aria-hidden="true" className="w-4 h-4" />
           </Button>
         </div>
       </div>
@@ -1324,7 +1400,8 @@ export function NodesModal({
 
       {/* Main content */}
       {topTab === "relays" ? (
-        <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4">
+        <div role="tabpanel" id={`${sectionId}-panel-${topTab}`} aria-labelledby={`${sectionId}-tab-${topTab}`} className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 space-y-4">
+          {pendingConfirm && "relay" in pendingConfirm && confirmation}
           <div className="rounded-xl border border-white/[0.08] bg-agy-surface p-3.5 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
@@ -1343,13 +1420,15 @@ export function NodesModal({
               </div>
               <div className="flex items-center gap-2">
                 <input
+                  aria-label="Tên Wake Relay"
+                  spellCheck={false}
                   value={newRelayName}
                   onChange={(e) => setNewRelayName(e.target.value)}
                   onKeyDown={(e) => {
                     if (e.key === "Enter") void createRelay();
                   }}
                   placeholder="Tên relay (vd: Home-LAN-ESP32)"
-                  className="h-8 w-52 px-2.5 rounded-lg bg-agy-canvas border border-white/[0.09] text-xs text-zinc-100 placeholder:text-zinc-600 outline-none focus:border-agy-accent/50"
+                  className="h-8 w-52 px-2.5 rounded-lg bg-agy-canvas border border-white/[0.09] text-xs text-zinc-100 placeholder:text-zinc-500 outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-agy-accent/50"
                 />
                 <Button
                   size="sm"
@@ -1378,14 +1457,14 @@ export function NodesModal({
                 <div className="space-y-1.5">
                   <div className="flex items-center gap-2">
                     <span className="text-[11px] font-mono text-zinc-400 w-16 shrink-0">Token</span>
-                    <code className="flex-1 min-w-0 overflow-x-auto rounded-lg bg-agy-canvas border border-white/[0.08] px-2.5 py-1.5 text-[11.5px] font-mono text-amber-200 select-all">
+                    <code className="flex-1 min-w-0 overflow-x-auto overscroll-contain rounded-lg bg-agy-canvas border border-white/[0.08] px-2.5 py-1.5 text-[11.5px] font-mono text-amber-200 select-all">
                       {revealedRelay.token}
                     </code>
                     <CopyButton text={revealedRelay.token} onToast={onToast} />
                   </div>
                   <div className="flex items-center gap-2">
                     <span className="text-[11px] font-mono text-zinc-400 w-16 shrink-0">WS URL</span>
-                    <code className="flex-1 min-w-0 overflow-x-auto rounded-lg bg-agy-canvas border border-white/[0.08] px-2.5 py-1.5 text-[11.5px] font-mono text-zinc-200 select-all">
+                    <code className="flex-1 min-w-0 overflow-x-auto overscroll-contain rounded-lg bg-agy-canvas border border-white/[0.08] px-2.5 py-1.5 text-[11.5px] font-mono text-zinc-200 select-all">
                       {revealedRelay.wsUrl}
                     </code>
                     <CopyButton text={revealedRelay.wsUrl} onToast={onToast} />
@@ -1431,7 +1510,7 @@ export function NodesModal({
                           {relay.online ? "online" : "offline"}
                         </span>
                       </div>
-                      <div className="text-[11px] text-zinc-500 font-mono mt-0.5">
+                      <div className="tabular-nums text-[11px] text-zinc-500 font-mono mt-0.5">
                         {relay.firmwareVersion ? `fw ${relay.firmwareVersion} · ` : ""}
                         last seen: {formatTime(relay.lastSeenAt)}
                       </div>
@@ -1442,18 +1521,26 @@ export function NodesModal({
                       size="sm"
                       variant="secondary"
                       disabled={relayBusyId === relay.id}
-                      onClick={() => void rotateRelay(relay)}
+                      onClick={(e) => setPendingConfirm({
+                        kind: "rotateRelay", relay, trigger: e.currentTarget,
+                        message: `Rotate token của relay "${relay.name}"? Token cũ sẽ bị ngắt ngay lập tức.`,
+                        confirmLabel: "Rotate Token",
+                      })}
                     >
-                      <RotateCw className="w-3.5 h-3.5" />
+                      <RotateCw aria-hidden="true" className="w-3.5 h-3.5" />
                       <span>Rotate Token</span>
                     </Button>
                     <Button
                       size="sm"
                       variant="danger"
                       disabled={relayBusyId === relay.id}
-                      onClick={() => void removeRelay(relay)}
+                      onClick={(e) => setPendingConfirm({
+                        kind: "removeRelay", relay, trigger: e.currentTarget,
+                        message: `Xoá Wake Relay "${relay.name}" (${relay.id})?`,
+                        confirmLabel: "Xoá relay",
+                      })}
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
+                      <Trash2 aria-hidden="true" className="w-3.5 h-3.5" />
                       <span>Delete</span>
                     </Button>
                   </div>
@@ -1463,17 +1550,18 @@ export function NodesModal({
           </div>
         </div>
       ) : (
-        <div className="flex-1 min-h-0 flex flex-col md:flex-row">
+        <div role="tabpanel" id={`${sectionId}-panel-${topTab}`} aria-labelledby={`${sectionId}-tab-${topTab}`} className="flex-1 min-h-0 flex flex-col md:flex-row">
           {/* Mobile machine picker: search + status + horizontal chips (no cramped 208px list) */}
           <div className="md:hidden shrink-0 border-b border-white/[0.06] bg-agy-sidebar/40 px-2 py-2 space-y-1.5">
             <div className="flex items-center gap-1.5">
               <div className="relative flex-1 min-w-0">
-                <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <Search aria-hidden="true" className="w-3.5 h-3.5 text-zinc-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
+                  aria-label="Tìm máy"
                   value={filterQuery}
                   onChange={(e) => setFilterQuery(e.target.value)}
                   placeholder="Tìm máy…"
-                  className="w-full h-8 pl-8 pr-2.5 rounded-lg bg-agy-canvas border border-white/[0.08] text-xs text-zinc-100 placeholder:text-zinc-600 outline-none focus:border-agy-accent/50"
+                  className="w-full h-8 pl-8 pr-2.5 rounded-lg bg-agy-canvas border border-white/[0.08] text-xs text-zinc-100 placeholder:text-zinc-500 outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-agy-accent/50"
                 />
               </div>
               <div className="flex items-center gap-0.5 p-0.5 rounded-full bg-agy-canvas border border-white/[0.06] shrink-0">
@@ -1490,7 +1578,7 @@ export function NodesModal({
                     size="auto"
                     onClick={() => setFilterStatus(k)}
                     className={cn(
-                      "h-[26px] px-2 text-[10px] rounded-full",
+                      "tabular-nums h-[26px] px-2 text-[10px] rounded-full",
                       filterStatus === k
                         ? "bg-agy-elevated text-zinc-100"
                         : "text-zinc-400 hover:text-zinc-200",
@@ -1502,7 +1590,7 @@ export function NodesModal({
               </div>
             </div>
 
-            <div className="flex items-center gap-1.5 overflow-x-auto scrollbar-none">
+            <div className="flex items-center gap-1.5 overflow-x-auto overscroll-contain scrollbar-none">
               {filteredNodes.length === 0 ? (
                 <p className="px-1 py-1.5 text-[11.5px] text-zinc-500">
                   {nodes.length === 0
@@ -1517,6 +1605,7 @@ export function NodesModal({
                     <button
                       key={node.id}
                       type="button"
+                      aria-current={isActive}
                       onClick={() => selectNode(node)}
                       title={pm.label}
                       className={cn(
@@ -1529,12 +1618,12 @@ export function NodesModal({
                       <span className={cn("w-2 h-2 rounded-full shrink-0", pm.dotClass)} />
                       <span className="max-w-[150px] truncate">{node.name}</span>
                       {node.isVps && (
-                        <span className="text-[9px] font-mono px-1 rounded-full bg-white/[0.06] text-zinc-400">
+                        <span className="text-[9px] font-mono px-1 rounded-full font-medium bg-amber-400 text-zinc-950">
                           VPS
                         </span>
                       )}
                       {node.online && node.keyringLocked === true && (
-                        <Lock className="w-3 h-3 text-amber-300 shrink-0" />
+                        <Lock aria-hidden="true" className="w-3 h-3 text-amber-300 shrink-0" />
                       )}
                     </button>
                   );
@@ -1547,12 +1636,13 @@ export function NodesModal({
           <div className="hidden md:flex md:w-64 shrink-0 border-r border-white/[0.06] flex-col bg-agy-sidebar/40">
             <div className="p-2 space-y-1.5 border-b border-white/[0.06]">
               <div className="relative">
-                <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <Search aria-hidden="true" className="w-3.5 h-3.5 text-zinc-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
+                  aria-label="Tìm máy"
                   value={filterQuery}
                   onChange={(e) => setFilterQuery(e.target.value)}
                   placeholder="Tìm máy…"
-                  className="w-full h-8 pl-8 pr-2.5 rounded-lg bg-agy-canvas border border-white/[0.08] text-xs text-zinc-100 placeholder:text-zinc-600 outline-none focus:border-agy-accent/50"
+                  className="w-full h-8 pl-8 pr-2.5 rounded-lg bg-agy-canvas border border-white/[0.08] text-xs text-zinc-100 placeholder:text-zinc-500 outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-agy-accent/50"
                 />
               </div>
               <div className="flex items-center gap-1">
@@ -1569,7 +1659,7 @@ export function NodesModal({
                     size="auto"
                     onClick={() => setFilterStatus(k)}
                     className={cn(
-                      "px-2 py-0.5 text-[10.5px]",
+                      "tabular-nums px-2 py-0.5 text-[10.5px]",
                       filterStatus === k
                         ? "bg-agy-elevated text-zinc-100"
                         : "text-zinc-400 hover:text-zinc-200",
@@ -1581,7 +1671,7 @@ export function NodesModal({
               </div>
             </div>
 
-            <div className="flex-1 overflow-y-auto p-1.5 space-y-0.5">
+            <div className="flex-1 overflow-y-auto overscroll-contain p-1.5 space-y-0.5">
               {filteredNodes.length === 0 && (
                 <p className="px-2 py-3 text-[11.5px] text-zinc-500 leading-relaxed">
                   {nodes.length === 0
@@ -1593,17 +1683,19 @@ export function NodesModal({
                 const pm = getPowerStateMeta(node);
                 const wakeable = canWakeNode(node);
                 return (
-                  <div
+                  <button
+                    type="button"
+                    aria-current={node.id === selectedId}
                     key={node.id}
                     className={cn(
-                      "group rounded-lg px-2 py-1.5 cursor-pointer border transition-colors",
+                      "group w-full text-left rounded-lg px-2 py-1.5 cursor-pointer border transition-colors",
                       node.id === selectedId
                         ? "bg-white/[0.07] border-white/[0.1]"
                         : "border-transparent hover:bg-white/[0.04]",
                     )}
                     onClick={() => selectNode(node)}
                   >
-                    <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="flex items-center gap-1.5 min-w-0">
                       <span
                         title={pm.label}
                         className={cn("w-2 h-2 rounded-full shrink-0", pm.dotClass)}
@@ -1618,11 +1710,11 @@ export function NodesModal({
                       )}
                       {node.online && node.keyringLocked === true && (
                         <span title="GNOME keyring locked">
-                          <Lock className="w-3 h-3 text-amber-300 shrink-0" />
+                          <Lock aria-hidden="true" className="w-3 h-3 text-amber-300 shrink-0" />
                         </span>
                       )}
-                    </div>
-                    <div className="pl-3.5 mt-0.5 flex items-center justify-between gap-1 text-[10.5px] text-zinc-500">
+                    </span>
+                    <span className="pl-3.5 mt-0.5 flex items-center justify-between gap-1 text-[10.5px] text-zinc-500">
                       <span className="truncate">
                         {node.hostname || node.id}
                         {node.platform ? ` · ${node.platform}` : ""}
@@ -1632,8 +1724,8 @@ export function NodesModal({
                           {node.powerState !== "active" ? node.powerState : ""}
                         </span>
                       )}
-                    </div>
-                  </div>
+                    </span>
+                  </button>
                 );
               })}
             </div>
@@ -1656,14 +1748,19 @@ export function NodesModal({
                       {renamingId === selectedNode.id ? (
                         <div className="flex items-center gap-1.5">
                           <input
+                            aria-label="Tên máy"
                             autoFocus
+                            onFocus={(e) => e.currentTarget.select()}
                             value={renameDraft}
                             onChange={(e) => setRenameDraft(e.target.value)}
                             onKeyDown={(e) => {
                               if (e.key === "Enter") void commitRename();
-                              if (e.key === "Escape") setRenamingId(null);
+                              if (e.key === "Escape") {
+                                e.preventDefault();
+                                setRenamingId(null);
+                              }
                             }}
-                            className="h-7 px-2 rounded-lg bg-agy-canvas border border-agy-accent/50 text-xs text-zinc-100 outline-none"
+                            className="h-7 px-2 rounded-lg bg-agy-canvas border border-agy-accent/50 text-xs text-zinc-100 outline-none focus:ring-2 focus:ring-agy-accent/40"
                           />
                           <Button
                             size="sm"
@@ -1691,12 +1788,13 @@ export function NodesModal({
                           <Button
                             size="icon-xs"
                             title="Rename machine"
+                            aria-label="Rename machine"
                             onClick={() => {
                               setRenamingId(selectedNode.id);
                               setRenameDraft(selectedNode.name);
                             }}
                           >
-                            <Pencil className="w-3 h-3" />
+                            <Pencil aria-hidden="true" className="w-3 h-3" />
                           </Button>
                           {selectedPowerMeta && (
                             <span
@@ -1711,7 +1809,7 @@ export function NodesModal({
                           )}
                           {wakingNodeId === selectedNode.id && (
                             <span className="inline-flex items-center gap-1 text-[11px] font-mono text-amber-300">
-                              <Loader2 className="w-3 h-3 animate-spin" />
+                              <Loader2 aria-hidden="true" className="w-3 h-3 animate-spin" />
                               waking…
                             </span>
                           )}
@@ -1729,7 +1827,7 @@ export function NodesModal({
                             onClose();
                           }}
                         >
-                          <ExternalLink className="w-3.5 h-3.5" />
+                          <ExternalLink aria-hidden="true" className="w-3.5 h-3.5" />
                           <span>Open Workspace</span>
                         </Button>
                       )}
@@ -1740,11 +1838,12 @@ export function NodesModal({
                           disabled={updatingNode}
                           onClick={() => void triggerAgentUpdate(selectedNode)}
                           title="Self-update sf agent"
+                          aria-label="Self-update sf agent"
                         >
                           {updatingNode ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            <Loader2 aria-hidden="true" className="w-3.5 h-3.5 animate-spin" />
                           ) : (
-                            <ArrowUpCircle className="w-3.5 h-3.5" />
+                            <ArrowUpCircle aria-hidden="true" className="w-3.5 h-3.5" />
                           )}
                           <span className="hidden sm:inline">Update</span>
                         </Button>
@@ -1753,9 +1852,14 @@ export function NodesModal({
                         size="sm"
                         variant="danger"
                         title="Delete machine"
-                        onClick={() => void removeNode(selectedNode)}
+                        aria-label="Delete machine"
+                        onClick={(e) => setPendingConfirm({
+                          kind: "removeNode", node: selectedNode, trigger: e.currentTarget,
+                          message: `Xoá machine "${selectedNode.name}" khỏi ssh-fleet & Token Studio? Toàn bộ project và chat gắn với node này sẽ bị xoá.`,
+                          confirmLabel: "Xoá machine",
+                        })}
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
+                        <Trash2 aria-hidden="true" className="w-3.5 h-3.5" />
                         <span className="hidden sm:inline">Delete</span>
                       </Button>
                     </div>
@@ -1781,7 +1885,7 @@ export function NodesModal({
                     {selectedNode.version && (
                       <span className="shrink-0 whitespace-nowrap">{formatVersion(selectedNode.version)}</span>
                     )}
-                    <span className="shrink-0 whitespace-nowrap">seen: {formatTime(selectedNode.lastSeenAt)}</span>
+                    <span className="tabular-nums shrink-0 whitespace-nowrap">seen: {formatTime(selectedNode.lastSeenAt)}</span>
                   </div>
 
                   {/* Power & WoL control bar */}
@@ -1793,7 +1897,7 @@ export function NodesModal({
                         disabled={powerBusy}
                         onClick={() => setWakePanelOpen((v) => !v)}
                       >
-                        <Zap className="w-3.5 h-3.5" />
+                        <Zap aria-hidden="true" className="w-3.5 h-3.5" />
                         <span>Wake</span>
                       </Button>
                     )}
@@ -1811,7 +1915,7 @@ export function NodesModal({
                             )
                           }
                         >
-                          <Coffee className="w-3.5 h-3.5" />
+                          <Coffee aria-hidden="true" className="w-3.5 h-3.5" />
                           <span>{isKeepAwake ? "Keep-Awake: ON" : "Keep-Awake"}</span>
                         </Button>
                         {!selectedNode.isVps && (
@@ -1822,33 +1926,25 @@ export function NodesModal({
                               disabled={powerBusy}
                               onClick={() => void runPowerAction(selectedNode, "soft-sleep")}
                             >
-                              <Moon className="w-3.5 h-3.5" />
+                              <Moon aria-hidden="true" className="w-3.5 h-3.5" />
                               <span>Soft Sleep</span>
                             </Button>
                             <Button
                               size="sm"
                               variant="secondary"
                               disabled={powerBusy}
-                              onClick={() =>
-                                void runPowerAction(selectedNode, "hard-sleep", {
-                                  confirmMsg: `Đưa "${selectedNode.name}" vào Hard Sleep (S3)? Nếu không có ESP32 Wake Relay cùng LAN sẽ không wake từ xa được.`,
-                                })
-                              }
+                              onClick={(e) => runPowerAction(selectedNode, "hard-sleep", { trigger: e.currentTarget })}
                             >
-                              <Power className="w-3.5 h-3.5" />
+                              <Power aria-hidden="true" className="w-3.5 h-3.5" />
                               <span>Hard Sleep</span>
                             </Button>
                             <Button
                               size="sm"
                               variant="danger"
                               disabled={powerBusy}
-                              onClick={() =>
-                                void runPowerAction(selectedNode, "poweroff", {
-                                  confirmMsg: `Tắt nguồn hoàn toàn "${selectedNode.name}"?`,
-                                })
-                              }
+                              onClick={(e) => runPowerAction(selectedNode, "poweroff", { trigger: e.currentTarget })}
                             >
-                              <PowerOff className="w-3.5 h-3.5" />
+                              <PowerOff aria-hidden="true" className="w-3.5 h-3.5" />
                               <span>Power Off</span>
                             </Button>
                           </>
@@ -1863,7 +1959,7 @@ export function NodesModal({
                         onClick={toggleWolPanel}
                         className="sm:ml-auto"
                       >
-                        <Wifi className="w-3.5 h-3.5 text-amber-300" />
+                        <Wifi aria-hidden="true" className="w-3.5 h-3.5 text-amber-300" />
                         <span>
                           {selectedNode.wol?.wakeRelayId
                             ? `WoL: ${selectedNode.wol.mac}`
@@ -1872,6 +1968,7 @@ export function NodesModal({
                       </Button>
                     )}
                   </div>
+                  {(pendingConfirm?.kind === "power" || pendingConfirm?.kind === "removeNode") && confirmation}
 
                   {/* Wake inline confirmation + optional GNOME keyring password */}
                   {wakePanelOpen && selectedCanWake && (
@@ -1882,6 +1979,7 @@ export function NodesModal({
                           : `Gửi Wake-on-LAN tới ${selectedNode.wol?.mac || selectedNode.name}:`}
                       </span>
                       <input
+                        aria-label="Mật khẩu keyring khi đánh thức"
                         type="password"
                         autoComplete="off"
                         value={wakeKeyringPassword}
@@ -1894,7 +1992,7 @@ export function NodesModal({
                           }
                         }}
                         placeholder="GNOME keyring password (tùy chọn, Linux)"
-                        className="flex-1 min-w-52 h-8 px-2.5 rounded-lg bg-agy-surface border border-white/[0.09] text-xs text-zinc-100 placeholder:text-zinc-600 outline-none focus:border-agy-accent/50"
+                        className="flex-1 min-w-52 h-8 px-2.5 rounded-lg bg-agy-surface border border-white/[0.09] text-xs text-zinc-100 placeholder:text-zinc-500 outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-agy-accent/50"
                       />
                       <Button
                         size="sm"
@@ -1925,7 +2023,7 @@ export function NodesModal({
                   {selectedNode.online &&
                     (selectedNode.keyringLocked === true || Boolean(selectedNode.keyringUnlockError)) && (
                       <div className="rounded-lg border border-amber-400/25 bg-amber-950/25 px-2.5 py-2 flex flex-wrap items-center gap-2">
-                        <KeyRound className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                        <KeyRound aria-hidden="true" className="w-3.5 h-3.5 text-amber-300 shrink-0" />
                         <span className="text-[11.5px] text-amber-200">
                           Keyring đang khóa
                           {selectedNode.keyringUnlockError
@@ -1934,6 +2032,7 @@ export function NodesModal({
                           :
                         </span>
                         <input
+                          aria-label="Mật khẩu GNOME keyring"
                           type="password"
                           autoComplete="off"
                           value={unlockPassword}
@@ -1942,7 +2041,7 @@ export function NodesModal({
                             if (e.key === "Enter") void submitUnlockKeyring();
                           }}
                           placeholder="Mật khẩu GNOME keyring…"
-                          className="flex-1 min-w-48 h-8 px-2.5 rounded-lg bg-agy-canvas border border-white/[0.09] text-xs text-zinc-100 placeholder:text-zinc-600 outline-none focus:border-agy-accent/50"
+                          className="flex-1 min-w-48 h-8 px-2.5 rounded-lg bg-agy-canvas border border-white/[0.09] text-xs text-zinc-100 placeholder:text-zinc-500 outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-agy-accent/50"
                         />
                         <Button
                           size="sm"
@@ -1960,43 +2059,50 @@ export function NodesModal({
                     <div className="rounded-lg border border-white/[0.09] bg-agy-canvas p-2.5 space-y-2">
                       <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
                         <div>
-                          <label className="block text-[10.5px] text-zinc-400 mb-1">MAC Address</label>
+                          <label htmlFor={`${wolId}-mac`} className="block text-[10.5px] text-zinc-400 mb-1">MAC Address</label>
                           <input
+                            spellCheck={false}
+                            id={`${wolId}-mac`}
                             value={wolMac}
                             onChange={(e) => setWolMac(e.target.value)}
                             placeholder="aa:bb:cc:dd:ee:ff"
-                            className="w-full h-8 px-2.5 rounded-lg bg-agy-surface border border-white/[0.09] text-xs font-mono text-zinc-100 outline-none focus:border-agy-accent/50"
+                            className="w-full h-8 px-2.5 rounded-lg bg-agy-surface border border-white/[0.09] text-xs font-mono text-zinc-100 outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-agy-accent/50"
                           />
                         </div>
                         <div>
-                          <label className="block text-[10.5px] text-zinc-400 mb-1">
+                          <label htmlFor={`${wolId}-ip`} className="block text-[10.5px] text-zinc-400 mb-1">
                             Broadcast IP (optional)
                           </label>
                           <input
+                            spellCheck={false}
+                            id={`${wolId}-ip`}
                             value={wolBroadcast}
                             onChange={(e) => setWolBroadcast(e.target.value)}
                             placeholder="192.168.1.255"
-                            className="w-full h-8 px-2.5 rounded-lg bg-agy-surface border border-white/[0.09] text-xs font-mono text-zinc-100 outline-none focus:border-agy-accent/50"
+                            className="w-full h-8 px-2.5 rounded-lg bg-agy-surface border border-white/[0.09] text-xs font-mono text-zinc-100 outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-agy-accent/50"
                           />
                         </div>
                         <div>
-                          <label className="block text-[10.5px] text-zinc-400 mb-1">UDP Port</label>
+                          <label htmlFor={`${wolId}-port`} className="block text-[10.5px] text-zinc-400 mb-1">UDP Port</label>
                           <input
+                            id={`${wolId}-port`}
+                            inputMode="numeric"
                             value={wolPort}
                             onChange={(e) => setWolPort(e.target.value)}
                             placeholder="9"
-                            className="w-full h-8 px-2.5 rounded-lg bg-agy-surface border border-white/[0.09] text-xs font-mono text-zinc-100 outline-none focus:border-agy-accent/50"
+                            className="tabular-nums w-full h-8 px-2.5 rounded-lg bg-agy-surface border border-white/[0.09] text-xs font-mono text-zinc-100 outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-agy-accent/50"
                           />
                         </div>
                         <div>
-                          <label className="block text-[10.5px] text-zinc-400 mb-1">
+                          <label htmlFor={`${wolId}-relay`} className="block text-[10.5px] text-zinc-400 mb-1">
                             ESP32 Wake Relay
                           </label>
                           <div className="relative">
                             <select
+                              id={`${wolId}-relay`}
                               value={wolRelayId}
                               onChange={(e) => setWolRelayId(e.target.value)}
-                              className="w-full h-8 appearance-none pl-2.5 pr-8 rounded-lg bg-agy-surface border border-white/[0.09] text-xs text-zinc-100 cursor-pointer outline-none focus:border-agy-accent/50 [color-scheme:dark]"
+                              className="w-full h-8 appearance-none pl-2.5 pr-8 rounded-lg bg-agy-surface border border-white/[0.09] text-xs text-zinc-100 cursor-pointer outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-agy-accent/50 [color-scheme:dark]"
                             >
                               <option value="">-- Select relay --</option>
                               {wakeRelays.map((r) => (
@@ -2005,7 +2111,7 @@ export function NodesModal({
                                 </option>
                               ))}
                             </select>
-                            <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400" />
+                            <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400" />
                           </div>
                         </div>
                       </div>
@@ -2064,7 +2170,7 @@ export function NodesModal({
                           : "text-zinc-400 hover:text-zinc-200",
                       )}
                     >
-                      <Folder className="w-3.5 h-3.5" />
+                      <Folder aria-hidden="true" className="w-3.5 h-3.5" />
                       <span>Files &amp; Editor</span>
                     </Button>
                     <Button
@@ -2078,7 +2184,7 @@ export function NodesModal({
                           : "text-zinc-400 hover:text-zinc-200",
                       )}
                     >
-                      <Terminal className="w-3.5 h-3.5" />
+                      <Terminal aria-hidden="true" className="w-3.5 h-3.5" />
                       <span>Terminal</span>
                     </Button>
                   </div>
@@ -2088,7 +2194,7 @@ export function NodesModal({
                 {detailTab === "files" ? (
                   <>
                     <div className="h-10 px-2.5 flex items-center gap-1 border-b border-white/[0.06] shrink-0">
-                      <div className="flex items-center gap-0.5 min-w-0 flex-1 overflow-x-auto scrollbar-none text-[11.5px] font-mono">
+                      <div className="flex items-center gap-0.5 min-w-0 flex-1 overflow-x-auto overscroll-contain scrollbar-none text-[11.5px] font-mono">
                         <Button
                           variant="bare"
                           size="auto"
@@ -2101,7 +2207,7 @@ export function NodesModal({
                           const target = crumbs.slice(0, i + 1).join("/");
                           return (
                             <span key={target} className="flex items-center gap-0.5 shrink-0">
-                              <ChevronRight className="w-3 h-3 text-zinc-600" />
+                              <ChevronRight aria-hidden="true" className="w-3 h-3 text-zinc-500" />
                               <Button
                                 variant="bare"
                                 size="auto"
@@ -2117,25 +2223,28 @@ export function NodesModal({
                       <Button
                         size="icon-sm"
                         title="Refresh"
+                        aria-label="Refresh"
                         onClick={() => void loadDir(selectedNode.id, cwd)}
                       >
-                        <RefreshCw className={cn("w-4 h-4", loadingDir && "animate-spin")} />
+                        <RefreshCw aria-hidden="true" className={cn("w-4 h-4", loadingDir && "animate-spin")} />
                       </Button>
                       <Button
                         size="icon-sm"
                         disabled={isDriveListRoot}
                         title={isDriveListRoot ? "Chọn ổ đĩa trước khi tạo file" : "New file"}
+                        aria-label="New file"
                         onClick={() => setCreating("file")}
                       >
-                        <FilePlus className="w-4 h-4" />
+                        <FilePlus aria-hidden="true" className="w-4 h-4" />
                       </Button>
                       <Button
                         size="icon-sm"
                         disabled={isDriveListRoot}
                         title={isDriveListRoot ? "Chọn ổ đĩa trước khi tạo thư mục" : "New folder"}
+                        aria-label="New folder"
                         onClick={() => setCreating("directory")}
                       >
-                        <FolderPlus className="w-4 h-4" />
+                        <FolderPlus aria-hidden="true" className="w-4 h-4" />
                       </Button>
                     </div>
 
@@ -2145,15 +2254,20 @@ export function NodesModal({
                           {creating === "file" ? "File mới:" : "Thư mục mới:"}
                         </span>
                         <input
+                          aria-label="Tên file hoặc thư mục mới"
+                          spellCheck={false}
                           autoFocus
                           value={newEntryName}
                           onChange={(e) => setNewEntryName(e.target.value)}
                           onKeyDown={(e) => {
                             if (e.key === "Enter") void submitNewEntry();
-                            if (e.key === "Escape") setCreating(null);
+                            if (e.key === "Escape") {
+                              e.preventDefault();
+                              setCreating(null);
+                            }
                           }}
                           placeholder={cwd ? `${cwd}/…` : "tên…"}
-                          className="flex-1 min-w-0 h-8 px-2.5 rounded-lg bg-agy-canvas border border-white/[0.09] text-xs font-mono text-zinc-100 outline-none focus:border-agy-accent/50"
+                          className="flex-1 min-w-0 h-8 px-2.5 rounded-lg bg-agy-canvas border border-white/[0.09] text-xs font-mono text-zinc-100 outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-agy-accent/50"
                         />
                         <Button size="sm" variant="secondary" onClick={() => void submitNewEntry()}>
                           Create
@@ -2162,6 +2276,11 @@ export function NodesModal({
                     )}
 
                     {/* Two-pane Explorer: folder tree (left) + folder entries (right) */}
+                    {pendingConfirm?.kind === "removeEntry" && (
+                      <div className="px-2.5 py-2 border-b border-white/[0.06] shrink-0">
+                        {confirmation}
+                      </div>
+                    )}
                     <div
                       className={cn(
                         "flex min-h-0",
@@ -2175,10 +2294,10 @@ export function NodesModal({
                       ) : (
                         <>
                           {/* Left: folder tree */}
-                          <div className="hidden sm:block w-52 lg:w-60 shrink-0 border-r border-white/[0.06] overflow-y-auto py-1 bg-agy-sidebar/35">
+                          <div className="hidden sm:block w-52 lg:w-60 shrink-0 border-r border-white/[0.06] overflow-y-auto overscroll-contain py-1 bg-agy-sidebar/35">
                             {treeCache[""] === undefined ? (
                               <div className="px-3 py-4 text-xs text-zinc-500">
-                                {loadingDir ? "Loading..." : "No folders"}
+                                {loadingDir ? "Loading…" : "No folders"}
                               </div>
                             ) : (treeCache[""]?.length ?? 0) === 0 ? (
                               <div className="px-3 py-4 text-xs text-zinc-500">No folders</div>
@@ -2188,7 +2307,7 @@ export function NodesModal({
                           </div>
 
                           {/* Right: children of selected folder */}
-                          <div className="flex-1 min-w-0 overflow-y-auto">
+                          <div className="flex-1 min-w-0 overflow-y-auto overscroll-contain">
                             {dirError ? (
                               <p className="px-3 py-4 text-xs text-rose-300">{dirError}</p>
                             ) : entries.length === 0 && !loadingDir ? (
@@ -2199,40 +2318,47 @@ export function NodesModal({
                                 return (
                                   <div
                                     key={entry.path}
-                                    className="group flex items-center gap-2 px-2.5 py-1.5 hover:bg-white/[0.04] cursor-pointer border-b border-white/[0.03]"
-                                    onClick={() =>
-                                      entry.type === "directory"
-                                        ? void loadDir(selectedNode.id, entry.path)
-                                        : void openFile(entry.path)
-                                    }
+                                    className="group flex items-center gap-2 px-2.5 hover:bg-white/[0.04] border-b border-white/[0.03]"
                                   >
-                                    {isDrive ? (
-                                      <HardDrive className="w-3.5 h-3.5 text-coastal-300 shrink-0" />
-                                    ) : entry.type === "directory" ? (
-                                      <Folder className="w-3.5 h-3.5 text-amber-400/70 shrink-0" />
-                                    ) : (
-                                      <FileCode2 className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
-                                    )}
-                                    <span className="flex-1 min-w-0 truncate text-xs font-mono text-zinc-200">
-                                      {entry.name}
-                                    </span>
-                                    <span className="text-[10px] text-zinc-600 font-mono shrink-0 hidden sm:inline">
-                                      {entry.type === "file" ? formatSize(entry.size) : ""}
-                                    </span>
-                                    <span className="text-[10px] text-zinc-600 font-mono shrink-0 hidden md:inline">
-                                      {formatTime(entry.mtimeMs)}
-                                    </span>
+                                    <button
+                                      type="button"
+                                      className="flex flex-1 min-w-0 items-center gap-2 py-1.5 text-left tabular-nums"
+                                      onClick={() =>
+                                        entry.type === "directory"
+                                          ? void loadDir(selectedNode.id, entry.path)
+                                          : void openFile(entry.path)
+                                      }
+                                    >
+                                      {isDrive ? (
+                                        <HardDrive aria-hidden="true" className="w-3.5 h-3.5 text-coastal-300 shrink-0" />
+                                      ) : entry.type === "directory" ? (
+                                        <Folder aria-hidden="true" className="w-3.5 h-3.5 text-amber-400/70 shrink-0" />
+                                      ) : (
+                                        <FileCode2 aria-hidden="true" className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                                      )}
+                                      <span className="flex-1 min-w-0 truncate text-xs font-mono text-zinc-200">
+                                        {entry.name}
+                                      </span>
+                                      <span className="text-[10px] text-zinc-500 font-mono shrink-0 hidden sm:inline">
+                                        {entry.type === "file" ? formatSize(entry.size) : ""}
+                                      </span>
+                                      <span className="text-[10px] text-zinc-500 font-mono shrink-0 hidden md:inline">
+                                        {formatTime(entry.mtimeMs)}
+                                      </span>
+                                    </button>
                                     {!isDrive && (
                                       <Button
                                         size="icon-xs"
-                                        className="opacity-0 group-hover:opacity-100 hover:text-rose-300 shrink-0"
+                                        className="opacity-75 sm:opacity-0 sm:group-hover:opacity-100 sm:pointer-coarse:opacity-75 focus-visible:opacity-100 hover:text-rose-300 shrink-0"
                                         title="Delete on remote"
-                                        onClick={(e) => {
-                                          e.stopPropagation();
-                                          void removeEntry(entry);
-                                        }}
+                                        aria-label={`Delete ${entry.name} on remote`}
+                                        onClick={(e) => setPendingConfirm({
+                                          kind: "removeEntry", trigger: e.currentTarget, nodeId: selectedNode.id, entry,
+                                          message: `Xoá ${entry.type === "directory" ? "thư mục (đệ quy)" : "file"} "${entry.path}" trên máy remote?`,
+                                          confirmLabel: "Xoá",
+                                        })}
                                       >
-                                        <Trash2 className="w-3 h-3" />
+                                        <Trash2 aria-hidden="true" className="w-3 h-3" />
                                       </Button>
                                     )}
                                   </div>
@@ -2292,7 +2418,7 @@ export function NodesModal({
                               setWakePanelOpen(true);
                             }}
                           >
-                            <Zap className="w-3.5 h-3.5" />
+                            <Zap aria-hidden="true" className="w-3.5 h-3.5" />
                             <span>Wake Machine</span>
                           </Button>
                         )}

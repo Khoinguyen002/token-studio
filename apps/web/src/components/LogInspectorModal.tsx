@@ -24,8 +24,9 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { api, buildWsUrl } from "../lib/api";
+import { InlineConfirm, handleTabListKeyDown } from "./ui/InlineConfirm";
 import { ModalShell } from "./ModalShell";
 import type { NotifyFn } from "./ToastViewport";
 import { Button } from "./ui/Button";
@@ -266,7 +267,7 @@ function InputInspectorSection({ detail }: { detail: LlmRequestDetail }) {
                 <div className="px-3 py-1 bg-amber-500/10 border-b border-amber-500/20 text-[10px] font-mono text-amber-300">
                   system / instructions ({topSystemText.length.toLocaleString()} chars)
                 </div>
-                <pre className="p-3 font-mono text-[11px] text-zinc-200 whitespace-pre-wrap break-words max-h-72 overflow-y-auto">
+                <pre className="p-3 font-mono text-[11px] text-zinc-200 whitespace-pre-wrap break-words max-h-72 overflow-y-auto overscroll-contain">
                   {rawMode ? JSON.stringify(detail.systemPrompt, null, 2) : topSystemText}
                 </pre>
               </div>
@@ -276,7 +277,7 @@ function InputInspectorSection({ detail }: { detail: LlmRequestDetail }) {
                 <div className="px-3 py-1 bg-amber-500/10 border-b border-amber-500/20 text-[10px] font-mono text-amber-300">
                   {m.badge} ({m.readable.length.toLocaleString()} chars)
                 </div>
-                <pre className="p-3 font-mono text-[11px] text-zinc-200 whitespace-pre-wrap break-words max-h-72 overflow-y-auto">
+                <pre className="p-3 font-mono text-[11px] text-zinc-200 whitespace-pre-wrap break-words max-h-72 overflow-y-auto overscroll-contain">
                   {rawMode ? JSON.stringify(m.raw, null, 2) : m.readable}
                 </pre>
               </div>
@@ -293,7 +294,7 @@ function InputInspectorSection({ detail }: { detail: LlmRequestDetail }) {
           onClick={() => setToolsListOpen((v) => !v)}
           className="gap-1.5 font-semibold text-coastal-300 hover:text-coastal-200"
         >
-          {toolsListOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+          {toolsListOpen ? <ChevronDown aria-hidden="true" className="w-3.5 h-3.5" /> : <ChevronRight aria-hidden="true" className="w-3.5 h-3.5" />}
           <span>Tools Loaded ({tools.length})</span>
         </Button>
 
@@ -303,7 +304,7 @@ function InputInspectorSection({ detail }: { detail: LlmRequestDetail }) {
               Không có tool schema nào được gửi lên model.
             </div>
           ) : rawMode ? (
-            <pre className="p-3 rounded-lg bg-agy-surface border border-white/[0.08] font-mono text-[11px] text-zinc-400 whitespace-pre-wrap break-words max-h-72 overflow-y-auto">
+            <pre className="p-3 rounded-lg bg-agy-surface border border-white/[0.08] font-mono text-[11px] text-zinc-400 whitespace-pre-wrap break-words max-h-72 overflow-y-auto overscroll-contain">
               {JSON.stringify(tools, null, 2)}
             </pre>
           ) : (
@@ -318,15 +319,16 @@ function InputInspectorSection({ detail }: { detail: LlmRequestDetail }) {
 
                 return (
                   <div key={idx} className="rounded-lg border border-white/[0.08] bg-agy-surface/75 overflow-hidden">
-                    <div
+                    <button type="button"
+                      aria-expanded={open}
                       onClick={() => setExpandedTools((p) => ({ ...p, [idx]: !open }))}
-                      className="px-2.5 py-1.5 flex items-center justify-between gap-2 cursor-pointer hover:bg-white/[0.05]"
+                      className="w-full text-left px-2.5 py-1.5 flex items-center justify-between gap-2 cursor-pointer hover:bg-white/[0.05]"
                     >
-                      <div className="flex items-center gap-1.5 min-w-0 font-mono text-[11px]">
+                      <span className="flex items-center gap-1.5 min-w-0 font-mono text-[11px]">
                         {open ? (
-                          <ChevronDown className="w-3 h-3 text-zinc-500 shrink-0" />
+                          <ChevronDown aria-hidden="true" className="w-3 h-3 text-zinc-500 shrink-0" />
                         ) : (
-                          <ChevronRight className="w-3 h-3 text-zinc-500 shrink-0" />
+                          <ChevronRight aria-hidden="true" className="w-3 h-3 text-zinc-500 shrink-0" />
                         )}
                         <span className="text-coastal-300 font-medium">{name}</span>
                         <span className="px-1 py-px rounded-full bg-zinc-700 text-zinc-100 text-[10px]">
@@ -337,10 +339,10 @@ function InputInspectorSection({ detail }: { detail: LlmRequestDetail }) {
                             — {desc.split("\n")[0]}
                           </span>
                         )}
-                      </div>
-                    </div>
+                      </span>
+                    </button>
                     {open && (
-                      <pre className="px-3 py-2 border-t border-white/[0.06] bg-agy-code font-mono text-[11px] text-zinc-300 whitespace-pre-wrap break-words max-h-60 overflow-y-auto">
+                      <pre className="px-3 py-2 border-t border-white/[0.06] bg-agy-code font-mono text-[11px] text-zinc-300 whitespace-pre-wrap break-words max-h-60 overflow-y-auto overscroll-contain">
                         {JSON.stringify(rawTool, null, 2)}
                       </pre>
                     )}
@@ -372,7 +374,7 @@ function InputInspectorSection({ detail }: { detail: LlmRequestDetail }) {
                     {m.readable.length.toLocaleString()} chars
                   </span>
                 </div>
-                <pre className="p-3 font-mono text-[11px] text-zinc-200 whitespace-pre-wrap break-words max-h-80 overflow-y-auto">
+                <pre className="p-3 font-mono text-[11px] text-zinc-200 whitespace-pre-wrap break-words max-h-80 overflow-y-auto overscroll-contain">
                   {rawMode ? JSON.stringify(m.raw, null, 2) : m.readable}
                 </pre>
               </div>
@@ -388,7 +390,7 @@ function VpnInfo({ vpn, compact = false }: { vpn?: TurnVpnProbe; compact?: boole
   if (!vpn) return null;
   const ok = vpn.status === "Connected";
   return (
-    <div className={`flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] font-mono break-all ${compact ? "" : "rounded-lg border border-white/10 bg-agy-surface/60 p-3"}`}
+    <span className={`flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] font-mono break-all ${compact ? "" : "rounded-lg border border-white/10 bg-agy-surface/60 p-3"}`}
       title="IP và thời gian đo qua cùng VPN Gate của turn, không phải IP do provider xác nhận">
       <span className={ok ? "text-emerald-400" : "text-amber-300"}>VPN · {vpn.status}</span>
       <span className="text-zinc-200" title={vpn.nodeId}>{vpn.node}</span>
@@ -398,13 +400,13 @@ function VpnInfo({ vpn, compact = false }: { vpn?: TurnVpnProbe; compact?: boole
       )}
       {vpn.latencyMs != null && <span className="text-zinc-400">{vpn.latencyMs} ms</span>}
       {!compact && (
-        <div className="w-full text-zinc-400">
+        <span className="w-full text-zinc-400">
           {ok ? "IP và độ trễ đo qua gate của turn" : vpn.status === "Blocked"
             ? "Cấu hình gate bị chặn" : "Không xác minh được IP đầu ra"}
           {vpn.nodeId && ` · ${vpn.nodeId}`}
-        </div>
+        </span>
       )}
-    </div>
+    </span>
   );
 }
 
@@ -435,6 +437,12 @@ export function LogInspectorModal({
   embedded = false,
 }: LogInspectorModalProps) {
   const [tab, setTab] = useState<"llm" | "events" | "trace">("llm");
+  const logsId = useId();
+  const detailId = useId();
+  const clearTrigger = useRef<HTMLButtonElement>(null);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [clearingLogs, setClearingLogs] = useState(false);
+  useEffect(() => setConfirmClear(false), [open, tab]);
   const [scopeCurrentSession, setScopeCurrentSession] = useState(false);
   const [stats, setStats] = useState<LogsStatsResponse | null>(null);
 
@@ -616,6 +624,26 @@ export function LogInspectorModal({
     });
   };
 
+  const clearAllLogs = async () => {
+    if (clearingLogs) return;
+    setClearingLogs(true);
+    setConfirmClear(false);
+    clearTrigger.current?.focus();
+    try {
+      await api.clearLogs();
+      selectLlm(null);
+      setTraceTurnId(null);
+      setTraceData(null);
+      setTab((current) => current === "trace" ? "llm" : current);
+      void loadStatsAndLists();
+      onToast("Đã xóa toàn bộ logs.", "success");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to clear logs", "error");
+    } finally {
+      setClearingLogs(false);
+    }
+  };
+
   const content = (
     <>
         {/* Header */}
@@ -629,7 +657,7 @@ export function LogInspectorModal({
           {!embedded && (
           <div className="flex items-center justify-between gap-2 min-w-0">
             <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100 min-w-0">
-              <ScrollText className="w-4 h-4 text-amber-400 shrink-0" />
+              <ScrollText aria-hidden="true" className="w-4 h-4 text-amber-400 shrink-0" />
               <span className="truncate">Observability & LLM Wire Inspector</span>
             </div>
             <Button
@@ -638,14 +666,15 @@ export function LogInspectorModal({
               aria-label="Close logs inspector"
               className="shrink-0 lg:hidden"
             >
-              <X className="w-5 h-5 sm:w-4 sm:h-4" />
+              <X aria-hidden="true" className="w-5 h-5 sm:w-4 sm:h-4" />
             </Button>
           </div>
           )}
 
-          <div className="flex items-center justify-between gap-2 sm:gap-3 flex-1 min-w-0 overflow-x-auto scrollbar-none">
+          <div className="flex items-center justify-between gap-2 sm:gap-3 flex-1 min-w-0 overflow-x-auto overscroll-contain scrollbar-none">
             <SlidingTabList
               role="tablist"
+              onKeyDown={handleTabListKeyDown}
               aria-label="Log inspector views"
               activeKey={tab}
               indicatorClassName={
@@ -659,6 +688,9 @@ export function LogInspectorModal({
                 variant="bare"
                 size="auto"
                 role="tab"
+                id={`${logsId}-tab-llm`}
+                aria-controls={`${logsId}-panel-llm`}
+                tabIndex={tab === "llm" ? 0 : -1}
                 aria-selected={tab === "llm"}
                 onClick={() => setTab("llm")}
                 className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 text-xs ${
@@ -671,6 +703,9 @@ export function LogInspectorModal({
                 variant="bare"
                 size="auto"
                 role="tab"
+                id={`${logsId}-tab-events`}
+                aria-controls={`${logsId}-panel-events`}
+                tabIndex={tab === "events" ? 0 : -1}
                 aria-selected={tab === "events"}
                 onClick={() => setTab("events")}
                 className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 text-xs ${
@@ -684,6 +719,9 @@ export function LogInspectorModal({
                   variant="bare"
                   size="auto"
                   role="tab"
+                  id={`${logsId}-tab-trace`}
+                  aria-controls={`${logsId}-panel-trace`}
+                  tabIndex={tab === "trace" ? 0 : -1}
                   aria-selected={tab === "trace"}
                   onClick={() => setTab("trace")}
                   className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 text-xs ${
@@ -697,7 +735,7 @@ export function LogInspectorModal({
 
             <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
               {stats && (
-                <div className="hidden xl:flex items-center gap-2 text-[11px] font-mono text-zinc-500">
+                <div className="tabular-nums hidden xl:flex items-center gap-2 text-[11px] font-mono text-zinc-500">
                   <span>
                     {stats.llmRequestsCount} reqs • {stats.blobsCount} blobs ({formatBytes(stats.totalBlobBytes)})
                   </span>
@@ -753,8 +791,9 @@ export function LogInspectorModal({
                       );
                   }}
                   title="Export active session as AGY-style JSONL"
+                  aria-label="Export active session as JSONL"
                 >
-                  <Download className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                  <Download aria-hidden="true" className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
                   <span className="hidden sm:inline">JSONL</span>
                 </Button>
               )}
@@ -766,31 +805,20 @@ export function LogInspectorModal({
                 title="Refresh logs"
                 aria-label="Refresh logs"
               >
-                <RefreshCw className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                <RefreshCw aria-hidden="true" className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
               </Button>
 
               <Button
                 variant="bare"
                 size="icon-sm"
-                onClick={() => {
-                  void api
-                    .clearLogs()
-                    .then(() => {
-                      selectLlm(null);
-                      setTraceTurnId(null);
-                      setTraceData(null);
-                      void loadStatsAndLists();
-                      onToast("Đã xóa toàn bộ logs.", "success");
-                    })
-                    .catch((err) => {
-                      onToast(err instanceof Error ? err.message : "Failed to clear logs", "error");
-                    });
-                }}
+                ref={clearTrigger}
+                aria-disabled={clearingLogs}
+                onClick={() => { if (!clearingLogs) setConfirmClear(true); }}
                 title="Clear all logs"
                 aria-label="Clear all logs"
                 className="bg-agy-surface border border-white/[0.08] text-zinc-400 hover:bg-rose-500/20 hover:text-rose-300"
               >
-                <Trash2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                <Trash2 aria-hidden="true" className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
               </Button>
 
               {!embedded && (
@@ -800,18 +828,31 @@ export function LogInspectorModal({
                   aria-label="Close logs inspector"
                   className="hidden shrink-0 lg:inline-flex"
                 >
-                  <X className="w-4 h-4" />
+                  <X aria-hidden="true" className="w-4 h-4" />
                 </Button>
               )}
             </div>
           </div>
         </div>
+        {confirmClear && (
+          <InlineConfirm
+            className="mx-3 my-2 shrink-0"
+            danger
+            message="Xoá toàn bộ logs của tất cả phiên?"
+            confirmLabel="Xoá logs"
+            onConfirm={() => void clearAllLogs()}
+            onCancel={() => {
+              setConfirmClear(false);
+              clearTrigger.current?.focus();
+            }}
+          />
+        )}
 
         {/* TAB 1: LLM Requests Inspector */}
         {tab === "llm" && (
-          <div className="flex-1 min-h-0 flex overflow-hidden">
+          <div role="tabpanel" id={`${logsId}-panel-${tab}`} aria-labelledby={`${logsId}-tab-${tab}`} className="flex-1 min-h-0 flex overflow-hidden">
             {/* Left list */}
-            <div className={`w-full md:w-80 shrink-0 border-r border-white/[0.08] overflow-y-auto divide-y divide-white/[0.06] ${selectedLlmId ? "hidden md:block" : "block"}`}>
+            <div className={`w-full md:w-80 shrink-0 border-r border-white/[0.08] overflow-y-auto overscroll-contain divide-y divide-white/[0.06] ${selectedLlmId ? "hidden md:block" : "block"}`}>
               {llmList.length === 0 ? (
                 <div className="p-6 text-center text-xs text-zinc-500 space-y-2.5">
                   <div>
@@ -841,34 +882,35 @@ export function LogInspectorModal({
                   const isColdMiss =
                     r.status === "completed" && effectiveIn >= 20_000 && hitPct !== null && hitPct < 30;
                   return (
-                    <div
+                    <button type="button"
                       key={r.id}
+                      aria-current={selected}
                       onClick={() => selectLlm(r.id)}
-                      className={`p-3 cursor-pointer space-y-1 transition-colors ${
+                      className={`block w-full text-left tabular-nums p-3 cursor-pointer space-y-1 transition-colors ${
                         selected ? "bg-amber-500/15" : "hover:bg-agy-surface/80"
                       }`}
                     >
-                      <div className="flex items-center justify-between gap-2">
+                      <span className="flex items-center justify-between gap-2">
                         <span className="text-xs font-mono font-medium text-zinc-100 truncate">
                           #{r.stepIndex} {r.actualModel ?? r.requestedModel ?? r.endpoint}
                         </span>
-                        <div className="flex items-center gap-1 shrink-0">
+                        <span className="flex items-center gap-1 shrink-0">
                           {isColdMiss && (
                             <span className="px-1.5 py-px rounded-full bg-rose-500 text-white text-[9.5px] font-mono font-semibold">
                               COLD MISS
                             </span>
                           )}
                           <StatusBadge status={r.status} httpStatus={r.httpStatus} />
-                        </div>
-                      </div>
-                      <div className="flex items-center justify-between text-[11px] font-mono text-zinc-500">
+                        </span>
+                      </span>
+                      <span className="flex items-center justify-between text-[11px] font-mono text-zinc-500">
                         <span className="truncate">
                           {r.provider} • {r.endpoint}
                         </span>
-                        <span>{r.durationMs != null ? `${(r.durationMs / 1000).toFixed(2)}s` : "..."}</span>
-                      </div>
+                        <span>{r.durationMs != null ? `${(r.durationMs / 1000).toFixed(2)}s` : "…"}</span>
+                      </span>
                       <VpnInfo vpn={r.vpn} compact />
-                      <div className="flex items-center gap-2 text-[10px] font-mono text-zinc-400">
+                      <span className="flex items-center gap-2 text-[10px] font-mono text-zinc-400">
                         <span>in:{inTok}</span>
                         {hitPct !== null && (
                           <span
@@ -885,8 +927,8 @@ export function LogInspectorModal({
                         )}
                         <span>out:{r.usage.outputTokens ?? 0}</span>
                         {r.ttftMs != null && <span>ttft:{r.ttftMs}ms</span>}
-                      </div>
-                    </div>
+                      </span>
+                    </button>
                   );
                 })
               )}
@@ -900,8 +942,8 @@ export function LogInspectorModal({
                 </div>
               ) : loadingDetail ? (
                 <div className="flex-1 flex items-center justify-center gap-2 text-xs text-zinc-400">
-                  <Loader2 className="w-4 h-4 animate-spin text-amber-400" />
-                  <span>Loading compressed blobs...</span>
+                  <Loader2 aria-hidden="true" className="w-4 h-4 animate-spin text-amber-400" />
+                  <span>Loading compressed blobs…</span>
                 </div>
               ) : !selectedDetail ? (
                 <div className="flex-1 flex items-center justify-center text-xs text-zinc-500">
@@ -910,7 +952,7 @@ export function LogInspectorModal({
               ) : (
                 <>
                   <div className="px-3 sm:px-4 py-2 border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-2 bg-agy-sidebar/70 shrink-0">
-                    <div className="flex items-center gap-1.5 overflow-x-auto scrollbar-none">
+                    <div className="flex items-center gap-1.5 overflow-x-auto overscroll-contain scrollbar-none">
                       <Button
                         variant="bare"
                         size="sm"
@@ -921,6 +963,7 @@ export function LogInspectorModal({
                       </Button>
                       <SlidingTabList
                         role="tablist"
+                        onKeyDown={handleTabListKeyDown}
                         aria-label="Request detail views"
                         activeKey={detailSubTab}
                         indicatorClassName="rounded-full bg-agy-elevated"
@@ -944,6 +987,9 @@ export function LogInspectorModal({
                               variant="bare"
                               size="auto"
                               role="tab"
+                              id={`${detailId}-tab-${st}`}
+                              aria-controls={`${detailId}-panel-${st}`}
+                              tabIndex={detailSubTab === st ? 0 : -1}
                               aria-selected={detailSubTab === st}
                               onClick={() => setDetailSubTab(st)}
                               className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 text-xs shrink-0 ${
@@ -961,19 +1007,19 @@ export function LogInspectorModal({
                     <Button size="sm" variant="secondary" onClick={handleCopyCurl} className="gap-1">
                       {copiedCurl ? (
                         <>
-                          <Check className="w-3 h-3 text-emerald-400" />
+                          <Check aria-hidden="true" className="w-3 h-3 text-emerald-400" />
                           <span className="text-emerald-400">Copied cURL</span>
                         </>
                       ) : (
                         <>
-                          <Copy className="w-3 h-3" />
+                          <Copy aria-hidden="true" className="w-3 h-3" />
                           <span>Copy redacted cURL</span>
                         </>
                       )}
                     </Button>
                   </div>
 
-                  <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4 text-xs">
+                  <div role="tabpanel" id={`${detailId}-panel-${detailSubTab}`} aria-labelledby={`${detailId}-tab-${detailSubTab}`} className="tabular-nums flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 space-y-4 text-xs">
                     {detailSubTab === "summary" && (
                       <div className="space-y-3">
                         <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
@@ -1069,7 +1115,7 @@ export function LogInspectorModal({
                             <div className="text-[11px] font-semibold text-zinc-400 mb-1">
                               All Request Parameters
                             </div>
-                            <pre className="p-3 rounded-lg bg-agy-surface border border-white/[0.08] font-mono text-[11px] text-zinc-300 overflow-x-auto">
+                            <pre className="p-3 rounded-lg bg-agy-surface border border-white/[0.08] font-mono text-[11px] text-zinc-300 overflow-x-auto overscroll-contain">
                               {JSON.stringify(selectedDetail.params, null, 2)}
                             </pre>
                           </div>
@@ -1081,7 +1127,7 @@ export function LogInspectorModal({
                               <div className="text-[11px] font-semibold text-zinc-400 mb-1">
                                 Request Headers (Redacted)
                               </div>
-                              <pre className="p-3 rounded-lg bg-agy-surface border border-white/[0.08] font-mono text-[11px] text-zinc-400 overflow-x-auto">
+                              <pre className="p-3 rounded-lg bg-agy-surface border border-white/[0.08] font-mono text-[11px] text-zinc-400 overflow-x-auto overscroll-contain">
                                 {JSON.stringify(selectedDetail.requestHeaders, null, 2)}
                               </pre>
                             </div>
@@ -1098,7 +1144,7 @@ export function LogInspectorModal({
                         {selectedDetail.response?.thinking && (
                           <div>
                             <div className="text-[11px] font-semibold text-amber-300 mb-1">Thinking</div>
-                            <pre className="p-3 rounded-lg bg-agy-surface border border-white/[0.08] font-mono text-[11px] text-zinc-300 whitespace-pre-wrap break-words max-h-72 overflow-y-auto">
+                            <pre className="p-3 rounded-lg bg-agy-surface border border-white/[0.08] font-mono text-[11px] text-zinc-300 whitespace-pre-wrap break-words max-h-72 overflow-y-auto overscroll-contain">
                               {selectedDetail.response.thinking}
                             </pre>
                           </div>
@@ -1107,7 +1153,7 @@ export function LogInspectorModal({
                         {selectedDetail.response?.text && (
                           <div>
                             <div className="text-[11px] font-semibold text-zinc-200 mb-1">Text Output</div>
-                            <pre className="p-3 rounded-lg bg-agy-surface border border-white/[0.08] font-mono text-[11px] text-zinc-200 whitespace-pre-wrap break-words max-h-96 overflow-y-auto">
+                            <pre className="p-3 rounded-lg bg-agy-surface border border-white/[0.08] font-mono text-[11px] text-zinc-200 whitespace-pre-wrap break-words max-h-96 overflow-y-auto overscroll-contain">
                               {selectedDetail.response.text}
                             </pre>
                           </div>
@@ -1149,13 +1195,14 @@ export function LogInspectorModal({
 
         {/* TAB 2: System Events Stream */}
         {tab === "events" && (
-          <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+          <div role="tabpanel" id={`${logsId}-panel-${tab}`} aria-labelledby={`${logsId}-tab-${tab}`} className="flex-1 min-h-0 flex flex-col overflow-hidden">
             <div className="px-3 sm:px-4 py-2 border-b border-white/[0.08] flex flex-wrap items-center gap-2 bg-agy-sidebar/70 shrink-0">
               <div className="relative">
                 <select
+                  aria-label="Filter subsystem"
                   value={filterSub}
                   onChange={(e) => setFilterSub(e.target.value)}
-                  className="min-h-9 sm:min-h-0 appearance-none bg-agy-code border border-white/[0.08] rounded-lg pl-2.5 pr-7 py-1.5 sm:py-1 text-xs text-zinc-200 cursor-pointer focus:outline-none focus:border-amber-400/50 [color-scheme:dark]"
+                  className="min-h-9 sm:min-h-0 appearance-none bg-agy-code border border-white/[0.08] rounded-lg pl-2.5 pr-7 py-1.5 sm:py-1 text-xs text-zinc-200 cursor-pointer focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50 [color-scheme:dark]"
                 >
                   <option value="">All subsystems</option>
                   {SUBSYSTEMS.map((s) => (
@@ -1164,14 +1211,15 @@ export function LogInspectorModal({
                     </option>
                   ))}
                 </select>
-                <ChevronDown className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-500" />
+                <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-500" />
               </div>
 
               <div className="relative">
                 <select
+                  aria-label="Filter log level"
                   value={filterLvl}
                   onChange={(e) => setFilterLvl(e.target.value)}
-                  className="min-h-9 sm:min-h-0 appearance-none bg-agy-code border border-white/[0.08] rounded-lg pl-2.5 pr-7 py-1.5 sm:py-1 text-xs text-zinc-200 cursor-pointer focus:outline-none focus:border-amber-400/50 [color-scheme:dark]"
+                  className="min-h-9 sm:min-h-0 appearance-none bg-agy-code border border-white/[0.08] rounded-lg pl-2.5 pr-7 py-1.5 sm:py-1 text-xs text-zinc-200 cursor-pointer focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50 [color-scheme:dark]"
                 >
                   <option value="">All levels</option>
                   {LEVELS.map((l) => (
@@ -1180,14 +1228,17 @@ export function LogInspectorModal({
                     </option>
                   ))}
                 </select>
-                <ChevronDown className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-500" />
+                <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-500" />
               </div>
 
               <input
+                aria-label="Search events"
+                spellCheck={false}
+                autoComplete="off"
                 value={searchQ}
                 onChange={(e) => setSearchQ(e.target.value)}
-                placeholder="Filter event, summary, or trace/turn/llm/session ID..."
-                className="min-h-9 sm:min-h-0 flex-1 min-w-48 bg-agy-code border border-white/[0.08] rounded-lg px-2.5 py-1.5 sm:py-1 text-xs text-zinc-200 focus:outline-none focus:border-amber-400/50"
+                placeholder="Filter event, summary, or trace/turn/llm/session ID…"
+                className="min-h-9 sm:min-h-0 flex-1 min-w-48 bg-agy-code border border-white/[0.08] rounded-lg px-2.5 py-1.5 sm:py-1 text-xs text-zinc-200 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50"
               />
 
               {corrFilter && (
@@ -1205,7 +1256,7 @@ export function LogInspectorModal({
                     aria-label="Clear correlation filter"
                     className="hover:text-white"
                   >
-                    <X className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
+                    <X aria-hidden="true" className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
                   </Button>
                 </span>
               )}
@@ -1220,7 +1271,7 @@ export function LogInspectorModal({
                     : "border-white/[0.08] bg-agy-surface text-zinc-400 hover:text-zinc-200"
                 }`}
               >
-                {liveTail ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
+                {liveTail ? <Pause aria-hidden="true" className="w-3 h-3" /> : <Play aria-hidden="true" className="w-3 h-3" />}
                 <span>{liveTail ? "Live" : "Paused"}</span>
               </Button>
 
@@ -1231,7 +1282,7 @@ export function LogInspectorModal({
               )}
             </div>
 
-            <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-white/[0.05] font-mono text-xs">
+            <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain divide-y divide-white/[0.05] font-mono text-xs">
               {events.length === 0 ? (
                 <div className="p-8 text-center text-zinc-500">No log events match current filters.</div>
               ) : (
@@ -1262,7 +1313,7 @@ export function LogInspectorModal({
                       }`}
                     >
                       <div className="flex flex-wrap sm:flex-nowrap items-start gap-x-2 gap-y-1">
-                        <span className="text-[10.5px] text-zinc-600 shrink-0 w-16 tabular-nums">
+                        <span className="text-[10.5px] text-zinc-500 shrink-0 w-16 tabular-nums">
                           {new Date(ev.ts).toLocaleTimeString()}
                         </span>
                         <span className={`text-[10px] uppercase w-11 shrink-0 ${lvlCls}`}>
@@ -1392,11 +1443,11 @@ export function LogInspectorModal({
 
         {/* TAB 3: Turn Trace */}
         {tab === "trace" && (
-          <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-5">
+          <div role="tabpanel" id={`${logsId}-panel-${tab}`} aria-labelledby={`${logsId}-tab-${tab}`} className="tabular-nums flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 space-y-5">
             {loadingTrace ? (
               <div className="py-12 flex items-center justify-center gap-2 text-xs text-zinc-400">
-                <Loader2 className="w-4 h-4 animate-spin text-amber-400" />
-                <span>Loading unified turn trace...</span>
+                <Loader2 aria-hidden="true" className="w-4 h-4 animate-spin text-amber-400" />
+                <span>Loading unified turn trace…</span>
               </div>
             ) : !traceData ? (
               <div className="py-12 text-center text-xs text-zinc-500">No trace data found.</div>
@@ -1406,7 +1457,7 @@ export function LogInspectorModal({
                   (traceData.systemLogs.find(log => log.event === "vpn.egress")?.data as unknown as TurnVpnProbe | undefined)} />
                 <div className="space-y-2">
                   <div className="flex items-center gap-2 text-xs font-semibold text-zinc-200">
-                    <Activity className="w-4 h-4 text-amber-400" />
+                    <Activity aria-hidden="true" className="w-4 h-4 text-amber-400" />
                     <span>LLM Wire Requests ({traceData.llmRequests.length})</span>
                   </div>
                   {traceData.llmRequests.length === 0 ? (
@@ -1414,28 +1465,28 @@ export function LogInspectorModal({
                   ) : (
                     <div className="space-y-1.5">
                       {traceData.llmRequests.map((r) => (
-                        <div
+                        <button type="button"
                           key={r.id}
                           onClick={() => {
                             selectLlm(r.id);
                             setTab("llm");
                           }}
-                          className="p-2.5 rounded-lg bg-agy-surface/80 hover:bg-white/[0.05] border border-white/[0.08] cursor-pointer flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 sm:gap-3 text-xs font-mono"
+                          className="w-full text-left tabular-nums p-2.5 rounded-lg bg-agy-surface/80 hover:bg-white/[0.05] border border-white/[0.08] cursor-pointer flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 sm:gap-3 text-xs font-mono"
                         >
-                          <div className="min-w-0">
+                          <span className="min-w-0">
                             <span className="text-amber-300">Step #{r.stepIndex}</span>{" "}
                             <span className="text-zinc-100">{r.actualModel ?? r.requestedModel ?? r.endpoint}</span>{" "}
                             <span className="text-zinc-500">({r.provider} {r.endpoint})</span>
-                          </div>
-                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 shrink-0 text-[11px] text-zinc-400">
+                          </span>
+                          <span className="flex flex-wrap items-center gap-x-3 gap-y-1 shrink-0 text-[11px] text-zinc-400">
                             <span>
                               in:{r.usage.inputTokens ?? 0} / cache:{r.usage.cachedTokens ?? 0} / out:{r.usage.outputTokens ?? 0}
                             </span>
                             {r.ttftMs != null && <span>ttft:{r.ttftMs}ms</span>}
                             {r.durationMs != null && <span>{(r.durationMs / 1000).toFixed(2)}s</span>}
                             <StatusBadge status={r.status} httpStatus={r.httpStatus} />
-                          </div>
-                        </div>
+                          </span>
+                        </button>
                       ))}
                     </div>
                   )}
@@ -1443,7 +1494,7 @@ export function LogInspectorModal({
 
                 <div className="space-y-2">
                   <div className="flex items-center gap-2 text-xs font-semibold text-zinc-200">
-                    <Wrench className="w-4 h-4 text-coastal-400" />
+                    <Wrench aria-hidden="true" className="w-4 h-4 text-coastal-400" />
                     <span>Tool Executions ({traceData.toolExecutions.length})</span>
                   </div>
                   {traceData.toolExecutions.length === 0 ? (
@@ -1461,11 +1512,11 @@ export function LogInspectorModal({
                               {t.durationMs != null ? `${t.durationMs}ms` : ""} {t.isError ? "• ERROR" : ""}
                             </span>
                           </div>
-                          <pre className="p-2 rounded bg-agy-code text-[11px] text-zinc-400 whitespace-pre-wrap break-words max-h-40 overflow-y-auto">
+                          <pre className="p-2 rounded bg-agy-code text-[11px] text-zinc-400 whitespace-pre-wrap break-words max-h-40 overflow-y-auto overscroll-contain">
                             {JSON.stringify(t.fullInput ?? t.inputPreview ?? {}, null, 2)}
                           </pre>
                           {(t.fullOutput !== undefined || t.outputPreview) && (
-                            <pre className="p-2 rounded bg-agy-code text-[11px] text-zinc-300 whitespace-pre-wrap break-words max-h-56 overflow-y-auto">
+                            <pre className="p-2 rounded bg-agy-code text-[11px] text-zinc-300 whitespace-pre-wrap break-words max-h-56 overflow-y-auto overscroll-contain">
                               {typeof (t.fullOutput ?? t.outputPreview) === "string"
                                 ? String(t.fullOutput ?? t.outputPreview)
                                 : JSON.stringify(t.fullOutput ?? t.outputPreview, null, 2)}
@@ -1484,7 +1535,7 @@ export function LogInspectorModal({
                   <div className="rounded-lg border border-white/[0.08] divide-y divide-white/[0.06] font-mono text-[11px]">
                     {traceData.systemLogs.map((ev) => (
                       <div key={ev.id} className="px-3 py-1.5 flex flex-wrap sm:flex-nowrap items-center gap-x-2 gap-y-0.5">
-                        <span className="text-zinc-600 shrink-0">
+                        <span className="text-zinc-500 shrink-0">
                           {new Date(ev.ts).toLocaleTimeString()}
                         </span>
                         <span className="text-amber-300 shrink-0">{ev.event}</span>

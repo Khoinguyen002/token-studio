@@ -10,7 +10,7 @@ import {
   Loader2,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { api } from "../lib/api";
 import { ModalShell } from "./ModalShell";
 import type { NotifyFn } from "./ToastViewport";
@@ -50,6 +50,7 @@ function parentOf(rel: string): string | null {
  * right = children of the selected folder. Paths are relative to node root.
  */
 export function AddProjectModal({ open, nodeId, onClose, onConfirm, onToast }: AddProjectModalProps) {
+  const displayNameId = useId();
   const [treeCache, setTreeCache] = useState<Record<string, NodeFolderEntry[]>>({});
   const treeCacheRef = useRef<Record<string, NodeFolderEntry[]>>({});
   treeCacheRef.current = treeCache;
@@ -194,31 +195,34 @@ export function AddProjectModal({ open, nodeId, onClose, onConfirm, onToast }: A
               : "text-zinc-300 hover:bg-white/[0.045]"
           }`}
           style={{ paddingLeft: `${6 + depth * 12}px` }}
-          onClick={() => void openDir(entry.path)}
         >
           <button
             type="button"
             aria-label={expanded[entry.path] ? `Collapse ${entry.name}` : `Expand ${entry.name}`}
-            onClick={(e) => {
-              e.stopPropagation();
-              void toggleExpand(entry.path);
-            }}
+            aria-expanded={!!expanded[entry.path]}
+            onClick={() => void toggleExpand(entry.path)}
             className="shrink-0 w-5 h-5 flex items-center justify-center text-zinc-500 hover:text-zinc-200"
           >
             {treeLoading[entry.path] ? (
-              <Loader2 className="w-3 h-3 animate-spin" />
+              <Loader2 aria-hidden="true" className="w-3 h-3 animate-spin" />
             ) : expanded[entry.path] ? (
-              <ChevronDown className="w-3 h-3" />
+              <ChevronDown aria-hidden="true" className="w-3 h-3" />
             ) : (
-              <ChevronRight className="w-3 h-3" />
+              <ChevronRight aria-hidden="true" className="w-3 h-3" />
             )}
           </button>
-          {/^[A-Za-z]:$/.test(entry.path) ? (
-            <HardDrive className="w-3.5 h-3.5 text-coastal-300 shrink-0" />
-          ) : (
-            <Folder className="w-3.5 h-3.5 text-amber-400/80 shrink-0" />
-          )}
-          <span className="truncate text-xs font-mono">{entry.name}</span>
+          <button
+            type="button"
+            onClick={() => void openDir(entry.path)}
+            className="flex flex-1 items-center gap-1 min-w-0 text-left truncate"
+          >
+            {/^[A-Za-z]:$/.test(entry.path) ? (
+              <HardDrive aria-hidden="true" className="w-3.5 h-3.5 text-coastal-300 shrink-0" />
+            ) : (
+              <Folder aria-hidden="true" className="w-3.5 h-3.5 text-amber-400/80 shrink-0" />
+            )}
+            <span className="truncate text-xs font-mono">{entry.name}</span>
+          </button>
         </div>
         {expanded[entry.path] && renderTree(entry.path, depth + 1)}
       </div>
@@ -235,44 +239,47 @@ export function AddProjectModal({ open, nodeId, onClose, onConfirm, onToast }: A
     >
       <div className="px-4 sm:px-5 py-3 border-b border-white/[0.06] flex items-center justify-between shrink-0">
         <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
-          <FolderPlus className="w-4 h-4 text-amber-400" />
+          <FolderPlus aria-hidden="true" className="w-4 h-4 text-amber-400" />
           <span>Add Project Workspace</span>
         </div>
         <Button size="icon-md" onClick={onClose} aria-label="Close add project modal">
-          <X className="w-5 h-5 sm:w-4 sm:h-4" />
+          <X aria-hidden="true" className="w-5 h-5 sm:w-4 sm:h-4" />
         </Button>
       </div>
 
-      <div className="p-4 sm:p-5 space-y-3 overflow-y-auto flex-1">
+      <div className="p-4 sm:p-5 space-y-3 overflow-y-auto overscroll-contain flex-1">
         <div className="space-y-1">
-          <label className="text-xs font-medium text-zinc-300">
+          <label htmlFor={displayNameId} className="text-xs font-medium text-zinc-300">
             Display Name <span className="text-zinc-500 font-normal">(optional)</span>
           </label>
           <input
+            id={displayNameId}
+            spellCheck={false}
+            autoComplete="off"
             value={customName}
             onChange={(e) => setCustomName(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Enter") void handleSubmit();
             }}
             placeholder="Mặc định lấy theo tên thư mục"
-            className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50 transition-colors"
+            className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50 transition-colors"
           />
         </div>
 
         {/* Two-pane remote node explorer */}
         <div className="border border-white/[0.08] rounded-xl overflow-hidden bg-agy-sidebar/70 flex flex-col">
           <div className="px-2.5 py-1.5 border-b border-white/[0.06] flex items-center gap-1 bg-agy-surface/70 shrink-0">
-            <Button size="icon-sm" onClick={() => void openDir("")} title="Node root" className="shrink-0">
-              <Home className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+            <Button size="icon-sm" onClick={() => void openDir("")} aria-label="Node root" title="Node root" className="shrink-0">
+              <Home aria-hidden="true" className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
             </Button>
             <Button
               size="icon-sm"
               disabled={parent == null}
               onClick={() => parent != null && void openDir(parent)}
-              title="Parent folder"
+              aria-label="Parent folder" title="Parent folder"
               className="shrink-0"
             >
-              <ArrowUp className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+              <ArrowUp aria-hidden="true" className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
             </Button>
             <span className="text-[11.5px] font-mono text-zinc-300 truncate pl-1">
               {currentPath || "/"}
@@ -281,9 +288,9 @@ export function AddProjectModal({ open, nodeId, onClose, onConfirm, onToast }: A
 
           <div className="flex h-72 sm:h-80 min-h-0">
             {/* Left: folder tree */}
-            <div className="w-2/5 min-w-0 border-r border-white/[0.06] overflow-y-auto py-1">
+            <div className="w-2/5 min-w-0 border-r border-white/[0.06] overflow-y-auto overscroll-contain py-1">
               {treeCache[""] === undefined ? (
-                <div className="px-3 py-6 text-center text-xs text-zinc-500">Loading...</div>
+                <div className="px-3 py-6 text-center text-xs text-zinc-500">Loading…</div>
               ) : (treeCache[""]?.length ?? 0) === 0 ? (
                 <div className="px-3 py-6 text-center text-xs text-zinc-500">No folders</div>
               ) : (
@@ -291,38 +298,40 @@ export function AddProjectModal({ open, nodeId, onClose, onConfirm, onToast }: A
               )}
             </div>
             {/* Right: children of current folder */}
-            <div className="flex-1 min-w-0 overflow-y-auto divide-y divide-white/[0.05]">
+            <div className="flex-1 min-w-0 overflow-y-auto overscroll-contain divide-y divide-white/[0.05]">
               {loadingRight ? (
-                <div className="px-3 py-6 text-center text-xs text-zinc-500">Loading...</div>
+                <div className="px-3 py-6 text-center text-xs text-zinc-500">Loading…</div>
               ) : rightEntries.length === 0 ? (
                 <div className="px-3 py-6 text-center text-xs text-zinc-500">Empty folder</div>
               ) : (
-                rightEntries.map((entry) => (
-                  <div
-                    key={entry.path}
-                    onClick={() => entry.type === "directory" && void openDir(entry.path)}
-                    title={entry.type === "directory" ? entry.path : `${entry.path} (file)`}
-                    className={`min-h-10 sm:min-h-0 px-3 py-2 sm:py-1.5 flex items-center justify-between gap-2 text-xs transition-colors ${
-                      entry.type === "directory"
-                        ? "cursor-pointer text-zinc-300 hover:bg-white/[0.04]"
-                        : "cursor-default text-zinc-500"
-                    }`}
-                  >
-                    <div className="flex items-center gap-2 min-w-0">
-                      {/^[A-Za-z]:$/.test(entry.path) ? (
-                        <HardDrive className="w-3.5 h-3.5 text-coastal-300 shrink-0" />
-                      ) : entry.type === "directory" ? (
-                        <Folder className="w-3.5 h-3.5 text-amber-400/80 shrink-0" />
-                      ) : (
-                        <FileText className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
-                      )}
+                rightEntries.map((entry) => {
+                  const rowClass = "w-full min-h-10 sm:min-h-0 px-3 py-2 sm:py-1.5 flex items-center gap-2 text-left text-xs";
+                  if (entry.type === "directory") {
+                    return (
+                      <button
+                        key={entry.path}
+                        type="button"
+                        title={entry.path}
+                        onClick={() => void openDir(entry.path)}
+                        className={`${rowClass} text-zinc-300 hover:bg-white/[0.04] transition-colors`}
+                      >
+                        {/^[A-Za-z]:$/.test(entry.path) ? (
+                          <HardDrive aria-hidden="true" className="w-3.5 h-3.5 text-coastal-300 shrink-0" />
+                        ) : (
+                          <Folder aria-hidden="true" className="w-3.5 h-3.5 text-amber-400/80 shrink-0" />
+                        )}
+                        <span className="truncate font-mono">{entry.name}</span>
+                      </button>
+                    );
+                  }
+                  return (
+                    <div key={entry.path} title={`${entry.path} (file)`} className={`${rowClass} text-zinc-500`}>
+                      <FileText aria-hidden="true" className="w-3.5 h-3.5 shrink-0" />
                       <span className="truncate font-mono">{entry.name}</span>
+                      <span className="ml-auto shrink-0 text-[10px] tabular-nums">{formatSize(entry.size)}</span>
                     </div>
-                    <span className="shrink-0 text-[10px] text-zinc-600 tabular-nums">
-                      {entry.type === "file" ? formatSize(entry.size) : ""}
-                    </span>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           </div>
@@ -344,8 +353,8 @@ export function AddProjectModal({ open, nodeId, onClose, onConfirm, onToast }: A
             onClick={() => void handleSubmit()}
             className="gap-1.5 font-semibold"
           >
-            <FolderPlus className="w-3.5 h-3.5" />
-            <span>{submitting ? "Adding..." : "Add Project"}</span>
+            <FolderPlus aria-hidden="true" className="w-3.5 h-3.5" />
+            <span>{submitting ? "Adding…" : "Add Project"}</span>
           </Button>
         </div>
       </div>

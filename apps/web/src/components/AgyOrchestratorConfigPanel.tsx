@@ -163,7 +163,7 @@ export function AgyOrchestratorConfigPanel({
                 disabled={isLocked}
                 value={selectModelValue}
                 onChange={(e) => handleModelChange(e.target.value)}
-                className="w-full appearance-none rounded-lg border border-white/[0.09] bg-agy-surface/90 pl-2 pr-5 h-[26px] text-[11px] font-medium text-zinc-200 truncate cursor-pointer hover:border-white/[0.16] focus:outline-none focus:border-amber-400/50 [color-scheme:dark] disabled:opacity-50 disabled:cursor-not-allowed"
+                className="w-full appearance-none rounded-lg border border-white/[0.09] bg-agy-surface/90 pl-2 pr-5 h-[26px] text-[11px] font-medium text-zinc-200 truncate cursor-pointer hover:border-white/[0.16] focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50 [color-scheme:dark] disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 <option value="" className="bg-agy-surface text-zinc-300">
                   Mặc định
@@ -187,7 +187,7 @@ export function AgyOrchestratorConfigPanel({
                   </option>
                 ))}
               </select>
-              <ChevronDown className="w-3 h-3 pointer-events-none absolute right-1.5 top-1/2 -translate-y-1/2 text-zinc-400" />
+              <ChevronDown aria-hidden="true" className="w-3 h-3 pointer-events-none absolute right-1.5 top-1/2 -translate-y-1/2 text-zinc-400" />
             </div>
 
             {parsed.modelId && levels.length > 0 ? (
@@ -197,7 +197,7 @@ export function AgyOrchestratorConfigPanel({
                   disabled={isLocked}
                   value={activeEffort}
                   onChange={(e) => handleEffortChange(e.target.value)}
-                  className="appearance-none rounded-lg border border-white/[0.09] bg-agy-surface/90 pl-2 pr-5 h-[26px] text-[11px] font-medium text-coastal-300 cursor-pointer hover:border-white/[0.16] focus:outline-none focus:border-amber-400/50 [color-scheme:dark] disabled:opacity-50 disabled:cursor-not-allowed"
+                  className="appearance-none rounded-lg border border-white/[0.09] bg-agy-surface/90 pl-2 pr-5 h-[26px] text-[11px] font-medium text-coastal-300 cursor-pointer hover:border-white/[0.16] focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50 [color-scheme:dark] disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   {levels.map((lvl) => (
                     <option
@@ -209,7 +209,7 @@ export function AgyOrchestratorConfigPanel({
                     </option>
                   ))}
                 </select>
-                <ChevronDown className="w-3 h-3 pointer-events-none absolute right-1.5 top-1/2 -translate-y-1/2 text-coastal-300/80" />
+                <ChevronDown aria-hidden="true" className="w-3 h-3 pointer-events-none absolute right-1.5 top-1/2 -translate-y-1/2 text-coastal-300/80" />
               </div>
             ) : (
               <span className="text-[10px] text-zinc-500 px-1.5 shrink-0 min-w-[44px] text-right">
@@ -238,7 +238,7 @@ export function AgyOrchestratorConfigPanel({
               disabled={isLocked}
               value={selectModelValue}
               onChange={(e) => handleModelChange(e.target.value)}
-              className="w-full appearance-none rounded-lg border border-white/[0.09] bg-agy-surface pl-2.5 pr-6 h-8 text-xs font-medium text-zinc-100 cursor-pointer hover:border-white/[0.16] focus:outline-none focus:border-amber-400/50 [color-scheme:dark] disabled:opacity-50 disabled:cursor-not-allowed"
+              className="w-full appearance-none rounded-lg border border-white/[0.09] bg-agy-surface pl-2.5 pr-6 h-8 text-xs font-medium text-zinc-100 cursor-pointer hover:border-white/[0.16] focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50 [color-scheme:dark] disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <option value="" className="bg-agy-surface text-zinc-300">
                 Mặc định (theo gói)
@@ -262,7 +262,7 @@ export function AgyOrchestratorConfigPanel({
                 </option>
               ))}
             </select>
-            <ChevronDown className="w-3.5 h-3.5 pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-zinc-400" />
+            <ChevronDown aria-hidden="true" className="w-3.5 h-3.5 pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-zinc-400" />
           </div>
 
           {parsed.modelId && levels.length > 0 ? (
@@ -273,10 +273,11 @@ export function AgyOrchestratorConfigPanel({
                   <button
                     key={lvl.value}
                     type="button"
+                    aria-pressed={active}
                     disabled={isLocked}
                     onClick={() => handleEffortChange(lvl.value)}
                     className={cn(
-                      "px-2 h-7 rounded-md text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed",
+                      "px-2 h-7 rounded-md text-[11px] font-medium transition-colors duration-150 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed",
                       active
                         ? "bg-white/[0.11] text-coastal-200"
                         : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.04]",
@@ -307,9 +308,9 @@ export function AgyOrchestratorConfigPanel({
       >
         <div className="flex items-center justify-between gap-2">
           <span className="inline-flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-agy-accent">
-            <GitBranch className="w-3 h-3 shrink-0" />
+            <GitBranch aria-hidden="true" className="w-3 h-3 shrink-0" />
             <span>Orchestrator Config</span>
-            {(saving || busy) && <Loader2 className="w-3 h-3 animate-spin text-zinc-400" />}
+            {(saving || busy) && <Loader2 aria-hidden="true" className="w-3 h-3 animate-spin text-zinc-400" />}
           </span>
           {isCustomized && (
             <button
@@ -319,7 +320,7 @@ export function AgyOrchestratorConfigPanel({
               title="Đặt lại Planner & Executor về mặc định"
               className="inline-flex items-center gap-1 text-[10px] text-zinc-400 hover:text-zinc-100 cursor-pointer disabled:opacity-50"
             >
-              <RotateCcw className="w-2.5 h-2.5" />
+              <RotateCcw aria-hidden="true" className="w-2.5 h-2.5" />
               <span>Mặc định</span>
             </button>
           )}
@@ -347,11 +348,11 @@ export function AgyOrchestratorConfigPanel({
       <div className="flex items-center justify-between gap-2 flex-wrap">
         <div className="min-w-0">
           <div className="flex items-center gap-1.5">
-            <GitBranch className="w-3.5 h-3.5 text-agy-accent shrink-0" />
+            <GitBranch aria-hidden="true" className="w-3.5 h-3.5 text-agy-accent shrink-0" />
             <span className="text-xs font-semibold text-zinc-100">
               Orchestrator (Planner &amp; Executor)
             </span>
-            {(saving || busy) && <Loader2 className="w-3 h-3 animate-spin text-zinc-400" />}
+            {(saving || busy) && <Loader2 aria-hidden="true" className="w-3 h-3 animate-spin text-zinc-400" />}
           </div>
           <p className="text-[11px] text-zinc-500 mt-0.5">
             Áp dụng chung toàn Hub — tự động đồng bộ vào <code className="font-mono text-zinc-400">settings.json</code> của mọi tài khoản Antigravity.
@@ -365,7 +366,7 @@ export function AgyOrchestratorConfigPanel({
             onClick={() => void commitPatch({ planner: "", executor: "" })}
             className="inline-flex items-center gap-1 px-2.5 h-7 rounded-lg border border-white/[0.08] bg-white/[0.03] text-[11px] font-medium text-zinc-300 hover:bg-white/[0.07] hover:text-zinc-100 transition-colors cursor-pointer disabled:opacity-50"
           >
-            <RotateCcw className="w-3 h-3" />
+            <RotateCcw aria-hidden="true" className="w-3 h-3" />
             <span>Đặt lại mặc định</span>
           </button>
         )}
