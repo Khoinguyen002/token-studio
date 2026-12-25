@@ -3892,9 +3892,9 @@ export class AgentSessionManager {
         if (parentTurn?.adapterId !== "muse" && parentSession?.adapterId !== "muse") {
           return "";
         }
-        const latestUserTurn = this.repo.getLatestUserTurn(session.parentSessionId);
+        const recentUserTurns = this.repo.getRecentUserTurns(session.parentSessionId, { limit: 5 });
         return buildMuseOriginSubagentSystemGuard({
-          trustedUserRequest: latestUserTurn?.prompt ?? null,
+          trustedUserTurns: recentUserTurns.map((t) => ({ seq: t.seq, prompt: t.prompt })),
         });
       })();
       const effectiveSystemPrompt = [

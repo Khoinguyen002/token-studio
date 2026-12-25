@@ -991,6 +991,26 @@ export class StudioRepository {
     return row ? mapTurnRow(row) : null;
   }
 
+  getRecentUserTurns(
+    sessionId: string,
+    opts?: { limit?: number; upToSeq?: number },
+  ): StoredTurn[] {
+    const limit = Math.max(1, Math.min(20, Math.floor(opts?.limit ?? 5)));
+    const rows =
+      opts?.upToSeq !== undefined
+        ? (this.db
+            .prepare(
+              `SELECT * FROM turns WHERE session_id = ? AND trigger = 'user' AND seq <= ? ORDER BY seq DESC LIMIT ?`,
+            )
+            .all(sessionId, opts.upToSeq, limit) as unknown as RawTurnRow[])
+        : (this.db
+            .prepare(
+              `SELECT * FROM turns WHERE session_id = ? AND trigger = 'user' ORDER BY seq DESC LIMIT ?`,
+            )
+            .all(sessionId, limit) as unknown as RawTurnRow[]);
+    return rows.reverse().map(mapTurnRow);
+  }
+
   countSessionTurns(sessionId: string, excludeTurnId?: string): number {
     const row = excludeTurnId
       ? (this.db

@@ -1724,12 +1724,12 @@ export class SubagentManager {
       );
 
       const parentTurn = isMuseCaller ? this.repo.getTurnById(parent.id, ctx.turnId) : null;
-      const latestUserTurn = isMuseCaller
-        ? this.repo.getLatestUserTurn(parent.id, parentTurn?.seq)
-        : null;
+      const recentUserTurns = isMuseCaller
+        ? this.repo.getRecentUserTurns(parent.id, { limit: 5, upToSeq: parentTurn?.seq })
+        : [];
       const effectivePrompt = isMuseCaller
         ? wrapMuseDelegatedPrompt({
-            trustedUserRequest: latestUserTurn?.prompt ?? null,
+            trustedUserTurns: recentUserTurns.map((t) => ({ seq: t.seq, prompt: t.prompt })),
             delegatedPrompt: args.prompt,
             kind: "spawn",
           })
@@ -1888,12 +1888,12 @@ export class SubagentManager {
 
     const parentTurn =
       museElevated && ctx.turnId ? this.repo.getTurnById(ctx.sessionId, ctx.turnId) : null;
-    const latestUserTurn = museElevated
-      ? this.repo.getLatestUserTurn(ctx.sessionId, parentTurn?.seq)
-      : null;
+    const recentUserTurns = museElevated
+      ? this.repo.getRecentUserTurns(ctx.sessionId, { limit: 5, upToSeq: parentTurn?.seq })
+      : [];
     const effectiveMessage = museElevated
       ? wrapMuseDelegatedPrompt({
-          trustedUserRequest: latestUserTurn?.prompt ?? null,
+          trustedUserTurns: recentUserTurns.map((t) => ({ seq: t.seq, prompt: t.prompt })),
           delegatedPrompt: args.message,
           kind: "followup",
         })
