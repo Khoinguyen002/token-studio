@@ -30,7 +30,7 @@ const FS_STREAM_KEEPALIVE_MS = 25_000;
 const FS_STREAM_IDLE_MS = 300_000;
 const FS_TRANSFER_MAX_MULTIPLIER = 4;
 const FS_TRANSFER_HARD_CAP_MS = 120_000;
-const READ_ONLY_FS_OPS = new Set<SfFsRequest["op"]>(["list", "tree", "glob", "grep", "read"]);
+const READ_ONLY_FS_OPS = new Set<SfFsRequest["op"]>(["list", "tree", "tree_scoped", "glob", "grep", "read", "read_scoped"]);
 
 const EXEC_FRAME_START = 0x00;
 const EXEC_FRAME_STDIN = 0x01;
@@ -94,8 +94,21 @@ export interface SfFsLineDiffSummary {
 
 export interface SfFsRequest {
   id: string;
-  op: "list" | "tree" | "glob" | "grep" | "read" | "write" | "edit" | "mkdir" | "delete";
+  op:
+    | "list"
+    | "tree"
+    | "glob"
+    | "grep"
+    | "read"
+    | "write"
+    | "edit"
+    | "mkdir"
+    | "delete"
+    | "read_scoped"
+    | "tree_scoped";
   path?: string;
+  scope_root?: string;
+  max_bytes?: number;
   pattern?: string;
   glob?: string;
   case_sensitive?: boolean;

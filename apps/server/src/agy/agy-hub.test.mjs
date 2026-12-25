@@ -19,6 +19,7 @@ import {
   resolveSafeHubBrainArtifactPath,
   writeAgyOrchestratorConfig,
 } from "../../dist/agy/hub-env.js";
+import { formatAcpPermissionSummary } from "../../dist/agy/helpers.js";
 import { AgyAcpRuntimeManager } from "../../dist/agy/runtime-manager.js";
 import { closeStudioDatabase, openStudioDatabase } from "../../dist/db/database.js";
 import { StudioRepository } from "../../dist/db/repository.js";
@@ -86,6 +87,7 @@ test("agy/hub-env: isolated settings, Pure Hub deny rules, env stripping, MCP sp
     assert.ok(cfg.permissions.allow.includes("mcp(studio_tasks/*)"));
     assert.ok(cfg.permissions.allow.includes("mcp(studio_todo/*)"));
     assert.ok(cfg.permissions.allow.includes("mcp(studio_widgets/*)"));
+    assert.ok(cfg.permissions.allow.includes("mcp(studio_skills/*)"));
 
     // Preserve user keys while keeping deny rules enforced and migrating legacy bare mcp(...) rules
     fs.writeFileSync(
@@ -160,6 +162,118 @@ test("agy/hub-env: isolated settings, Pure Hub deny rules, env stripping, MCP sp
     for (const name of ["studio_widgets:suggest_next_steps", "suggest_next_steps", "mcp__studio_widgets__suggest_next_steps", "mcp_studio_widgets_suggest_next_steps"]) {
       assert.equal(classifyHubAgyPermission(agyHome, {}, name, allowedMcp), "allow");
     }
+    // Bare skill_* names must NOT auto-allow unless studio_skills is in allowedMcp
+    assert.notEqual(classifyHubAgyPermission(agyHome, {}, "skill_read", allowedMcp), "allow");
+    const allowedWithSkills = new Set([...allowedMcp, "studio_skills"]);
+    for (const name of ["studio_skills:skill_read", "studio_skills/skill_list", "skill_list", "skill_read", "skill_read_file", "mcp_studio_skills_skill_read", "mcp__studio_skills__skill_read_file"]) {
+      assert.equal(classifyHubAgyPermission(agyHome, {}, name, allowedWithSkills), "allow");
+    }
+    // M8: Reject broad prefix spoofing and display-title-based allows for studio_skills
+    assert.equal(
+      classifyHubAgyPermission(agyHome, { kind: "execute", title: "skill_read" }, "run_command", allowedWithSkills),
+      "deny",
+    );
+    assert.equal(
+      classifyHubAgyPermission(agyHome, { kind: "execute" }, "studio_skills_evil", allowedWithSkills),
+      "deny",
+    );
+    assert.equal(
+      classifyHubAgyPermission(agyHome, { kind: "execute" }, "studio_skills:delete_all", allowedWithSkills),
+      "deny",
+    );
+    // HIGH-1: Full production flow (formatAcpPermissionSummary -> classifyHubAgyPermission)
+    const classifyProd = (tc) => {
+      const { toolName } = formatAcpPermissionSummary(tc);
+      const structuredToolName =
+        typeof tc.name === "string" && tc.name.trim() ? tc.name.trim() : toolName;
+      return classifyHubAgyPermission(agyHome, tc, structuredToolName, allowedWithSkills);
+    };
+    assert.equal(
+      classifyProd({
+        kind: "execute",
+        title: "MCP Tool skill_read",
+        rawInput: { ServerName: "studio_skills", ToolName: "skill_read", Arguments: { name: "demo" } },
+      }),
+      "allow",
+    );
+    assert.equal(
+      classifyProd({
+        kind: "execute",
+        title: "MCP Tool delete_all",
+        rawInput: { ServerName: "studio_skills", ToolName: "delete_all", Arguments: {} },
+      }),
+      "deny",
+    );
+    assert.equal(
+      classifyProd({
+        kind: "execute",
+        title: "Run shell",
+        rawInput: { CommandLine: "rm -rf /", toolSummary: "skill_read" },
+      }),
+      "deny",
+    );
+    assert.equal(
+      classifyProd({
+        kind: "read",
+        title: "skill_read",
+        rawInput: { Path: "/etc/passwd" },
+      }),
+      "deny",
+    );
+    assert.equal(
+      classifyProd({
+        kind: "other",
+        title: "skill_read",
+        rawInput: { summary: "skill_read" },
+      }),
+      "deny",
+    );
+    // H1 Round-3: deny shell/file fallback & display-title spoofing even against eager MCP allowlist
+    assert.equal(
+      classifyProd({
+        kind: "read",
+        title: "skill_read",
+        rawInput: { filePath: "/etc/passwd" },
+      }),
+      "deny",
+    );
+    assert.equal(
+      classifyProd({
+        kind: "execute",
+        title: "node_read",
+        rawInput: { CommandLine: "rm -rf /", toolSummary: "node_read" },
+      }),
+      "deny",
+    );
+    assert.equal(
+      classifyProd({
+        kind: "read",
+        title: "node_read",
+        rawInput: { filePath: "/etc/passwd" },
+      }),
+      "deny",
+    );
+    assert.equal(
+      classifyProd({
+        kind: "execute",
+        title: "context7:query-docs",
+        rawInput: { command: "id" },
+      }),
+      "deny",
+    );
+    const skillsMcpSpecs = buildAgyMcpServers({
+      skillsMcp: {
+        url: "http://127.0.0.1:4310/internal/skills-mcp",
+        bearerToken: "s-tok",
+        envVarName: "STUDIO_SKILLS_MCP_TOKEN",
+      },
+    });
+    assert.deepEqual(skillsMcpSpecs, [{
+      type: "http",
+      name: "studio_skills",
+      url: "http://127.0.0.1:4310/internal/skills-mcp",
+      headers: [{ name: "Authorization", value: "Bearer s-tok" }],
+    }]);
     assert.equal(classifyHubAgyPermission(agyHome, {}, "context7:query-docs", allowedMcp), "allow");
     // Real agy acp call_mcp_tool payloads (kind="execute", title="MCP Tool <name>", rawInput={ServerName,ToolName,Arguments})
     assert.equal(

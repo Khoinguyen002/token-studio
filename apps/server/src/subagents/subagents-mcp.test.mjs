@@ -124,6 +124,7 @@ test("Built-in skills & MCPs appear at Global scope read-only, exclude from node
       "studio_conversations",
       "studio_node",
       "studio_sf",
+      "studio_skills",
       "studio_subagent",
       "studio_tasks",
       "studio_todo",

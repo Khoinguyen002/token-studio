@@ -41,8 +41,10 @@ type FSLineDiffSummary struct {
 
 type FSRequest struct {
 	ID            string     `json:"id"`
-	Op            string     `json:"op"` // list|tree|glob|grep|read|write|edit|mkdir|delete
+	Op            string     `json:"op"` // list|tree|glob|grep|read|write|edit|mkdir|delete|read_scoped|tree_scoped
 	Path          string     `json:"path,omitempty"`
+	ScopeRoot     string     `json:"scope_root,omitempty"`
+	MaxBytes      int        `json:"max_bytes,omitempty"`
 	Pattern       string     `json:"pattern,omitempty"`
 	Glob          string     `json:"glob,omitempty"`
 	CaseSensitive bool       `json:"case_sensitive,omitempty"`

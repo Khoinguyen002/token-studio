@@ -65,6 +65,7 @@ import { SubagentManager } from "./subagents/manager.js";
 import { SubagentMcpServer } from "./subagents/mcp-server.js";
 import { TodoMcpServer } from "./todos/mcp-server.js";
 import { WidgetMcpServer } from "./widgets/mcp-server.js";
+import { SkillsMcpServer } from "./extensions/skills-mcp-server.js";
 import { TaskMcpServer } from "./tasks/mcp-server.js";
 import { ScheduleManager } from "./tasks/schedule-manager.js";
 import { BackgroundTaskManager } from "./tasks/task-manager.js";
@@ -161,6 +162,7 @@ let convMcpRef: ConversationsMcpServer | null = null;
 let subagentMcpRef: SubagentMcpServer | null = null;
 let todoMcpRef: TodoMcpServer | null = null;
 let widgetMcpRef: WidgetMcpServer | null = null;
+let skillsMcpRef: SkillsMcpServer | null = null;
 let museServiceRef: MuseService | null = null;
 let ttsServiceRef: TtsService | null = null;
 const redactContext: RedactContext = {
@@ -242,6 +244,9 @@ const redactContext: RedactContext = {
       for (const value of widgetMcpRef.getActiveEphemeralSecrets()) {
         out.push({ value, mask: `ts-widget-…${value.slice(-4)}` });
       }
+    }
+    if (skillsMcpRef) {
+      out.push(...skillsMcpRef.getActiveEphemeralSecrets());
     }
     if (museServiceRef) {
       out.push(...museServiceRef.getActiveEphemeralSecrets());
@@ -501,6 +506,13 @@ const todoMcpServer = new TodoMcpServer({
 todoMcpRef = todoMcpServer;
 const widgetMcpServer = new WidgetMcpServer({ portProvider: getListeningPort });
 widgetMcpRef = widgetMcpServer;
+const skillsMcpServer = new SkillsMcpServer({
+  portProvider: getListeningPort,
+  sfClient,
+  redactContext,
+  getStoredConfig: loadStoredConfig,
+});
+skillsMcpRef = skillsMcpServer;
 
 sessionManager.setTaskServices({
   taskManager,
@@ -513,6 +525,7 @@ sessionManager.setTaskServices({
   subagentMcpServer,
   todoMcpServer,
   widgetMcpServer,
+  skillsMcpServer,
   subagentManager,
   sfClient,
   agyManager,
@@ -596,6 +609,7 @@ const deps: ServerDeps = {
   subagentManager,
   subagentMcpServer,
   todoMcpServer,
+  skillsMcpServer,
   cfAccessVerifier,
   notifications,
   androidReleases,
@@ -632,6 +646,7 @@ app.all("/internal/conversations-mcp", (c) => conversationsMcpServer.handleReque
 app.all("/internal/subagent-mcp", (c) => subagentMcpServer.handleRequest(c));
 app.all("/internal/todo-mcp", (c) => todoMcpServer.handleRequest(c));
 app.all("/internal/widget-mcp", (c) => widgetMcpServer.handleRequest(c));
+app.all("/internal/skills-mcp", (c) => skillsMcpServer.handleRequest(c));
 app.all("/muse-mcp", (c) => museService.handleMcpRequest(c));
 
 // Static fallback for production build (apps/web/dist)
@@ -732,6 +747,7 @@ const shutdown = async () => {
   subagentMcpServer.disposeAll();
   todoMcpServer.disposeAll();
   widgetMcpServer.disposeAll();
+  skillsMcpServer.disposeAll();
   sfClient.dispose();
   llmProxy.disposeAll();
   codexOpenAiService.disposeAll();

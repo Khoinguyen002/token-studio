@@ -1460,6 +1460,23 @@ test("multi-account Muse: A -> B handover redacts secrets before truncate, expli
     sfClient: { async fsRequest() { return { id: "1", ok: true }; } },
   });
 
+  const agentsDir = path.join(env.root, ".agents");
+  fs.mkdirSync(path.join(agentsDir, "skills", "test-fixture-skill"), { recursive: true });
+  fs.mkdirSync(path.join(agentsDir, "rules"), { recursive: true });
+  fs.writeFileSync(
+    path.join(agentsDir, "skills", "test-fixture-skill", "SKILL.md"),
+    "---\nname: test-fixture-skill\ndescription: Independent fixture skill\n---\nFixture skill instructions.",
+    "utf8",
+  );
+  const mandatoryRulePath = path.join(agentsDir, "rules", "temp-mandatory.md");
+  fs.writeFileSync(
+    mandatoryRulePath,
+    "---\ntrigger: always_on\ndescription: Temp mandatory rule\n---\nFollow temp mandatory invariant.",
+    "utf8",
+  );
+  const prevAgentsDir = process.env.STUDIO_AGENTS_DIR;
+  process.env.STUDIO_AGENTS_DIR = agentsDir;
+
   try {
     // 1. First turn on acc A succeeds, then simulate a prior tool trace containing the secret
     await sm.runTurn({
@@ -1528,11 +1545,11 @@ test("multi-account Muse: A -> B handover redacts secrets before truncate, expli
     assert.ok(errs.some((e) => JSON.stringify(e).includes("MUSE_ACCOUNT_NOT_FOUND")));
     assert.equal(museCalls.length, 2);
 
-    // 4. THREAD_NOT_FOUND triggers single handover retry on fresh thread
+    // 4. THREAD_NOT_FOUND triggers single handover retry on fresh thread (and re-includes workspace skills context)
     failThreadOnce = true;
     await sm.runTurn({
       sessionId: museSession.id,
-      prompt: "resume after vanished thread",
+      prompt: "resume after vanished thread /test-fixture-skill",
       adapterId: "muse",
       accountId: idB,
       model: "Muse Web",
@@ -1540,9 +1557,91 @@ test("multi-account Muse: A -> B handover redacts secrets before truncate, expli
     });
     assert.equal(museCalls.length, 4);
     assert.ok(museCalls[2].externalSessionId);
+    assert.match(museCalls[2].prompt, /\[ACTIVATED SKILLS/i);
     assert.equal(museCalls[3].externalSessionId ?? null, null);
     assert.match(museCalls[3].prompt, /EXPIRED THREAD/i);
+    assert.match(museCalls[3].prompt, /\[WORKSPACE SKILLS & RULES\]/i);
+    assert.match(museCalls[3].prompt, /\[ACTIVATED SKILLS/i);
+
+    // 5. M7: Removing all mandatory rules notifies existing Muse thread to drop old rules
+    fs.rmSync(mandatoryRulePath, { force: true });
+    await sm.runTurn({
+      sessionId: museSession.id,
+      prompt: "rules removed check",
+      adapterId: "muse",
+      accountId: idB,
+      model: "Muse Web",
+      permissionMode: "plan",
+    });
+    assert.equal(museCalls.length, 5);
+    assert.match(museCalls[4].prompt, /\[MANDATORY RULES UPDATE\]/);
+
+    // 6. Round-5: Turn 1 sends mandatory rule A from a capped scan (>50 rules);
+    // Turn 2 scans cleanly after deleting all rules -> must emit [MANDATORY RULES UPDATE];
+    // Turn 3 stays empty -> must NOT repeat [MANDATORY RULES UPDATE].
+    const museSession2 = env.repo.createSession({
+      kind: "project",
+      projectId: project.id,
+      workDir: path.join(env.root, "work"),
+      isScratch: true,
+      nodeId: "test-node",
+      title: "Muse Partial Rules",
+      adapterId: "muse",
+      accountId: idB,
+      model: "Muse Web",
+      permissionMode: "plan",
+    });
+    const partialRulePath = path.join(agentsDir, "rules", "00-partial-rule.md");
+    fs.writeFileSync(
+      partialRulePath,
+      "---\ntrigger: always_on\ndescription: Partial A\n---\nPARTIAL_MANDATORY_RULE_A",
+      "utf8",
+    );
+    const extraRulePaths = [];
+    for (let i = 0; i < 55; i += 1) {
+      const p = path.join(agentsDir, "rules", `zz-extra-${String(i).padStart(2, "0")}.md`);
+      fs.writeFileSync(p, `---\ndescription: Extra ${i}\n---\nExtra rule ${i}`, "utf8");
+      extraRulePaths.push(p);
+    }
+    await sm.runTurn({
+      sessionId: museSession2.id,
+      prompt: "turn A partial capped rules",
+      adapterId: "muse",
+      accountId: idB,
+      model: "Muse Web",
+      permissionMode: "plan",
+    });
+    assert.equal(museCalls.length, 6);
+    assert.match(museCalls[5].prompt, /PARTIAL_MANDATORY_RULE_A/);
+
+    fs.rmSync(partialRulePath, { force: true });
+    for (const p of extraRulePaths) fs.rmSync(p, { force: true });
+    await sm.runTurn({
+      sessionId: museSession2.id,
+      prompt: "turn B complete scan after removing all rules",
+      adapterId: "muse",
+      accountId: idB,
+      model: "Muse Web",
+      permissionMode: "plan",
+    });
+    assert.equal(museCalls.length, 7);
+    assert.ok(museCalls[6].externalSessionId);
+    assert.match(museCalls[6].prompt, /\[MANDATORY RULES UPDATE\]/);
+
+    await sm.runTurn({
+      sessionId: museSession2.id,
+      prompt: "turn C complete scan still empty",
+      adapterId: "muse",
+      accountId: idB,
+      model: "Muse Web",
+      permissionMode: "plan",
+    });
+    assert.equal(museCalls.length, 8);
+    assert.equal(museCalls[7].externalSessionId, `thread-${idB}-7`);
+    assert.doesNotMatch(museCalls[7].prompt, /\[MANDATORY RULES UPDATE\]/);
   } finally {
+    if (prevAgentsDir === undefined) delete process.env.STUDIO_AGENTS_DIR;
+    else process.env.STUDIO_AGENTS_DIR = prevAgentsDir;
     await sm.abortAllAndShutdown();
     await museService.closeAll();
     fs.rmSync(cfgDir, { recursive: true, force: true });

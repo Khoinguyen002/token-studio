@@ -6,6 +6,7 @@ import type {
   ConversationsMcpConfig,
   ExtMcpTurnConfig,
   NodeMcpConfig,
+  SkillsMcpConfig,
   SubagentMcpConfig,
   TaskMcpConfig,
   TodoMcpConfig,
@@ -29,6 +30,7 @@ const PURE_HUB_ALLOW_RULES = [
   "mcp(studio_subagent/*)",
   "mcp(studio_todo/*)",
   "mcp(studio_widgets/*)",
+  "mcp(studio_skills/*)",
   "mcp(studio_sf/*)",
 ] as const;
 const LEGACY_PURE_HUB_ALLOW_RULES = new Set(["mcp(studio_node)", "mcp(studio_tasks)"]);
@@ -270,6 +272,7 @@ export function buildAgyMcpServers(opts: {
   subagentMcp?: SubagentMcpConfig;
   todoMcp?: TodoMcpConfig;
   widgetMcp?: WidgetMcpConfig;
+  skillsMcp?: SkillsMcpConfig;
   extMcp?: ExtMcpTurnConfig;
 }): AcpHttpMcpServerSpec[] {
   const out: AcpHttpMcpServerSpec[] = [];
@@ -326,6 +329,14 @@ export function buildAgyMcpServers(opts: {
       headers: [{ name: "Authorization", value: `Bearer ${opts.widgetMcp.bearerToken}` }],
     });
   }
+  if (opts.skillsMcp) {
+    out.push({
+      type: "http",
+      name: "studio_skills",
+      url: opts.skillsMcp.url,
+      headers: [{ name: "Authorization", value: `Bearer ${opts.skillsMcp.bearerToken}` }],
+    });
+  }
 
   if (opts.extMcp && opts.extMcp.servers.length > 0) {
     for (const srv of opts.extMcp.servers) {
@@ -335,7 +346,8 @@ export function buildAgyMcpServers(opts: {
         srv.name === "studio_conversations" ||
         srv.name === "studio_subagent" ||
         srv.name === "studio_todo" ||
-        srv.name === "studio_widgets"
+        srv.name === "studio_widgets" ||
+        srv.name === "studio_skills"
       ) {
         continue;
       }
@@ -415,10 +427,56 @@ export function classifyHubAgyPermission(
 
   // 1. Always evaluate MCP calls BEFORE the `kind === "execute"` check because
   // `agy acp` emits `kind: "execute"` and `title: "MCP Tool <name>"` for `call_mcp_tool`.
+  const exactSkillsTools = new Set(["skill_list", "skill_read", "skill_read_file"]);
   const mcpCall = extractAcpMcpCall(toolCall.rawInput);
   if (mcpCall) {
-    return allowedLower.has(mcpCall.serverName.toLowerCase()) ? "allow" : "deny";
+    const srvLower = mcpCall.serverName.toLowerCase();
+    if (!allowedLower.has(srvLower)) return "deny";
+    if (srvLower === "studio_skills") {
+      return exactSkillsTools.has(mcpCall.toolName.trim().toLowerCase()) ? "allow" : "deny";
+    }
+    return "allow";
   }
+
+  const rawInputObj =
+    toolCall.rawInput && typeof toolCall.rawInput === "object" && !Array.isArray(toolCall.rawInput)
+      ? (toolCall.rawInput as Record<string, unknown>)
+      : null;
+  const hasShellKey = Boolean(
+    rawInputObj &&
+      ["CommandLine", "command", "cmd"].some(
+        (k) => typeof rawInputObj[k] === "string" && (rawInputObj[k] as string).trim().length > 0,
+      ),
+  );
+  const hasNativeFileKey = Boolean(
+    rawInputObj &&
+      ["Path", "TargetFile", "file_path", "filePath", "AbsolutePath"].some(
+        (k) => typeof rawInputObj[k] === "string" && (rawInputObj[k] as string).trim().length > 0,
+      ),
+  );
+  const hasAnyFileKey =
+    hasNativeFileKey ||
+    Boolean(rawInputObj && typeof rawInputObj.path === "string" && rawInputObj.path.trim().length > 0);
+  const hasShellOrFileKey = hasShellKey || hasAnyFileKey;
+  const titleTrimmed = typeof toolCall.title === "string" ? toolCall.title.trim() : "";
+  const isMcpTitle = /^mcp\s+tool\s+/i.test(titleTrimmed);
+
+  // H1: Deny shell/command fallback before any non-structured MCP allow check.
+  // Structured call_mcp_tool (e.g. studio_node:node_exec) already returned in step 1 above.
+  if (hasShellKey) {
+    return "deny";
+  }
+
+  const displayLabels = new Set<string>();
+  const summaryLabels = new Set<string>();
+  for (const raw of [rawInputObj?.toolSummary, rawInputObj?.summary]) {
+    if (typeof raw === "string" && raw.trim()) {
+      const norm = raw.trim().toLowerCase();
+      summaryLabels.add(norm);
+      displayLabels.add(norm);
+    }
+  }
+  if (titleTrimmed) displayLabels.add(titleTrimmed.toLowerCase());
 
   const candidateNames = new Set<string>();
   const addCandidate = (raw: unknown) => {
@@ -429,89 +487,128 @@ export function classifyHubAgyPermission(
     const stripped = trimmed.replace(/^mcp\s+tool\s+/i, "").trim();
     if (stripped) candidateNames.add(stripped);
   };
-  addCandidate(toolName);
-  addCandidate(toolCall.title);
-  addCandidate(toolCall.name);
+  const structuredName = typeof toolCall.name === "string" ? toolCall.name.trim().toLowerCase() : "";
+  if (structuredName) addCandidate(toolCall.name);
+  if (isMcpTitle) addCandidate(toolCall.title);
+  if (
+    lowerName &&
+    !summaryLabels.has(lowerName) &&
+    (isMcpTitle || !titleTrimmed || lowerName !== titleTrimmed.toLowerCase() || structuredName === lowerName)
+  ) {
+    addCandidate(toolName);
+  }
 
-  for (const candidate of candidateNames) {
-    if (
-      allowedLower.has("studio_node") &&
-      (candidate.startsWith("studio_node") ||
-        candidate.startsWith("mcp_studio_node") ||
-        candidate.startsWith("mcp__studio_node__") ||
-        candidate.startsWith("node_"))
-    ) {
-      return "allow";
+  // M8 / HIGH-1: Strict exact allowlist for `studio_skills` using structured identity only.
+  // Never allow via display labels (title/toolSummary/summary) or when shell/file keys are present.
+  if (
+    allowedLower.has("studio_skills") &&
+    kind !== "execute" &&
+    kind !== "command" &&
+    !hasShellOrFileKey
+  ) {
+    const strictCandidates = new Set<string>();
+    if (structuredName) {
+      strictCandidates.add(structuredName);
+    } else if (lowerName && !displayLabels.has(lowerName)) {
+      strictCandidates.add(lowerName);
     }
-    if (
-      allowedLower.has("studio_tasks") &&
-      (candidate.startsWith("studio_tasks") ||
-        candidate.startsWith("mcp_studio_tasks") ||
-        candidate.startsWith("mcp__studio_tasks__") ||
-        candidate === "run_background_command" ||
-        candidate === "manage_task" ||
-        candidate === "schedule" ||
-        candidate === "conversation_search" ||
-        candidate === "conversation_read_turn")
-    ) {
-      return "allow";
+    for (const c of strictCandidates) {
+      if (exactSkillsTools.has(c)) return "allow";
+      for (const tool of exactSkillsTools) {
+        if (
+          c === `studio_skills:${tool}` ||
+          c === `studio_skills/${tool}` ||
+          c === `mcp_studio_skills_${tool}` ||
+          c === `mcp__studio_skills__${tool}`
+        ) {
+          return "allow";
+        }
+      }
     }
-    if (
-      allowedLower.has("studio_conversations") &&
-      (candidate.startsWith("studio_conversations") ||
-        candidate.startsWith("mcp_studio_conversations") ||
-        candidate.startsWith("mcp__studio_conversations__") ||
-        candidate === "search_conversations" ||
-        candidate === "get_conversation" ||
-        candidate === "read_conversation_turn")
-    ) {
-      return "allow";
-    }
-    if (
-      allowedLower.has("studio_subagent") &&
-      (candidate.startsWith("studio_subagent") ||
-        candidate.startsWith("mcp_studio_subagent") ||
-        candidate.startsWith("mcp__studio_subagent__") ||
-        candidate === "list_subagent_models" ||
-        candidate === "spawn_subagent" ||
-        candidate === "send_to_subagent" ||
-        candidate === "list_subagents" ||
-        candidate === "read_subagent" ||
-        candidate === "wait_subagent" ||
-        candidate === "stop_subagent" ||
-        candidate === "close_subagent" ||
-        candidate === "message_parent")
-    ) {
-      return "allow";
-    }
-    if (
-      allowedLower.has("studio_todo") &&
-      (candidate.startsWith("studio_todo") ||
-        candidate.startsWith("mcp_studio_todo") ||
-        candidate.startsWith("mcp__studio_todo__") ||
-        candidate === "todo_list" ||
-        candidate === "todo_write")
-    ) {
-      return "allow";
-    }
-    if (
-      allowedLower.has("studio_widgets") &&
-      (candidate.startsWith("studio_widgets") ||
-        candidate.startsWith("mcp_studio_widgets") ||
-        candidate.startsWith("mcp__studio_widgets__") ||
-        candidate === "suggest_next_steps")
-    ) {
-      return "allow";
-    }
-    for (const lowerSrv of allowedLower) {
+  }
+
+  if (!hasNativeFileKey && (!hasAnyFileKey || isMcpTitle)) {
+    for (const candidate of candidateNames) {
       if (
-        candidate.startsWith(`${lowerSrv}:`) ||
-        candidate.startsWith(`${lowerSrv}/`) ||
-        candidate.startsWith(`${lowerSrv}_`) ||
-        candidate.startsWith(`mcp_${lowerSrv}_`) ||
-        candidate.startsWith(`mcp__${lowerSrv}__`)
+        allowedLower.has("studio_node") &&
+        (candidate.startsWith("studio_node") ||
+          candidate.startsWith("mcp_studio_node") ||
+          candidate.startsWith("mcp__studio_node__") ||
+          candidate.startsWith("node_"))
       ) {
         return "allow";
+      }
+      if (
+        allowedLower.has("studio_tasks") &&
+        (candidate.startsWith("studio_tasks") ||
+          candidate.startsWith("mcp_studio_tasks") ||
+          candidate.startsWith("mcp__studio_tasks__") ||
+          candidate === "run_background_command" ||
+          candidate === "manage_task" ||
+          candidate === "schedule" ||
+          candidate === "conversation_search" ||
+          candidate === "conversation_read_turn")
+      ) {
+        return "allow";
+      }
+      if (
+        allowedLower.has("studio_conversations") &&
+        (candidate.startsWith("studio_conversations") ||
+          candidate.startsWith("mcp_studio_conversations") ||
+          candidate.startsWith("mcp__studio_conversations__") ||
+          candidate === "search_conversations" ||
+          candidate === "get_conversation" ||
+          candidate === "read_conversation_turn")
+      ) {
+        return "allow";
+      }
+      if (
+        allowedLower.has("studio_subagent") &&
+        (candidate.startsWith("studio_subagent") ||
+          candidate.startsWith("mcp_studio_subagent") ||
+          candidate.startsWith("mcp__studio_subagent__") ||
+          candidate === "list_subagent_models" ||
+          candidate === "spawn_subagent" ||
+          candidate === "send_to_subagent" ||
+          candidate === "list_subagents" ||
+          candidate === "read_subagent" ||
+          candidate === "wait_subagent" ||
+          candidate === "stop_subagent" ||
+          candidate === "close_subagent" ||
+          candidate === "message_parent")
+      ) {
+        return "allow";
+      }
+      if (
+        allowedLower.has("studio_todo") &&
+        (candidate.startsWith("studio_todo") ||
+          candidate.startsWith("mcp_studio_todo") ||
+          candidate.startsWith("mcp__studio_todo__") ||
+          candidate === "todo_list" ||
+          candidate === "todo_write")
+      ) {
+        return "allow";
+      }
+      if (
+        allowedLower.has("studio_widgets") &&
+        (candidate.startsWith("studio_widgets") ||
+          candidate.startsWith("mcp_studio_widgets") ||
+          candidate.startsWith("mcp__studio_widgets__") ||
+          candidate === "suggest_next_steps")
+      ) {
+        return "allow";
+      }
+      for (const lowerSrv of allowedLower) {
+        if (lowerSrv === "studio_skills") continue;
+        if (
+          candidate.startsWith(`${lowerSrv}:`) ||
+          candidate.startsWith(`${lowerSrv}/`) ||
+          candidate.startsWith(`${lowerSrv}_`) ||
+          candidate.startsWith(`mcp_${lowerSrv}_`) ||
+          candidate.startsWith(`mcp__${lowerSrv}__`)
+        ) {
+          return "allow";
+        }
       }
     }
   }

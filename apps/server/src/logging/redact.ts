@@ -34,7 +34,7 @@ const SECRET_PATTERNS: Array<{ regex: RegExp; replace: (m: string) => string }> 
     replace: (m) => `sk-sp-…${m.slice(-4)}`,
   },
   {
-    regex: /(?<![A-Za-z0-9_-])((?:ts-(?:conv|sub|mcp)|(?:node|ext)-mcp)-[A-Za-z0-9_-]{16,})/g,
+    regex: /(?<![A-Za-z0-9_-])((?:ts-(?:conv|sub|mcp|todo|widget|extmcp|skills)|(?:node|ext)-mcp)-[A-Za-z0-9_-]{16,})/g,
     replace: (m) => {
       const dash = m.lastIndexOf("-");
       const prefix = m.startsWith("ts-")

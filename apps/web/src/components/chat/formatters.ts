@@ -192,7 +192,9 @@ export function getToolCategory(
     lower === "view_file" ||
     lower === "node_read" ||
     lower === "node_read_image" ||
-    lower === "node_pull_attachment"
+    lower === "node_pull_attachment" ||
+    lower === "skill_read" ||
+    lower === "skill_read_file"
   ) {
     return "read";
   }
@@ -236,7 +238,8 @@ export function getToolCategory(
     lower === "web_fetch" ||
     lower === "browse" ||
     lower === "node_grep" ||
-    lower === "node_glob"
+    lower === "node_glob" ||
+    lower === "skill_list"
   ) {
     return "search";
   }

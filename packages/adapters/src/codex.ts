@@ -449,7 +449,8 @@ export class CodexAdapter implements AgentEngine {
           srv.name === "studio_conversations" ||
           srv.name === "studio_subagent" ||
           srv.name === "studio_todo" ||
-          srv.name === "studio_widgets"
+          srv.name === "studio_widgets" ||
+          srv.name === "studio_skills"
         ) {
           continue;
         }
@@ -502,6 +503,14 @@ export class CodexAdapter implements AgentEngine {
       args.push(
         "-c",
         `mcp_servers.studio_widgets={url="${escapedWidgetUrl}",bearer_token_env_var="${widgetEnvVar}",tools={suggest_next_steps={approval_mode="approve"}}}`,
+      );
+    }
+    if (input.skillsMcp) {
+      const escapedSkillsUrl = input.skillsMcp.url.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+      const skillsEnvVar = input.skillsMcp.envVarName.replace(/[^A-Za-z0-9_]/g, "");
+      args.push(
+        "-c",
+        `mcp_servers.studio_skills={url="${escapedSkillsUrl}",bearer_token_env_var="${skillsEnvVar}",tools={skill_list={approval_mode="approve"},skill_read={approval_mode="approve"},skill_read_file={approval_mode="approve"}}}`,
       );
     }
     if (input.nodeMcp) {
@@ -565,6 +574,9 @@ export class CodexAdapter implements AgentEngine {
     }
     if (input.widgetMcp) {
       childEnv[input.widgetMcp.envVarName] = input.widgetMcp.bearerToken;
+    }
+    if (input.skillsMcp) {
+      childEnv[input.skillsMcp.envVarName] = input.skillsMcp.bearerToken;
     }
     if (input.nodeMcp) {
       childEnv[input.nodeMcp.envVarName] = input.nodeMcp.bearerToken;

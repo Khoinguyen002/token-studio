@@ -14,18 +14,13 @@ import type { LoggerBus } from "../logging/bus.js";
 import { resolveNodeScopedPath } from "../nodes/paths.js";
 import type { SfClient, SfExecStream } from "../nodes/sf-client.js";
 import type { TurnToolGate } from "../agent/turn-tool-gate.js";
+import { BUILTIN_MCP_SERVER_NAMES } from "./builtins.js";
 
 const MCP_TOKEN_GRACE_MS = 5_000;
 const MCP_TOKEN_ENV_VAR = "STUDIO_EXT_MCP_TOKEN";
-const RESERVED_MCP_NAMES = new Set([
-  "studio_tasks",
-  "studio_node",
-  "studio_mcp",
-  "studio_conversations",
-  "studio_subagent",
-  "studio_todo",
-  "studio_widgets",
-]);
+const RESERVED_MCP_NAMES = new Set(
+  [...BUILTIN_MCP_SERVER_NAMES].filter((name) => name !== "studio_sf").concat("studio_mcp"),
+);
 const LAZY_BRIDGE_NAME = "studio_mcp";
 const LAZY_BRIDGE_TOOLS = ["mcp_get_server_info", "mcp_get_tool_schema", "mcp_call_tool"] as const;
 const DEFAULT_INIT_TIMEOUT_MS = 30_000;

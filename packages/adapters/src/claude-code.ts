@@ -146,6 +146,13 @@ export function buildClaudeMcpServersConfig(
       headers: { Authorization: `Bearer ${input.widgetMcp.bearerToken}` },
     };
   }
+  if (input.skillsMcp) {
+    servers.studio_skills = {
+      type: "http",
+      url: input.skillsMcp.url,
+      headers: { Authorization: `Bearer ${input.skillsMcp.bearerToken}` },
+    };
+  }
   if (input.extMcp && input.extMcp.servers.length > 0) {
     for (const srv of input.extMcp.servers) {
       if (
@@ -154,7 +161,8 @@ export function buildClaudeMcpServersConfig(
         srv.name === "studio_conversations" ||
         srv.name === "studio_subagent" ||
         srv.name === "studio_todo" ||
-        srv.name === "studio_widgets"
+        srv.name === "studio_widgets" ||
+        srv.name === "studio_skills"
       ) {
         continue;
       }

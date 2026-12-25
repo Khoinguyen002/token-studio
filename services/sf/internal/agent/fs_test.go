@@ -6,8 +6,10 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -726,3 +728,238 @@ func TestHandleFSRequestReadBinaryUpTo10MiB(t *testing.T) {
 		t.Fatalf("expected exceeds error for >10 MiB binary read, got %q", over.Error)
 	}
 }
+
+func TestExecuteFSRequestScopedContainment(t *testing.T) {
+	root := t.TempDir()
+	projA := filepath.Join(root, "proj-a")
+	projB := filepath.Join(root, "proj-b")
+	skillDir := filepath.Join(projA, ".agents", "skills", "demo")
+	refDir := filepath.Join(skillDir, "references")
+	if err := os.MkdirAll(refDir, 0755); err != nil {
+		t.Fatalf("mkdir projA: %v", err)
+	}
+	if err := os.MkdirAll(projB, 0755); err != nil {
+		t.Fatalf("mkdir projB: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: demo\n---\nHello scoped"), 0600); err != nil {
+		t.Fatalf("write SKILL.md: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(refDir, "guide.md"), []byte("Guide content"), 0600); err != nil {
+		t.Fatalf("write guide.md: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(refDir, "big.txt"), bytes.Repeat([]byte("x"), 1024), 0600); err != nil {
+		t.Fatalf("write big.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(refDir, "bin.dat"), []byte{0x00, 0x01, 0x02, 0x03}, 0600); err != nil {
+		t.Fatalf("write bin.dat: %v", err)
+	}
+	secretB := filepath.Join(projB, "secret.txt")
+	if err := os.WriteFile(secretB, []byte("TOP_SECRET_PROJ_B"), 0600); err != nil {
+		t.Fatalf("write secretB: %v", err)
+	}
+
+	if runtime.GOOS != "linux" {
+		if r := executeFSRequest(root, protocol.FSRequest{
+			Op:        "read_scoped",
+			ScopeRoot: "proj-a/.agents/skills/demo",
+			Path:      "references/guide.md",
+		}); r.OK || !strings.Contains(r.Error, "unsupported on") {
+			t.Fatalf("expected fail-closed unsupported on %s for read_scoped, got %+v", runtime.GOOS, r)
+		}
+		if r := executeFSRequest(root, protocol.FSRequest{
+			Op:        "tree_scoped",
+			ScopeRoot: "proj-a/.agents/skills/demo",
+		}); r.OK || !strings.Contains(r.Error, "unsupported on") {
+			t.Fatalf("expected fail-closed unsupported on %s for tree_scoped, got %+v", runtime.GOOS, r)
+		}
+		return
+	}
+
+	// Normal scoped read works
+	okRead := executeFSRequest(root, protocol.FSRequest{
+		Op:        "read_scoped",
+		ScopeRoot: "proj-a/.agents/skills/demo",
+		Path:      "references/guide.md",
+		MaxBytes:  2048,
+	})
+	if !okRead.OK {
+		t.Fatalf("expected scoped read ok, got %q", okRead.Error)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(okRead.ContentB64)
+	if err != nil || string(decoded) != "Guide content" {
+		t.Fatalf("unexpected decoded content: %q err=%v", string(decoded), err)
+	}
+
+	// max_bytes enforced
+	if r := executeFSRequest(root, protocol.FSRequest{
+		Op:        "read_scoped",
+		ScopeRoot: "proj-a/.agents/skills/demo",
+		Path:      "references/big.txt",
+		MaxBytes:  512,
+	}); r.OK {
+		t.Fatalf("expected max_bytes rejection")
+	}
+
+	// binary rejected
+	if r := executeFSRequest(root, protocol.FSRequest{
+		Op:        "read_scoped",
+		ScopeRoot: "proj-a/.agents/skills/demo",
+		Path:      "references/bin.dat",
+	}); r.OK {
+		t.Fatalf("expected binary file rejection")
+	}
+
+	// Reject traversal, absolute, ADS, trailing dot/space, leading/trailing whitespace, empty segment, invalid UTF-8
+	if err := os.WriteFile(filepath.Join(refDir, "badutf8.txt"), []byte{0xff, 0xfe, 'a', 'b'}, 0600); err != nil {
+		t.Fatalf("write badutf8.txt: %v", err)
+	}
+	for _, bad := range []protocol.FSRequest{
+		{Op: "read_scoped", ScopeRoot: "", Path: "SKILL.md"},
+		{Op: "read_scoped", ScopeRoot: "proj-a/.agents/skills/demo ", Path: "SKILL.md"},
+		{Op: "read_scoped", ScopeRoot: "proj-a", Path: "../proj-b/secret.txt"},
+		{Op: "read_scoped", ScopeRoot: "proj-a", Path: "/etc/passwd"},
+		{Op: "read_scoped", ScopeRoot: "proj-a/.agents/skills/demo", Path: "SKILL.md:stream"},
+		{Op: "read_scoped", ScopeRoot: "proj-a/.agents/skills/demo", Path: "references/guide."},
+		{Op: "read_scoped", ScopeRoot: "proj-a/.agents/skills/demo", Path: "references/guide.md "},
+		{Op: "read_scoped", ScopeRoot: "proj-a/.agents/skills/demo", Path: " references/guide.md"},
+		{Op: "read_scoped", ScopeRoot: "proj-a/.agents/skills/demo", Path: "references//guide.md"},
+		{Op: "read_scoped", ScopeRoot: "proj-a/.agents/skills/demo", Path: "references/./guide.md"},
+		{Op: "read_scoped", ScopeRoot: "proj-a/.agents/skills/demo", Path: "references/badutf8.txt"},
+	} {
+		if r := executeFSRequest(root, bad); r.OK {
+			t.Fatalf("expected bad request rejected: %+v", bad)
+		}
+	}
+
+	// Root project scope_root="." works for valid descendant
+	if r := executeFSRequest(root, protocol.FSRequest{
+		Op:        "read_scoped",
+		ScopeRoot: ".",
+		Path:      "proj-a/.agents/skills/demo/references/guide.md",
+	}); !r.OK {
+		t.Fatalf("expected root scope_root='.' read ok, got %q", r.Error)
+	}
+
+	// C1 regressions: symlinks anywhere along scope_root or descendant pointing to sibling project in SAME allowedRoot MUST fail.
+	mustSymlink := func(target, link string) {
+		if err := os.Symlink(target, link); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("symlink unavailable on windows: %v", err)
+			}
+			t.Fatalf("symlink %s -> %s failed: %v", link, target, err)
+		}
+	}
+	mustSymlink(secretB, filepath.Join(refDir, "leak-file.md"))
+	if r := executeFSRequest(root, protocol.FSRequest{
+		Op:        "read_scoped",
+		ScopeRoot: "proj-a/.agents/skills/demo",
+		Path:      "references/leak-file.md",
+	}); r.OK {
+		t.Fatalf("expected symlink to sibling project to be rejected")
+	}
+	mustSymlink(projB, filepath.Join(skillDir, "leak-dir"))
+	if r := executeFSRequest(root, protocol.FSRequest{
+		Op:        "read_scoped",
+		ScopeRoot: "proj-a/.agents/skills/demo",
+		Path:      "leak-dir/secret.txt",
+	}); r.OK {
+		t.Fatalf("expected symlinked parent dir to sibling project to be rejected")
+	}
+
+	// Symlink at .agents itself (proj-c/.agents -> proj-b/.agents) MUST fail on both tree_scoped and read_scoped
+	projBAgents := filepath.Join(projB, ".agents", "skills", "b-skill")
+	if err := os.MkdirAll(projBAgents, 0755); err != nil {
+		t.Fatalf("mkdir projB .agents: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(projBAgents, "SKILL.md"), []byte("SECRET_B_SKILL"), 0600); err != nil {
+		t.Fatalf("write projB SKILL.md: %v", err)
+	}
+	projC := filepath.Join(root, "proj-c")
+	if err := os.MkdirAll(projC, 0755); err != nil {
+		t.Fatalf("mkdir projC: %v", err)
+	}
+	mustSymlink(filepath.Join(projB, ".agents"), filepath.Join(projC, ".agents"))
+	if r := executeFSRequest(root, protocol.FSRequest{Op: "tree_scoped", ScopeRoot: "proj-c", Path: ".agents"}); r.OK {
+		t.Fatalf("expected symlinked .agents tree_scoped rejected")
+	}
+	if r := executeFSRequest(root, protocol.FSRequest{Op: "read_scoped", ScopeRoot: "proj-c", Path: ".agents/skills/b-skill/SKILL.md"}); r.OK {
+		t.Fatalf("expected symlinked .agents read_scoped rejected")
+	}
+
+	// Symlink at scope_root itself (proj-link -> proj-b) MUST fail
+	mustSymlink(projB, filepath.Join(root, "proj-link"))
+	if r := executeFSRequest(root, protocol.FSRequest{Op: "read_scoped", ScopeRoot: "proj-link", Path: "secret.txt"}); r.OK {
+		t.Fatalf("expected symlinked scope_root rejected")
+	}
+
+	// Swapped skill root after discovery (proj-d/.agents/skills/swap -> proj-b) MUST fail
+	projDSkills := filepath.Join(projD(root), ".agents", "skills")
+	if err := os.MkdirAll(projDSkills, 0755); err != nil {
+		t.Fatalf("mkdir projD skills: %v", err)
+	}
+	mustSymlink(projB, filepath.Join(projDSkills, "swap"))
+	if r := executeFSRequest(root, protocol.FSRequest{Op: "read_scoped", ScopeRoot: "proj-d", Path: ".agents/skills/swap/secret.txt"}); r.OK {
+		t.Fatalf("expected symlinked skill root rejected")
+	}
+
+	// tree_scoped lists regular files/dirs and skips symlinks
+	tr := executeFSRequest(root, protocol.FSRequest{
+		Op:         "tree_scoped",
+		ScopeRoot:  "proj-a/.agents/skills/demo",
+		MaxDepth:   4,
+		MaxResults: 100,
+	})
+	if !tr.OK {
+		t.Fatalf("tree_scoped failed: %q", tr.Error)
+	}
+	for _, e := range tr.Entries {
+		if strings.Contains(e.Path, "leak-") {
+			t.Fatalf("tree_scoped leaked symlink entry: %+v", e)
+		}
+	}
+	foundGuide := false
+	for _, e := range tr.Entries {
+		if e.Path == "references/guide.md" && e.Type == "file" {
+			foundGuide = true
+		}
+	}
+	if !foundGuide {
+		t.Fatalf("tree_scoped missing references/guide.md: %+v", tr.Entries)
+	}
+
+	// tree_scoped respects max_results & truncated
+	trCap := executeFSRequest(root, protocol.FSRequest{
+		Op:         "tree_scoped",
+		ScopeRoot:  "proj-a/.agents/skills/demo",
+		MaxDepth:   4,
+		MaxResults: 2,
+	})
+	if !trCap.OK || !trCap.Truncated || len(trCap.Entries) != 2 {
+		t.Fatalf("expected truncated tree_scoped with 2 entries, got %+v", trCap)
+	}
+
+	// M1: large directory (>2000 entries) sets Truncated cleanly without unbounded ReadDir(-1)
+	bigDir := filepath.Join(root, "big-dir")
+	if err := os.MkdirAll(bigDir, 0755); err != nil {
+		t.Fatalf("mkdir bigDir: %v", err)
+	}
+	for i := 0; i < 2050; i++ {
+		if err := os.WriteFile(filepath.Join(bigDir, fmt.Sprintf("f-%04d.txt", i)), []byte("x"), 0600); err != nil {
+			t.Fatalf("write big file %d: %v", i, err)
+		}
+	}
+	trBig := executeFSRequest(root, protocol.FSRequest{
+		Op:         "tree_scoped",
+		ScopeRoot:  "big-dir",
+		MaxDepth:   2,
+		MaxResults: 500,
+	})
+	if !trBig.OK || !trBig.Truncated {
+		t.Fatalf("expected truncated=true for >2000 dir entries, got ok=%v truncated=%v err=%q len=%d", trBig.OK, trBig.Truncated, trBig.Error, len(trBig.Entries))
+	}
+}
+
+func projD(root string) string {
+	return filepath.Join(root, "proj-d")
+}
+

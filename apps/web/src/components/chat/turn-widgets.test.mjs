@@ -53,8 +53,12 @@ test("hide direct and proxy widget calls in legacy and block timelines", async (
     optimizeDeps: { noDiscovery: true },
   });
   try {
-    const { isHiddenTurnTool, buildTurnTimelineSegments } =
+    const { isHiddenTurnTool, buildTurnTimelineSegments, getToolCategory } =
       await server.ssrLoadModule("/src/components/chat/formatters.ts");
+    assert.equal(getToolCategory("skill_read"), "read");
+    assert.equal(getToolCategory("skill_read_file"), "read");
+    assert.equal(getToolCategory("studio_skills:skill_read"), "read");
+    assert.equal(getToolCategory("skill_list"), "search");
     for (const name of ["suggest_next_steps", "mcp__studio_widgets__suggest_next_steps", "mcp_studio_widgets_suggest_next_steps", "studio_widgets:suggest_next_steps"]) {
       assert.equal(isHiddenTurnTool(name), true);
     }

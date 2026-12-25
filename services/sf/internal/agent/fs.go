@@ -1278,9 +1278,152 @@ func executeFSRequestWithConfig(cfg fsConfig, req protocol.FSRequest) protocol.F
 		resp.OK = true
 		return resp
 
+	case "read_scoped":
+		baseRealRoot, scopeSegs, err := resolveScopedBase(cfg, req.ScopeRoot)
+		if err != nil {
+			return fail(err.Error())
+		}
+		relSegs, err := parseScopedRelSegs(req.Path, false)
+		if err != nil {
+			return fail(err.Error())
+		}
+		allSegs := make([]string, 0, len(scopeSegs)+len(relSegs))
+		allSegs = append(allSegs, scopeSegs...)
+		allSegs = append(allSegs, relSegs...)
+		maxBytes := int64(clampInt(req.MaxBytes, 256*1024, 1, protocol.MaxFSFileBytes))
+		data, st, err := openScopedFile(baseRealRoot, allSegs, maxBytes)
+		if err != nil {
+			return fail(err.Error())
+		}
+		if !req.AllowBinary && (isLikelyBinaryBytes(data) || !utf8.Valid(data)) {
+			return fail("refusing to read binary or invalid UTF-8 file")
+		}
+		resp.OK = true
+		resp.SHA256 = sha256Hex(data)
+		resp.Size = int64(len(data))
+		resp.MtimeMs = st.ModTime().UnixMilli()
+		resp.ContentB64 = base64.StdEncoding.EncodeToString(data)
+		return resp
+
+	case "tree_scoped":
+		baseRealRoot, scopeSegs, err := resolveScopedBase(cfg, req.ScopeRoot)
+		if err != nil {
+			return fail(err.Error())
+		}
+		subSegs, err := parseScopedRelSegs(req.Path, true)
+		if err != nil {
+			return fail(err.Error())
+		}
+		allSegs := make([]string, 0, len(scopeSegs)+len(subSegs))
+		allSegs = append(allSegs, scopeSegs...)
+		allSegs = append(allSegs, subSegs...)
+		maxDepth := clampInt(req.MaxDepth, defaultTreeDepth, 1, maxTreeDepthCap)
+		maxResults := clampInt(req.MaxResults, 200, 1, 500)
+		entries, truncated, err := listScopedTree(baseRealRoot, allSegs, maxDepth, maxResults)
+		if err != nil {
+			return fail(err.Error())
+		}
+		resp.OK = true
+		resp.Entries = entries
+		resp.Truncated = truncated
+		return resp
+
 	default:
 		return fail("unknown fs op: " + req.Op)
 	}
+}
+
+func resolveScopedBase(cfg fsConfig, scopeRootRel string) (string, []string, error) {
+	if scopeRootRel == "" {
+		return "", nil, errors.New("missing scope_root")
+	}
+	if strings.ContainsRune(scopeRootRel, '\x00') || strings.ContainsAny(scopeRootRel, "\r\n") {
+		return "", nil, errors.New("invalid scope_root")
+	}
+	if scopeRootRel != strings.TrimSpace(scopeRootRel) {
+		return "", nil, errors.New("scope_root cannot have leading or trailing whitespace")
+	}
+	if cfg.MultiDrive && hasWindowsDrivePrefix(scopeRootRel) {
+		driveName := strings.ToUpper(scopeRootRel[:1]) + ":"
+		rest := scopeRootRel[2:]
+		if rest != "" {
+			if rest[0] != '/' && rest[0] != '\\' {
+				return "", nil, errors.New("invalid drive-relative scope_root")
+			}
+			rest = rest[1:]
+		}
+		scopeSegs, err := parseScopedRelSegs(rest, true)
+		if err != nil {
+			return "", nil, err
+		}
+		var matchedRoot string
+		for _, d := range cfg.drives() {
+			if strings.EqualFold(d.Name, driveName) {
+				realD, cErr := canonicalRootPath(d.Root)
+				if cErr != nil {
+					return "", nil, fmt.Errorf("drive %s unavailable: %w", driveName, cErr)
+				}
+				matchedRoot = realD
+				break
+			}
+		}
+		if matchedRoot == "" {
+			return "", nil, fmt.Errorf("drive not found: %s", driveName)
+		}
+		return matchedRoot, scopeSegs, nil
+	}
+	baseRealRoot, err := canonicalRootPath(cfg.DefaultRoot)
+	if err != nil {
+		return "", nil, err
+	}
+	if scopeRootRel == "." {
+		return baseRealRoot, nil, nil
+	}
+	scopeSegs, err := parseScopedRelSegs(scopeRootRel, false)
+	if err != nil {
+		return "", nil, err
+	}
+	return baseRealRoot, scopeSegs, nil
+}
+
+func parseScopedRelSegs(rel string, allowEmpty bool) ([]string, error) {
+	if strings.ContainsRune(rel, '\x00') || strings.ContainsAny(rel, "\r\n") {
+		return nil, errors.New("invalid path")
+	}
+	if rel == "" {
+		if allowEmpty {
+			return nil, nil
+		}
+		return nil, errors.New("missing path")
+	}
+	if rel[0] == ' ' || rel[0] == '\t' || rel[len(rel)-1] == ' ' || rel[len(rel)-1] == '\t' {
+		return nil, errors.New("scoped path cannot have leading or trailing whitespace")
+	}
+	if strings.HasPrefix(rel, "/") || strings.HasPrefix(rel, `\`) || hasWindowsDrivePrefix(rel) {
+		return nil, errors.New("scoped path must be relative")
+	}
+	normalized := strings.ReplaceAll(rel, `\`, "/")
+	rawSegs := strings.Split(normalized, "/")
+	segs := make([]string, 0, len(rawSegs))
+	for _, s := range rawSegs {
+		if s == "" {
+			return nil, errors.New("scoped path cannot contain empty segments")
+		}
+		if s == "." || s == ".." {
+			return nil, errors.New("scoped path cannot contain '.' or '..'")
+		}
+		if strings.ContainsRune(s, ':') {
+			return nil, errors.New("scoped path cannot contain ':'")
+		}
+		if strings.HasSuffix(s, ".") || strings.HasSuffix(s, " ") || strings.HasSuffix(s, "\t") {
+			return nil, errors.New("scoped path segment cannot end with dot or whitespace")
+		}
+		segs = append(segs, s)
+	}
+	if len(segs) == 0 && !allowEmpty {
+		return nil, errors.New("missing path")
+	}
+	return segs, nil
 }
 
 var fsWriteMu sync.Mutex

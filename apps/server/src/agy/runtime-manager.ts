@@ -43,6 +43,7 @@ import {
   type TaskMcpConfig,
   type TodoMcpConfig,
   type WidgetMcpConfig,
+  type SkillsMcpConfig,
   type UsageMetrics,
 } from "@studio/protocol";
 import { AccountProfileStore } from "../accounts/profile-store.js";
@@ -305,6 +306,7 @@ export interface AgyRunTurnParams {
   subagentMcp?: SubagentMcpConfig;
   todoMcp?: TodoMcpConfig;
   widgetMcp?: WidgetMcpConfig;
+  skillsMcp?: SkillsMcpConfig;
   extMcp?: ExtMcpTurnConfig;
   prompt: string;
   model: string;
@@ -1881,6 +1883,7 @@ export class AgyAcpRuntimeManager {
     subagentMcp?: SubagentMcpConfig;
     todoMcp?: TodoMcpConfig;
     widgetMcp?: WidgetMcpConfig;
+    skillsMcp?: SkillsMcpConfig;
     extMcp?: ExtMcpTurnConfig;
     skipPermissions: boolean;
     externalSessionId?: string;
@@ -1910,6 +1913,7 @@ export class AgyAcpRuntimeManager {
           params.subagentMcp ||
           params.todoMcp ||
           params.widgetMcp ||
+          params.skillsMcp ||
           params.extMcp?.servers.length),
     );
     if (
@@ -1969,6 +1973,7 @@ export class AgyAcpRuntimeManager {
           subagentMcp: params.subagentMcp,
           todoMcp: params.todoMcp,
           widgetMcp: params.widgetMcp,
+          skillsMcp: params.skillsMcp,
           extMcp: params.extMcp,
         })
       : [];
@@ -2413,6 +2418,7 @@ export class AgyAcpRuntimeManager {
         subagentMcp: params.subagentMcp,
         todoMcp: params.todoMcp,
         widgetMcp: params.widgetMcp,
+        skillsMcp: params.skillsMcp,
         extMcp: params.extMcp,
         skipPermissions: params.permissionMode === "bypassPermissions",
         externalSessionId: params.externalSessionId,
@@ -2741,10 +2747,14 @@ export class AgyAcpRuntimeManager {
       const { toolName, summary } = formatAcpPermissionSummary(toolCall);
 
       if (slot.hubMode) {
+        const structuredToolName =
+          typeof toolCall.name === "string" && toolCall.name.trim()
+            ? toolCall.name.trim()
+            : toolName;
         const verdict = classifyHubAgyPermission(
           this.agyHome,
           toolCall,
-          toolName,
+          structuredToolName,
           slot.allowedMcpServers,
         );
         if (verdict === "deny") {

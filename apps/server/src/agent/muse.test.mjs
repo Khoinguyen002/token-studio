@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -25,7 +26,7 @@ import {
   stripBlockedGitDiffSections,
 } from "../../dist/agent/muse-guard.js";
 import { appendTurnWidgetBlock, StudioEventSchema } from "@studio/protocol";
-import { sanitizeMuseWidget, MUSE_READ_ONLY_TOOL_NAMES, MUSE_SUBAGENT_TOOL_NAMES, MUSE_TOOL_NAMES, MuseService, PythonMuseWorkerTransport } from "../../dist/agent/muse.js";
+import { sanitizeMuseWidget, MUSE_READ_ONLY_TOOL_NAMES, MUSE_SKILL_TOOL_NAMES, MUSE_SUBAGENT_TOOL_NAMES, MUSE_TOOL_NAMES, MuseService, PythonMuseWorkerTransport } from "../../dist/agent/muse.js";
 
 const HOST = "agent.dounus.id.vn";
 const INITIAL_TOKEN = "muse_mcp_test_token_0123456789abcdef";
@@ -389,7 +390,7 @@ test("muse-mcp: status hides token, reveal/rotate work with no-store, strict Ori
   assert.equal(badRpc.status, 400);
 
   const listJson = await (await mcpCall({ jsonrpc: "2.0", id: 2, method: "tools/list" })).json();
-  assert.deepEqual(listJson.result.tools.map((t) => t.name), [...MUSE_READ_ONLY_TOOL_NAMES]);
+  assert.deepEqual(listJson.result.tools.map((t) => t.name), [...MUSE_READ_ONLY_TOOL_NAMES, ...MUSE_SKILL_TOOL_NAMES]);
   assert.ok(listJson.result.tools.every((t) => t.inputSchema.required?.includes("leaseToken")));
 
   const rotated = service.rotateToken();
@@ -406,7 +407,7 @@ test("muse-mcp: C1 leaseToken isolation, H1/H2 git scoping, M4/M5 revision & mul
     assert.ok(m, "prompt header must contain leaseToken");
     capturedLeaseToken = m[1];
     const writableListJson = await (await mcpCall({ jsonrpc: "2.0", id: 99, method: "tools/list" })).json();
-    assert.deepEqual(writableListJson.result.tools.map((t) => t.name), [...MUSE_TOOL_NAMES]);
+    assert.deepEqual(writableListJson.result.tools.map((t) => t.name), [...MUSE_TOOL_NAMES, ...MUSE_SKILL_TOOL_NAMES]);
 
     // C1: Wrong or missing leaseToken rejected even during active turn!
     const noLt = await (await mcpCall({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "node_tree", arguments: {} } })).json();
@@ -620,7 +621,7 @@ test("muse: 1-slot FIFO queue serializes concurrent turns, aborted waiter exits 
       await firstGate;
       const m = /leaseToken:\s*([a-f0-9]{32})/.exec(req.prompt);
       const roListJson = await (await mcpCall({ jsonrpc: "2.0", id: 98, method: "tools/list" })).json();
-      assert.deepEqual(roListJson.result.tools.map((t) => t.name), [...MUSE_READ_ONLY_TOOL_NAMES]);
+      assert.deepEqual(roListJson.result.tools.map((t) => t.name), [...MUSE_READ_ONLY_TOOL_NAMES, ...MUSE_SKILL_TOOL_NAMES]);
       const writeBlocked = await (
         await mcpCall({
           jsonrpc: "2.0",
@@ -1340,16 +1341,17 @@ test("muse-planner: approval-gated subagent orchestration, nested subagent block
   service.setSubagentManager(subagentBridge);
 
   const statusRes = await (await app.request("/api/muse/status", { headers: { host: HOST } })).json();
-  assert.deepEqual(statusRes.toolNames, [...MUSE_READ_ONLY_TOOL_NAMES, ...MUSE_SUBAGENT_TOOL_NAMES]);
+  assert.deepEqual(statusRes.toolNames, [...MUSE_READ_ONLY_TOOL_NAMES, ...MUSE_SUBAGENT_TOOL_NAMES, ...MUSE_SKILL_TOOL_NAMES]);
 
-  // Idle tools/list exposes 15 planner+subagent tools (no write tools)
+  // Idle tools/list exposes 18 planner+subagent+skill tools (no write tools)
   const idleList = await (await mcpCall({ jsonrpc: "2.0", id: 1, method: "tools/list" })).json();
   assert.deepEqual(idleList.result.tools.map((t) => t.name), [
     ...MUSE_READ_ONLY_TOOL_NAMES,
     ...MUSE_SUBAGENT_TOOL_NAMES,
+    ...MUSE_SKILL_TOOL_NAMES,
   ]);
 
-  // Multi-account stable tools/list exposes the full planner+subagent superset for all leases;
+  // Multi-account stable tools/list exposes the full planner+subagent+skill superset for all leases;
   // subagent leases are enforced at executeTool (cannot spawn or send to nested subagents).
   setTurnHook(async (req) => {
     const lt = /leaseToken:\s*([a-f0-9]{32})/.exec(req.prompt)[1];
@@ -1357,6 +1359,7 @@ test("muse-planner: approval-gated subagent orchestration, nested subagent block
     assert.deepEqual(subList.result.tools.map((t) => t.name), [
       ...MUSE_READ_ONLY_TOOL_NAMES,
       ...MUSE_SUBAGENT_TOOL_NAMES,
+      ...MUSE_SKILL_TOOL_NAMES,
     ]);
     const nested = await (await mcpCall({
       jsonrpc: "2.0",
@@ -1388,6 +1391,7 @@ test("muse-planner: approval-gated subagent orchestration, nested subagent block
     assert.deepEqual(mainList.result.tools.map((t) => t.name), [
       ...MUSE_READ_ONLY_TOOL_NAMES,
       ...MUSE_SUBAGENT_TOOL_NAMES,
+      ...MUSE_SKILL_TOOL_NAMES,
     ]);
 
     const modelsRes = await (await mcpCall({
@@ -2080,4 +2084,150 @@ test("multi-account Muse: handover fail-closed secret check & subagent arg redac
   assert.doesNotMatch(spawnedArgs[0].title, new RegExp(secretVal));
   assert.doesNotMatch(spawnedArgs[0].prompt, new RegExp(secretVal));
   await serviceRed.closeAll();
+});
+
+test("Muse skill tools: skill_list/skill_read/skill_read_file enforce leaseToken, disabled gate, strict redaction, and subagent read access", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "ts-muse-skills-"));
+  const agentsDir = path.join(root, ".agents");
+  const skillDir = path.join(agentsDir, "skills", "muse-guide");
+  mkdirSync(path.join(skillDir, "references"), { recursive: true });
+  const secretVal = "sk-muse-skill-leak-0123456789abcdef";
+  writeFileSync(
+    path.join(skillDir, "SKILL.md"),
+    `---\nname: muse-guide\ndescription: Guide for Muse\n---\nGuide body with ${secretVal}`,
+    "utf8",
+  );
+  writeFileSync(
+    path.join(skillDir, "references", "extra.md"),
+    `Extra ref with ${secretVal}`,
+    "utf8",
+  );
+  const prevAgents = process.env.STUDIO_AGENTS_DIR;
+  process.env.STUDIO_AGENTS_DIR = agentsDir;
+  let skillsEnabled = true;
+  let turnHook = async () => ({ threadId: "t1", text: "ok" });
+  const service = new MuseService({
+    token: INITIAL_TOKEN,
+    authConfig: { cookie: "hatch_sess=valid_cookie_value_1234567890" },
+    redactContext: { getExactSecrets: () => [{ value: secretVal, mask: "[REDACTED_EXACT]" }] },
+    getStoredConfig: () => ({
+      authMode: "token",
+      defaultModel: "glm-5.3",
+      maxConcurrentAgents: 2,
+      openCodeServerUrl: "http://127.0.0.1:4096",
+      acpCommand: "qwen",
+      acpArgs: "--acp",
+      mcpPrefs: { "global:studio_skills": { enabled: skillsEnabled } },
+    }),
+    transport: {
+      isConnected: () => true,
+      async reload() {},
+      async test() { return { ok: true, vmIdPrefix: "aa", latencyMs: 1, error: null }; },
+      async runTurn(req) { return turnHook(req); },
+      close() {},
+    },
+  });
+  const app = new Hono();
+  app.all("/muse-mcp", (c) => service.handleMcpRequest(c));
+  const token = INITIAL_TOKEN;
+  const mcpCall = (body) =>
+    app.request("/muse-mcp", {
+      method: "POST",
+      headers: { host: HOST, "content-type": "application/json", authorization: `Bearer ${token}` },
+      body: JSON.stringify(body),
+    });
+  try {
+    let capturedPrompt = "";
+    turnHook = async (req) => {
+      capturedPrompt = req.prompt;
+      const lt = /leaseToken:\s*([a-f0-9]{32})/.exec(req.prompt)[1];
+      // L4: When enabled, tools/list advertises the 3 skill tools
+      const enabledList = await (await mcpCall({ jsonrpc: "2.0", id: 10, method: "tools/list" })).json();
+      assert.ok(enabledList.result.tools.some((t) => t.name === "skill_read"));
+
+      // Allowed even for Muse subagent!
+      const listRes = await (await mcpCall({
+        jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: { name: "skill_list", arguments: { leaseToken: lt, kind: "skills" } },
+      })).json();
+      assert.equal(listRes.result.isError, false);
+      assert.ok(listRes.result.content[0].text.includes("muse-guide"));
+
+      const readRes = await (await mcpCall({
+        jsonrpc: "2.0", id: 2, method: "tools/call",
+        params: { name: "skill_read", arguments: { leaseToken: lt, name: "muse-guide" } },
+      })).json();
+      assert.equal(readRes.result.isError, false);
+      assert.doesNotMatch(readRes.result.content[0].text, new RegExp(secretVal));
+      assert.match(readRes.result.content[0].text, /Guide body/);
+
+      const refRes = await (await mcpCall({
+        jsonrpc: "2.0", id: 3, method: "tools/call",
+        params: { name: "skill_read_file", arguments: { leaseToken: lt, name: "muse-guide", path: "references/extra.md" } },
+      })).json();
+      assert.equal(refRes.result.isError, false);
+      assert.doesNotMatch(refRes.result.content[0].text, new RegExp(secretVal));
+      assert.match(refRes.result.content[0].text, /Extra ref/);
+
+      // Cannot pass extra scope override arguments
+      const badOverride = await (await mcpCall({
+        jsonrpc: "2.0", id: 4, method: "tools/call",
+        params: { name: "skill_list", arguments: { leaseToken: lt, projectPath: "/etc" } },
+      })).json();
+      assert.equal(badOverride.result.isError, true);
+
+      // Disabled studio_skills gate blocks skill tools AND removes them from tools/list (L4)
+      skillsEnabled = false;
+      const disabledList = await (await mcpCall({ jsonrpc: "2.0", id: 11, method: "tools/list" })).json();
+      assert.equal(disabledList.result.tools.some((t) => t.name === "skill_read"), false);
+      const disabledRes = await (await mcpCall({
+        jsonrpc: "2.0", id: 5, method: "tools/call",
+        params: { name: "skill_list", arguments: { leaseToken: lt } },
+      })).json();
+      assert.equal(disabledRes.result.isError, true);
+      assert.match(disabledRes.result.content[0].text, /disabled/i);
+      return { threadId: "t-skill", text: "ok" };
+    };
+    await service.runTurn({
+      sessionId: "s-skill",
+      turnId: "t-skill",
+      node: "n",
+      base: "demo",
+      projectId: "p-1",
+      prompt: "check skills",
+      workspaceSkillsContext: `INDEX WITH ${secretVal}`,
+      activatedSkillsContext: `ACTIVE WITH ${secretVal}`,
+      sf: { async fsRequest(n, req) { return { id: req.id, ok: false, error: "no such file or directory" }; } },
+      emit: () => {},
+      signal: AbortSignal.timeout(5_000),
+      writable: false,
+      isSubagent: true,
+    });
+    // L5: Assert captured transport prompt itself is completely scrubbed of secretVal
+    assert.doesNotMatch(capturedPrompt, new RegExp(secretVal));
+    // L4: Disabled modeInstruction must not advertise skill_list/skill_read/skill_read_file
+    turnHook = async (req) => {
+      capturedPrompt = req.prompt;
+      return { threadId: "t-skill-off", text: "ok" };
+    };
+    await service.runTurn({
+      sessionId: "s-skill-off",
+      turnId: "t-skill-off",
+      node: "n",
+      base: "demo",
+      projectId: "p-1",
+      prompt: "hello without skills",
+      sf: { async fsRequest(n, req) { return { id: req.id, ok: false, error: "no such file or directory" }; } },
+      emit: () => {},
+      signal: AbortSignal.timeout(5_000),
+      writable: false,
+      isSubagent: true,
+    });
+    assert.doesNotMatch(capturedPrompt, /skill_list|skill_read|skill_read_file/);
+  } finally {
+    if (prevAgents === undefined) delete process.env.STUDIO_AGENTS_DIR;
+    else process.env.STUDIO_AGENTS_DIR = prevAgents;
+    await service.closeAll();
+    rmSync(root, { recursive: true, force: true });
+  }
 });

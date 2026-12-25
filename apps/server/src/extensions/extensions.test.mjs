@@ -78,17 +78,30 @@ function makeBaseConfig(overrides = {}) {
   };
 }
 
-function createMockSfClient({ treeByPath = {}, listByPath = {}, filesByPath = {}, errorByPath = {} }) {
+function createMockSfClient({ treeByPath = {}, listByPath = {}, filesByPath = {}, errorByPath = {}, legacyOnly = false }) {
   const calls = [];
+  const joinScopePath = (scopeRoot, relPath) => {
+    const base = !scopeRoot || scopeRoot === "." ? "" : scopeRoot.replace(/\/+$/, "");
+    const rel = (relPath ?? "").replace(/^\/+/, "");
+    if (!base) return rel;
+    if (!rel) return base;
+    return `${base}/${rel}`;
+  };
   return {
     calls,
     async fsRequest(_nodeId, req) {
-      calls.push({ op: req.op, path: req.path });
-      const targetPath = req.path ?? "";
+      const targetPath =
+        req.op === "tree_scoped" || req.op === "read_scoped"
+          ? joinScopePath(req.scope_root, req.path)
+          : (req.path ?? "");
+      calls.push({ op: req.op, path: targetPath, scope_root: req.scope_root, rawPath: req.path });
+      if (legacyOnly && (req.op === "tree_scoped" || req.op === "read_scoped")) {
+        return { id: "1", ok: false, error: `unknown fs op: ${req.op}` };
+      }
       if (errorByPath[targetPath]) {
         throw errorByPath[targetPath];
       }
-      if (req.op === "tree") {
+      if (req.op === "tree" || req.op === "tree_scoped") {
         const entry = treeByPath[targetPath];
         if (!entry) {
           return { id: "1", ok: false, error: "lstat: no such file or directory" };
@@ -96,7 +109,7 @@ function createMockSfClient({ treeByPath = {}, listByPath = {}, filesByPath = {}
         if (entry.error) {
           return { id: "1", ok: false, error: entry.error };
         }
-        return { id: "1", ok: true, entries: entry.entries ?? [] };
+        return { id: "1", ok: true, entries: entry.entries ?? [], truncated: Boolean(entry.truncated) };
       }
       if (req.op === "list") {
         const entry = listByPath[targetPath];
@@ -105,7 +118,7 @@ function createMockSfClient({ treeByPath = {}, listByPath = {}, filesByPath = {}
         }
         return { id: "1", ok: true, entries: entry.entries ?? [] };
       }
-      if (req.op === "read") {
+      if (req.op === "read" || req.op === "read_scoped") {
         if (!(targetPath in filesByPath)) {
           return { id: "1", ok: false, error: "open: no such file or directory" };
         }
@@ -360,8 +373,8 @@ test("discoverSkills works across Unix, Windows drive, and root remote projects,
         return {
           id: "1",
           ok: true,
-          entries: req.op === "tree" ? [{ path: "skills/recovered/SKILL.md", name: "SKILL.md", type: "file" }] : undefined,
-          content_b64: req.op === "read" ? Buffer.from("---\nname: recovered\n---\nRecovered!", "utf8").toString("base64") : undefined,
+          entries: req.op === "tree" || req.op === "tree_scoped" ? [{ path: "skills/recovered/SKILL.md", name: "SKILL.md", type: "file" }] : undefined,
+          content_b64: req.op === "read" || req.op === "read_scoped" ? Buffer.from("---\nname: recovered\n---\nRecovered!", "utf8").toString("base64") : undefined,
         };
       },
     };
@@ -625,7 +638,7 @@ test("resolveTurnExtensions injects compact workspace index on plain prompts, fu
     assert.match(explicitRes.turnPromptPrefix, /\[ACTIVATED SKILLS — MANDATORY INSTRUCTIONS\]/);
     assert.match(
       explicitRes.turnPromptPrefix,
-      /<activated_skill name="my-skill" command="\/my-skill" source="project" dir="\.agents\/skills\/my-skill" file="\.agents\/skills\/my-skill\/SKILL\.md">/,
+      /<activated_skill name="my-skill" command="\/my-skill" source="project" dir="\.agents\/skills\/my-skill" file="\.agents\/skills\/my-skill\/SKILL\.md" trust="project-guidance">/,
     );
     assert.match(explicitRes.turnPromptPrefix, /Run scripts\/check\.sh inside this skill\./);
 
@@ -806,8 +819,10 @@ test("discoverExtensions unifies skills and rules in 1 remote tree RPC, handles 
       { sfClient },
     );
 
-    const treeCalls = sfClient.calls.filter((c) => c.op === "tree");
+    const treeCalls = sfClient.calls.filter((c) => c.op === "tree_scoped");
     assert.equal(treeCalls.length, 1);
+    assert.equal(treeCalls[0]?.scope_root, "proj-one");
+    assert.equal(treeCalls[0]?.rawPath, ".agents");
     assert.equal(res1.projectRulesDir, "Mac:proj-one/.agents/rules");
     assert.equal(res1.skills.filter((s) => s.source !== "builtin").length, 1);
     assert.deepEqual(
@@ -826,22 +841,31 @@ test("discoverExtensions unifies skills and rules in 1 remote tree RPC, handles 
       ],
     );
 
-    // 2) Symlinked .agents/rules dir triggers ONE fallback list RPC and discovers both files and folder RULE.md
+    // 2) H1: Legacy node lacking tree_scoped fails closed with ZERO unscoped tree/list/read calls
+    const legacyClient = createMockSfClient({
+      legacyOnly: true,
+      treeByPath: {
+        "symlink-proj/.agents": {
+          entries: [{ path: "skills/s1/SKILL.md", name: "SKILL.md", type: "file" }],
+        },
+      },
+      listByPath: {
+        "symlink-proj/.agents/rules": {
+          entries: [{ name: "via-symlink.md", path: "via-symlink.md", type: "file", size: 64, mtime_ms: 0 }],
+        },
+      },
+      filesByPath: {
+        "symlink-proj/.agents/skills/s1/SKILL.md": "---\nname: s1\n---\nS1",
+      },
+    });
     const symRes = await discoverExtensions(
-      { kind: "remote", nodeId: "n1", projectPath: "symlink-proj" },
+      { kind: "remote", nodeId: "n-legacy", projectPath: "symlink-proj" },
       makeBaseConfig(),
-      { sfClient },
+      { sfClient: legacyClient },
     );
-    const listCalls = sfClient.calls.filter((c) => c.op === "list");
-    assert.equal(listCalls.length, 1);
-    assert.equal(listCalls[0]?.path, "symlink-proj/.agents/rules");
-    assert.deepEqual(
-      symRes.rules.map((r) => ({ name: r.name, loadMode: r.loadMode })).slice(0, 2),
-      [
-        { name: "nested-link", loadMode: "always" },
-        { name: "via-symlink", loadMode: "on-demand" },
-      ],
-    );
+    assert.match(symRes.projectSkillsError ?? "", /scoped reads/i);
+    assert.equal(legacyClient.calls.some((c) => c.op === "tree" || c.op === "list" || c.op === "read"), false);
+    assert.equal(symRes.skills.some((s) => s.name === "s1"), false);
   });
 });
 
@@ -933,7 +957,7 @@ test("resolveTurnExtensions injects workspace index (name + path + short desc) a
     assert.doesNotMatch(indexPart, /proj-mandatory|global-mandatory/);
     assert.match(
       resolved.systemPromptAddition,
-      /<mandatory_rule name="proj-mandatory" source="project" file="\.agents\/rules\/proj-mandatory\.md">[\s\S]*Must verify release audit\./,
+      /<mandatory_rule name="proj-mandatory" source="project" file="\.agents\/rules\/proj-mandatory\.md" trust="project-guidance">[\s\S]*Must verify release audit\./,
     );
     assert.match(
       resolved.systemPromptAddition,
@@ -1191,9 +1215,10 @@ test("local project scanning handles .agents/skills, .agents/rules, single-file 
       const res = await discoverExtensions({ kind: "local", workDir: tmpProj }, makeBaseConfig());
       assert.equal(res.projectSkillsError, undefined);
       assert.equal(res.projectRulesError, undefined);
+      // C2: external symlink escaping project root MUST be rejected, internal loop symlink must not hang
       assert.deepEqual(
         res.skills.filter((s) => s.source !== "builtin").map((s) => s.name),
-        ["linked-local", "local-one", "single-file"],
+        ["local-one", "single-file"],
       );
       assert.deepEqual(
         res.rules
@@ -1207,13 +1232,13 @@ test("local project scanning handles .agents/skills, .agents/rules, single-file 
       );
 
       const resolved = await resolveTurnExtensions({
-        prompt: "/linked-local please run",
+        prompt: "/local-one please run",
         projectTarget: { kind: "local", workDir: tmpProj },
         stored: makeBaseConfig(),
       });
-      assert.deepEqual(resolved.activatedSkills, ["linked-local"]);
+      assert.deepEqual(resolved.activatedSkills, ["local-one"]);
       assert.deepEqual(resolved.mandatoryRules, ["local-rule", "quick-reply-options", "todo-checklist"]);
-      assert.match(resolved.turnPromptPrefix, /Linked body/);
+      assert.match(resolved.turnPromptPrefix, /Local instructions/);
       assert.match(resolved.systemPromptAddition, /Follow local rule\./);
     } finally {
       fs.rmSync(tmpProj, { recursive: true, force: true });
@@ -1848,7 +1873,7 @@ test("Lazy MCP (studio_mcp): reserve studio_mcp, emit compact index, promote /mc
     stored,
   });
   assert.deepEqual(plainTurn.activatedMcpServers, ["always_db"]);
-  assert.deepEqual(plainTurn.lazyMcpServers, ["context7", "figma"]);
+  assert.deepEqual(plainTurn.lazyMcpServers, ["context7", "figma", "studio_skills"]);
   assert.match(plainTurn.systemPromptAddition, /\[ON-DEMAND MCP SERVERS \(studio_mcp\)\]/);
   assert.match(plainTurn.systemPromptAddition, /NEVER pass an on-demand server name/);
   assert.match(plainTurn.systemPromptAddition, /ServerName="studio_mcp".*ToolName="mcp_call_tool"/);
@@ -1861,7 +1886,7 @@ test("Lazy MCP (studio_mcp): reserve studio_mcp, emit compact index, promote /mc
     stored,
   });
   assert.deepEqual(promotedTurn.activatedMcpServers, ["always_db", "figma"]);
-  assert.deepEqual(promotedTurn.lazyMcpServers, ["context7"]);
+  assert.deepEqual(promotedTurn.lazyMcpServers, ["context7", "studio_skills"]);
 
   // 3) ExtMcpProxy.handleLazyBridgeRequest round-trip with HTTP SSE + Hub stdio
   let httpInitCount = 0;
@@ -2411,4 +2436,213 @@ test("Lazy built-in MCPs respect availability/forceEager/bridge guards, expose m
     proxy.disposeAll();
     srv.close();
   }
+});
+
+test("H7/H8/H9: aborted remote scan not cached, skillsMcpMode instructions ordered cleanly, no default skills alias collision", async () => {
+  await withTempHome(async (tmpHome) => {
+    const tmpAgents = path.join(tmpHome, ".agents", "skills");
+    writeSkillFile(
+      path.join(tmpAgents, "skills", "SKILL.md"),
+      "---\nname: skills\ndescription: User skill named skills\n---\nUser skills body",
+    );
+
+    // H9: /skills activates the user skill (not hijacked by studio_skills MCP alias)
+    const slashRes = await resolveTurnExtensions({
+      prompt: "/skills please help",
+      stored: makeBaseConfig(),
+      availableBuiltins: ["studio_skills"],
+      lazyBridgeAvailable: true,
+    });
+    assert.deepEqual(slashRes.activatedSkills, ["skills"]);
+    assert.ok(slashRes.lazyBuiltinMcps.some((b) => b.name === "studio_skills"));
+    assert.match(slashRes.systemPromptAddition, /studio_mcp:mcp_call_tool.*studio_skills/s);
+
+    // H8: eager mode when studio_skills loadMode=always
+    const eagerRes = await resolveTurnExtensions({
+      prompt: "hello",
+      stored: makeBaseConfig({ mcpPrefs: { "global:studio_skills": { loadMode: "always" } } }),
+      availableBuiltins: ["studio_skills"],
+      lazyBridgeAvailable: true,
+    });
+    assert.ok(eagerRes.activeBuiltinMcps.includes("studio_skills"));
+    assert.match(eagerRes.systemPromptAddition, /studio_skills:skill_read/);
+
+    // H8: on-demand without lazy bridge -> unavailable fallback (no nonexistent tool hint)
+    const noBridgeRes = await resolveTurnExtensions({
+      prompt: "hello",
+      stored: makeBaseConfig(),
+      availableBuiltins: ["studio_skills"],
+      lazyBridgeAvailable: false,
+    });
+    assert.equal(noBridgeRes.activeBuiltinMcps.includes("studio_skills"), false);
+    assert.equal(noBridgeRes.lazyBuiltinMcps.some((b) => b.name === "studio_skills"), false);
+    assert.doesNotMatch(noBridgeRes.systemPromptAddition, /studio_mcp:mcp_call_tool.*studio_skills/s);
+
+    // H7: partial remote read error is NOT cached
+    let failFirst = true;
+    let treeCalls = 0;
+    const sfClient = {
+      async fsRequest(_nodeId, req) {
+        if (req.op === "tree_scoped" || req.op === "tree") {
+          treeCalls += 1;
+          return {
+            id: req.id,
+            ok: true,
+            entries: [{ name: "SKILL.md", path: "skills/flaky/SKILL.md", type: "file", size: 40, mtime_ms: 1 }],
+          };
+        }
+        if (req.op === "read_scoped" || req.op === "read") {
+          if (failFirst) {
+            failFirst = false;
+            return { id: req.id, ok: false, error: "transient timeout" };
+          }
+          return {
+            id: req.id,
+            ok: true,
+            content_b64: Buffer.from("---\nname: flaky\ndescription: Recovered\n---\nRecovered body").toString("base64"),
+          };
+        }
+        return { id: req.id, ok: false, error: "not found" };
+      },
+    };
+    const r1 = await discoverExtensions(
+      { kind: "remote", nodeId: "n-flaky", projectPath: "proj" },
+      makeBaseConfig(),
+      { sfClient, forceRefresh: false },
+    );
+    assert.ok(r1.projectSkillsError);
+    assert.equal(r1.skills.some((s) => s.name === "flaky"), false);
+
+    const r2 = await discoverExtensions(
+      { kind: "remote", nodeId: "n-flaky", projectPath: "proj" },
+      makeBaseConfig(),
+      { sfClient, forceRefresh: false },
+    );
+    assert.equal(treeCalls, 2);
+    assert.equal(r2.projectSkillsError, undefined);
+    assert.ok(r2.skills.some((s) => s.name === "flaky"));
+
+    // M2: truncated remote scan is NOT cached and reports incomplete error
+    let truncTreeCalls = 0;
+    let returnTrunc = true;
+    const truncSf = {
+      async fsRequest(_nodeId, req) {
+        if (req.op === "tree_scoped") {
+          truncTreeCalls += 1;
+          return {
+            id: req.id,
+            ok: true,
+            truncated: returnTrunc,
+            entries: [{ name: "SKILL.md", path: "skills/t1/SKILL.md", type: "file", size: 40, mtime_ms: 1 }],
+          };
+        }
+        return {
+          id: req.id,
+          ok: true,
+          content_b64: Buffer.from("---\nname: t1\n---\nBody").toString("base64"),
+        };
+      },
+    };
+    const tr1 = await discoverExtensions(
+      { kind: "remote", nodeId: "n-trunc", projectPath: "proj" },
+      makeBaseConfig(),
+      { sfClient: truncSf },
+    );
+    assert.match(tr1.projectSkillsError ?? "", /truncated/i);
+    returnTrunc = false;
+    const tr2 = await discoverExtensions(
+      { kind: "remote", nodeId: "n-trunc", projectPath: "proj" },
+      makeBaseConfig(),
+      { sfClient: truncSf },
+    );
+    assert.equal(truncTreeCalls, 2);
+    assert.equal(tr2.projectSkillsError, undefined);
+
+    // M3: clearProjectExtensionsCache invalidates an in-flight COLD scan via global cache epoch
+    let releaseCold;
+    const coldStarted = new Promise((res) => {
+      releaseCold = res;
+    });
+    let resolveColdTree;
+    let coldCallCount = 0;
+    const coldSf = {
+      async fsRequest(_nodeId, req) {
+        if (req.op === "tree_scoped") {
+          coldCallCount += 1;
+          if (coldCallCount === 1) {
+            releaseCold();
+            await new Promise((r) => {
+              resolveColdTree = r;
+            });
+            return {
+              id: req.id,
+              ok: true,
+              entries: [{ name: "SKILL.md", path: "skills/stale-cold/SKILL.md", type: "file", size: 40, mtime_ms: 1 }],
+            };
+          }
+          return {
+            id: req.id,
+            ok: true,
+            entries: [{ name: "SKILL.md", path: "skills/fresh/SKILL.md", type: "file", size: 40, mtime_ms: 1 }],
+          };
+        }
+        return {
+          id: req.id,
+          ok: true,
+          content_b64: Buffer.from(`---\nname: ${req.path.includes("stale-cold") ? "stale-cold" : "fresh"}\n---\nBody`).toString("base64"),
+        };
+      },
+    };
+    const coldPromise = discoverExtensions(
+      { kind: "remote", nodeId: "n-cold", projectPath: "proj" },
+      makeBaseConfig(),
+      { sfClient: coldSf },
+    );
+    await coldStarted;
+    clearProjectExtensionsCache();
+    resolveColdTree();
+    await coldPromise;
+    const afterClear = await discoverExtensions(
+      { kind: "remote", nodeId: "n-cold", projectPath: "proj" },
+      makeBaseConfig(),
+      { sfClient: coldSf },
+    );
+    assert.equal(coldCallCount, 2);
+    assert.equal(afterClear.skills.some((s) => s.name === "fresh"), true);
+    assert.equal(afterClear.skills.some((s) => s.name === "stale-cold"), false);
+
+    // H7 real AbortController abort is NOT cached
+    const ac = new AbortController();
+    let abortTreeCalls = 0;
+    const abortSf = {
+      async fsRequest(_nodeId, req) {
+        abortTreeCalls += 1;
+        if (abortTreeCalls === 1) {
+          ac.abort();
+        }
+        return { id: req.id, ok: true, entries: [] };
+      },
+    };
+    const abortedRes = await discoverExtensions(
+      { kind: "remote", nodeId: "n-abort", projectPath: "proj" },
+      makeBaseConfig(),
+      { sfClient: abortSf, signal: ac.signal },
+    );
+    assert.match(abortedRes.projectSkillsError ?? "", /aborted/i);
+    await discoverExtensions(
+      { kind: "remote", nodeId: "n-abort", projectPath: "proj" },
+      makeBaseConfig(),
+      { sfClient: abortSf },
+    );
+    assert.equal(abortTreeCalls, 2);
+
+    // L4: todo-checklist mandatory rule omitted when studio_todo is unavailable
+    const noTodoRes = await resolveTurnExtensions({
+      prompt: "hello",
+      stored: makeBaseConfig(),
+      availableBuiltins: ["studio_skills"],
+      lazyBridgeAvailable: true,
+    });
+    assert.equal(noTodoRes.mandatoryRules.includes("todo-checklist"), false);
+  });
 });

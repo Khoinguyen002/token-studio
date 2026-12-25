@@ -81,6 +81,7 @@ const STUDIO_SUBAGENT_TOOLS = [
 
 const STUDIO_TODO_TOOLS = ["todo_list", "todo_write"] as const;
 const STUDIO_WIDGET_TOOLS = ["suggest_next_steps"] as const;
+const STUDIO_SKILLS_TOOLS = ["skill_list", "skill_read", "skill_read_file"] as const;
 
 function tomlKey(key: string): string {
   return /^[A-Za-z0-9_]+$/.test(key) ? key : JSON.stringify(key);
@@ -177,7 +178,8 @@ export function buildCodexOpenAiTurnArgs(
         srv.name === "studio_conversations" ||
         srv.name === "studio_subagent" ||
         srv.name === "studio_todo" ||
-        srv.name === "studio_widgets"
+        srv.name === "studio_widgets" ||
+        srv.name === "studio_skills"
       ) {
         continue;
       }
@@ -239,6 +241,15 @@ export function buildCodexOpenAiTurnArgs(
     args.push(
       "-c",
       `mcp_servers.studio_widgets={url="${escapedWidgetUrl}",bearer_token_env_var="${widgetEnvVar}",tools={${widgetToolsExpr}}}`,
+    );
+  }
+  if (input.skillsMcp) {
+    const escapedSkillsUrl = escapeTomlString(input.skillsMcp.url);
+    const skillsEnvVar = input.skillsMcp.envVarName.replace(/[^A-Za-z0-9_]/g, "");
+    const skillsToolsExpr = STUDIO_SKILLS_TOOLS.map((t) => `${t}={approval_mode="approve"}`).join(",");
+    args.push(
+      "-c",
+      `mcp_servers.studio_skills={url="${escapedSkillsUrl}",bearer_token_env_var="${skillsEnvVar}",tools={${skillsToolsExpr}}}`,
     );
   }
 
@@ -875,6 +886,9 @@ export class CodexOpenAiAdapter implements AgentEngine {
     }
     if (input.widgetMcp) {
       extraEnv[input.widgetMcp.envVarName] = input.widgetMcp.bearerToken;
+    }
+    if (input.skillsMcp) {
+      extraEnv[input.skillsMcp.envVarName] = input.skillsMcp.bearerToken;
     }
     if (input.nodeMcp) {
       extraEnv[input.nodeMcp.envVarName] = input.nodeMcp.bearerToken;

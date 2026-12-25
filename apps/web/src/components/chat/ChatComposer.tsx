@@ -4807,7 +4807,7 @@ export const ChatComposer = memo(function ChatComposer({
                                 <div className="flex items-center justify-between gap-2">
                                   <span className="text-zinc-500">Remote MCP</span>
                                   <span className="font-mono text-coastal-300">
-                                    k-studio · {museStatus?.toolNames?.length ?? 15} tools
+                                    k-studio · {museStatus?.toolNames?.length ?? 18} tools
                                   </span>
                                 </div>
                                 <p className="pt-1 text-[10.5px] leading-snug text-zinc-500">

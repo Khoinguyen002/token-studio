@@ -46,7 +46,11 @@ import { extractArtifactsFromStoredTurns, mergeAgyArtifacts } from "../agy/helpe
 import { fetchNoRedirect } from "../claude-code/providers/shared.js";
 import { loadStoredConfig } from "../config.js";
 import type { StudioRepository } from "../db/repository.js";
-import { resolveTurnExtensions, type SkillProjectTarget } from "../extensions/manager.js";
+import {
+  resolveMuseSkillContext,
+  resolveTurnExtensions,
+  type SkillProjectTarget,
+} from "../extensions/manager.js";
 import type { LoggerBus } from "../logging/bus.js";
 import type { LlmProxyLiveEvent, LlmProxyManager } from "../logging/llm-proxy.js";
 import { redactString, type RedactContext } from "../logging/redact.js";
@@ -70,6 +74,7 @@ import type { SubagentManager } from "../subagents/manager.js";
 import type { SubagentMcpServer } from "../subagents/mcp-server.js";
 import type { TodoMcpServer } from "../todos/mcp-server.js";
 import type { WidgetMcpServer } from "../widgets/mcp-server.js";
+import type { SkillsMcpServer } from "../extensions/skills-mcp-server.js";
 
 export interface SessionObservability {
   store: LogStore;
@@ -90,6 +95,7 @@ export interface SessionTaskServices {
   subagentMcpServer?: SubagentMcpServer;
   todoMcpServer?: TodoMcpServer;
   widgetMcpServer?: WidgetMcpServer;
+  skillsMcpServer?: SkillsMcpServer;
   subagentManager?: SubagentManager;
   sfClient?: import("../nodes/sf-client.js").SfClient;
   agyManager?: import("../agy/runtime-manager.js").AgyAcpRuntimeManager;
@@ -218,6 +224,13 @@ function conversationsPromptBlock(): string {
     "You have MCP tools under `studio_conversations` (`search_conversations`, `get_conversation`, `read_conversation_turn`) to search and read any K Studio conversation across the Hub.",
     "- Prefer these tools instead of writing ad-hoc SQLite queries or scripts against `studio.db` when inspecting, checking, or reviewing other conversations by ID or topic.",
     "- Supports full session UUIDs or unambiguous >=6-char ID prefixes, plus FTS5 keyword search across prompts, responses, errors, and tool calls.",
+  ].join("\n");
+}
+
+function skillsPromptBlock(): string {
+  return [
+    "[SKILLS & ON-DEMAND RULES (studio_skills MCP)]",
+    "Use `studio_skills` (`skill_list`, `skill_read`, `skill_read_file`) to read enabled global, built-in, or project skills, on-demand rules (`kind: \"rule\"`), and supporting files when relevant.",
   ].join("\n");
 }
 
@@ -647,6 +660,8 @@ export class AgentSessionManager {
   private readonly openAiCompatTitleQueues = new Map<string, Promise<void>>();
   private readonly queueDrainTimers = new Map<string, NodeJS.Timeout>();
   private readonly deletingSessions = new Set<string>();
+  private readonly lastMuseMandatoryRulesFingerprint = new Map<string, string>();
+  private readonly musePartialMandatoryRulesSessions = new Set<string>();
   private readonly subscribers = new Set<(event: StudioEvent) => void>();
   private readonly registry: AdapterRegistry;
   private readonly repo: StudioRepository;
@@ -1720,6 +1735,8 @@ export class AgentSessionManager {
       }
       this.taskServices?.agyManager?.forgetSession(sessionId);
     }
+    this.lastMuseMandatoryRulesFingerprint.delete(sessionId);
+    this.musePartialMandatoryRulesSessions.delete(sessionId);
 
     const removed = detail.turns.filter((t) => t.seq >= target.seq);
     const remaining = detail.turns.filter((t) => t.seq < target.seq);
@@ -1861,6 +1878,8 @@ export class AgentSessionManager {
         }
         await this.taskServices?.agyManager?.closeSession(id);
         this.taskServices?.agyManager?.forgetSession(id);
+        this.lastMuseMandatoryRulesFingerprint.delete(id);
+        this.musePartialMandatoryRulesSessions.delete(id);
         await this.taskServices?.taskManager.killSessionTasks(id);
         this.taskServices?.scheduleManager.cancelSessionJobs(id);
         this.taskServices?.wakeupDispatcher.clearSession(id);
@@ -3125,6 +3144,8 @@ export class AgentSessionManager {
     let subagentMcp: import("@studio/protocol").SubagentMcpConfig | undefined;
     let todoMcp: import("@studio/protocol").TodoMcpConfig | undefined;
     let widgetMcp: import("@studio/protocol").WidgetMcpConfig | undefined;
+    let skillsMcpCfg: import("@studio/protocol").SkillsMcpConfig | undefined;
+    let skillsMcpEager = false;
     let lazyTaskMcp: import("@studio/protocol").TaskMcpConfig | undefined;
     let lazyNodeMcp: import("@studio/protocol").NodeMcpConfig | undefined;
     let lazyConversationsMcp: import("@studio/protocol").ConversationsMcpConfig | undefined;
@@ -3256,6 +3277,46 @@ export class AgentSessionManager {
           session.externalSessionAdapterId === "muse" &&
           (!ownerAccountId || !resolvedAccountId || ownerAccountId === resolvedAccountId);
         const initialMuseThreadId = sameMuseOwner ? externalSessionId : undefined;
+        const prevRulesFp = initialMuseThreadId
+          ? this.lastMuseMandatoryRulesFingerprint.get(session.id)
+          : undefined;
+        const hadPartialRules = Boolean(
+          initialMuseThreadId && this.musePartialMandatoryRulesSessions.has(session.id),
+        );
+        let usedFreshMuseThread = !initialMuseThreadId;
+        let museExt: Awaited<ReturnType<typeof resolveMuseSkillContext>> | null = null;
+        try {
+          museExt = await resolveMuseSkillContext({
+            prompt: params.prompt,
+            projectTarget: {
+              kind: "remote",
+              nodeId: session.nodeId!,
+              projectPath: project.path,
+              projectId: project.id,
+            },
+            stored: loadStoredConfig(),
+            sfClient: sf,
+            redactContext: this.obs?.redactContext,
+            previousMandatoryRulesFingerprint: prevRulesFp,
+            hadPriorPartialMandatoryRules: hadPartialRules,
+            signal: abortController.signal,
+          });
+          if (museExt.projectSkillsError) {
+            this.obs?.bus.warn(
+              "agent",
+              "muse.skills_scan_failed",
+              `Failed to scan project .agents skills for Muse: ${museExt.projectSkillsError}`,
+              { traceId, sessionId: session.id, turnId, adapterId: params.adapterId },
+            );
+          }
+        } catch (extErr) {
+          this.obs?.bus.warn(
+            "agent",
+            "muse.skills_resolve_failed",
+            `Muse skill context resolution failed: ${extErr instanceof Error ? extErr.message : String(extErr)}`,
+            { traceId, sessionId: session.id, turnId, adapterId: params.adapterId },
+          );
+        }
         let museHandoverContext: string | undefined;
         if (!initialMuseThreadId) {
           const museCompaction = this.repo.getSessionCompactionState(session.id);
@@ -3271,7 +3332,24 @@ export class AgentSessionManager {
             museHandoverContext = `${header}\n${museCompaction.summary.trim()}`;
           }
         }
+        let sentWorkspaceContext = false;
         const invokeMuse = (threadId: string | undefined, handover: string | undefined) => {
+          const scanCompleteForRules = Boolean(
+            museExt &&
+              !museExt.projectSkillsError &&
+              !museExt.discoveryIncomplete &&
+              !museExt.rulesCapped,
+          );
+          const shouldSendWorkspaceContext = Boolean(
+            museExt &&
+              museExt.workspaceContext &&
+              (!threadId ||
+                museExt.mandatoryRulesFingerprint !== prevRulesFp ||
+                museExt.rulesRemovedNotice ||
+                (hadPartialRules && scanCompleteForRules)),
+          );
+          const combinedWorkspaceContext = shouldSendWorkspaceContext ? museExt!.workspaceContext : "";
+          sentWorkspaceContext = Boolean(combinedWorkspaceContext);
           const museInput = {
             sessionId: session.id,
             turnId,
@@ -3280,7 +3358,10 @@ export class AgentSessionManager {
             handoverContext: handover,
             attachedContext: params.attachedContext,
             base: project.path,
+            projectId: project.id,
             projectName: project.name,
+            workspaceSkillsContext: combinedWorkspaceContext || undefined,
+            activatedSkillsContext: museExt?.activatedSkillsContext || undefined,
             externalSessionId: threadId,
             node: session.nodeId!,
             sf,
@@ -3349,7 +3430,33 @@ export class AgentSessionManager {
             });
           }
           nextExternalSessionId = undefined;
+          usedFreshMuseThread = true;
           museRes = await invokeMuse(undefined, retryHandover);
+        }
+        if (museExt) {
+          const scanCompleteForRules =
+            !museExt.projectSkillsError &&
+            !museExt.discoveryIncomplete &&
+            !museExt.rulesCapped;
+          if (
+            scanCompleteForRules &&
+            museExt.mandatoryRulesIncluded &&
+            (sentWorkspaceContext ||
+              (!museExt.mandatoryRulesFingerprint && !prevRulesFp && !hadPartialRules))
+          ) {
+            this.lastMuseMandatoryRulesFingerprint.set(
+              session.id,
+              museExt.mandatoryRulesFingerprint,
+            );
+            this.musePartialMandatoryRulesSessions.delete(session.id);
+          } else if (sentWorkspaceContext && museExt.mandatoryRulesFingerprint) {
+            // Keep authoritative fingerprint unchanged, but mark thread as carrying partial mandatory rules
+            // so the next complete scan forces resync or emits [MANDATORY RULES UPDATE].
+            this.musePartialMandatoryRulesSessions.add(session.id);
+          } else if (usedFreshMuseThread && !museExt.mandatoryRulesFingerprint) {
+            this.lastMuseMandatoryRulesFingerprint.delete(session.id);
+            this.musePartialMandatoryRulesSessions.delete(session.id);
+          }
         }
         if (museRes?.threadId) nextExternalSessionId = museRes.threadId;
       } else if (isNodeThinClientAgy) {
@@ -3509,6 +3616,9 @@ export class AgentSessionManager {
       }
       if (useHubMcp && session.sessionType !== "sub" && this.taskServices?.widgetMcpServer) {
         availableBuiltins.push("studio_widgets");
+      }
+      if (useHubMcp && this.taskServices?.skillsMcpServer) {
+        availableBuiltins.push("studio_skills");
       }
       const forceEagerBuiltins: string[] =
         session.sessionType === "sub" ? ["studio_subagent"] : [];
@@ -3718,6 +3828,31 @@ export class AgentSessionManager {
         }
       }
 
+      if (
+        useHubMcp &&
+        this.taskServices?.skillsMcpServer &&
+        !isBuiltinDisabled("studio_skills")
+      ) {
+        const canEager = isBuiltinActive("studio_skills");
+        const canLazy = hasLazyBridge && lazyBuiltinMeta.has("studio_skills");
+        if (canEager || canLazy) {
+          skillsMcpCfg = this.taskServices.skillsMcpServer.registerTurnToken({
+            sessionId: session.id,
+            turnId,
+            projectTarget,
+            widgetsAvailable: Boolean(widgetMcp || lazyWidgetMcp),
+            todosAvailable: Boolean(todoMcp || lazyTodoMcp),
+            abortSignal: rt.mcpAbortController.signal,
+            turnGate: rt.toolGate,
+          });
+          if (canEager) {
+            skillsMcpEager = true;
+          } else {
+            pushLazyBuiltin("studio_skills", skillsMcpCfg.url, skillsMcpCfg.bearerToken);
+          }
+        }
+      }
+
       if (hasLazyBridge && this.taskServices?.extMcpProxy) {
         extMcp = this.taskServices.extMcpProxy.registerTurnToken({
           sessionId: session.id,
@@ -3763,6 +3898,7 @@ export class AgentSessionManager {
         subagentMcp ? subagentPromptBlock(session) : "",
         todoMcp ? todoPromptBlock() : "",
         widgetMcp ? widgetPromptBlock() : "",
+        skillsMcpEager ? skillsPromptBlock() : "",
         resolvedExt.systemPromptAddition.trim(),
       ]
         .filter(Boolean)
@@ -3990,6 +4126,7 @@ export class AgentSessionManager {
             subagentMcp,
             todoMcp,
             widgetMcp,
+            skillsMcp: skillsMcpEager ? skillsMcpCfg : undefined,
             prompt: promptText,
             model: params.model,
             thinkingLevel: resolvedThinkingLevel,
@@ -4135,6 +4272,7 @@ export class AgentSessionManager {
           subagentMcp,
           todoMcp,
           widgetMcp,
+          skillsMcp: skillsMcpEager ? skillsMcpCfg : undefined,
           mcpServers: resolvedExt.mcpServers,
         },
         adapterEmit,
@@ -4211,6 +4349,9 @@ export class AgentSessionManager {
       }
       if (lazyWidgetMcp && this.taskServices?.widgetMcpServer) {
         this.taskServices.widgetMcpServer.revokeTurnToken(lazyWidgetMcp.bearerToken);
+      }
+      if (skillsMcpCfg && this.taskServices?.skillsMcpServer) {
+        this.taskServices.skillsMcpServer.revokeTurnToken(skillsMcpCfg.bearerToken);
       }
       if (rt.flushTimer) {
         clearTimeout(rt.flushTimer);

@@ -46,6 +46,15 @@ export class MuseThreadNotFoundError extends Error {
     this.name = "MuseThreadNotFoundError";
   }
 }
+import { loadStoredConfig, type StoredConfig } from "../config.js";
+import { isSkillsMcpEnabled } from "../extensions/manager.js";
+import {
+  getSkillsToolDefinitions,
+  skillList,
+  skillRead,
+  skillReadFile,
+  STUDIO_SKILLS_TOOL_NAMES,
+} from "../extensions/skills-access.js";
 import type { LoggerBus } from "../logging/bus.js";
 import type { ExactSecretEntry, RedactContext } from "../logging/redact.js";
 import { parsePorcelainStatusWithBranch, shellQuote, validateGitRef } from "../nodes/git.js";
@@ -135,6 +144,10 @@ export const MUSE_SUBAGENT_TOOL_NAMES = [
   "stop_subagent",
   "close_subagent",
 ] as const;
+
+export const MUSE_SKILL_TOOL_NAMES = STUDIO_SKILLS_TOOL_NAMES;
+
+const SKILL_TOOL_DEFINITIONS = getSkillsToolDefinitions({ withLeaseToken: true });
 
 const MUSE_READ_ONLY_TOOL_SET = new Set<string>(MUSE_READ_ONLY_TOOL_NAMES);
 
@@ -1346,6 +1359,7 @@ export interface MuseServiceOptions {
   loggerBus?: LoggerBus;
   attachmentsDirResolver?: (sessionId: string) => string;
   subagentManager?: MuseSubagentBridge;
+  getStoredConfig?: () => StoredConfig;
 }
 
 const INLINE_MEDIA_EXTS = new Set([
@@ -1503,7 +1517,10 @@ export interface MuseRunInput {
   handoverContext?: string;
   attachedContext?: AttachedContext[];
   base: string;
+  projectId?: string;
   projectName?: string;
+  workspaceSkillsContext?: string;
+  activatedSkillsContext?: string;
   externalSessionId?: string;
   node: string;
   sf: Pick<SfClient, "fsRequest"> & Partial<Pick<SfClient, "exec" | "getNode">>;
@@ -1543,6 +1560,7 @@ interface MuseLease {
   rawLeaseToken: string;
   stageDir: string | null;
   nodeId: string;
+  projectId?: string;
   projectPath: string;
   projectName: string;
   writable: boolean;
@@ -1693,6 +1711,7 @@ export class MuseService {
   private readonly allowedHostSet?: ReadonlySet<string>;
   private readonly redactContext?: RedactContext;
   private readonly loggerBus?: LoggerBus;
+  private readonly getStoredConfig: () => StoredConfig;
   private readonly attachmentsDirResolver: (sessionId: string) => string;
   private readonly defaultTransport?: MuseTransport;
   private readonly transportFactory?: (accountId: string, authFile: string) => MuseTransport;
@@ -1719,6 +1738,7 @@ export class MuseService {
     this.allowedHostSet = opts.allowedHostSet;
     this.redactContext = opts.redactContext;
     this.loggerBus = opts.loggerBus;
+    this.getStoredConfig = opts.getStoredConfig ?? loadStoredConfig;
     this.attachmentsDirResolver = opts.attachmentsDirResolver ?? ensureAttachmentsDir;
     this.subagentManager = opts.subagentManager ?? null;
     this.defaultTransport = opts.transport;
@@ -1982,12 +2002,15 @@ export class MuseService {
       : null;
     const selectedLease =
       (targetAcc ? leases.find((l) => l.accountId === targetAcc.id) : leases[0]) ?? null;
+    const skillsEnabled = isSkillsMcpEnabled(this.getStoredConfig());
     return {
       endpointUrl: this.resolveEndpointUrl(c),
       tokenFingerprint: fingerprintToken(this.token),
-      toolNames: this.subagentManager
-        ? [...MUSE_READ_ONLY_TOOL_NAMES, ...MUSE_SUBAGENT_TOOL_NAMES]
-        : [...MUSE_READ_ONLY_TOOL_NAMES],
+      toolNames: [
+        ...MUSE_READ_ONLY_TOOL_NAMES,
+        ...(this.subagentManager ? MUSE_SUBAGENT_TOOL_NAMES : []),
+        ...(skillsEnabled ? MUSE_SKILL_TOOL_NAMES : []),
+      ],
       accountId: targetAcc?.id ?? null,
       defaultAccountId,
       authConfigured: Boolean(selectedSummary?.authConfigured),
@@ -3074,6 +3097,33 @@ export class MuseService {
       }
     }
 
+    const sanitizeExtensionBlock = (raw: string | undefined, maxChars: number, label: string): string => {
+      if (!raw?.trim()) return "";
+      const redacted = redactMuseText(raw.trim(), this.redactContext).text;
+      const capped =
+        redacted.length > maxChars
+          ? `${redacted.slice(0, maxChars)}\n...[${label} truncated]`
+          : redacted;
+      const exactSecrets = this.redactContext?.getExactSecrets() ?? [];
+      for (const entry of exactSecrets) {
+        if (entry.value && entry.value.length >= 6 && capped.includes(entry.value)) {
+          throw new Error(`${label} vẫn còn dữ liệu nhạy cảm sau khi lọc secret. Đã huỷ để bảo mật.`);
+        }
+      }
+      return capped;
+    };
+
+    const sanitizedWorkspaceSkills = sanitizeExtensionBlock(
+      input.workspaceSkillsContext,
+      8_000,
+      "Workspace skills context",
+    );
+    const sanitizedActivatedSkills = sanitizeExtensionBlock(
+      input.activatedSkillsContext,
+      24_000,
+      "Activated skills context",
+    );
+
     const scope = resolveNodeScopedPath(input.base, "", true);
     if (!scope.ok || !scope.nodePath || scope.nodePath === ".") {
       throw new Error("Muse cần thư mục project riêng.");
@@ -3110,6 +3160,7 @@ export class MuseService {
           rawLeaseToken: leaseToken,
           stageDir: transport.getStageDir?.() ?? null,
           nodeId: input.node,
+          projectId: input.projectId,
           projectPath: scope.nodePath,
           projectName,
           writable: input.writable,
@@ -3148,17 +3199,30 @@ export class MuseService {
             signal: leaseSignal,
           });
           const canOrchestrateSubagents = !input.isSubagent && Boolean(this.subagentManager);
+          const skillsMcpEnabled = isSkillsMcpEnabled(this.getStoredConfig());
+          const skillsHintWritable = skillsMcpEnabled
+            ? " (bao gồm skill_list, skill_read, skill_read_file khi cần đọc skills/on-demand rules)"
+            : "";
+          const skillsHintPlanner = skillsMcpEnabled
+            ? " và 3 tool đọc skills/rules (skill_list, skill_read, skill_read_file)"
+            : "";
           const modeTag = input.writable ? "" : " · mode: read-only · role: planner";
           const modeInstruction = input.writable
-            ? "Khi cần xem/tìm/sửa code trong workspace hiện tại, gọi tool của connector k-studio kèm đúng leaseToken trên. Nếu chỉ trò chuyện bình thường thì trả lời thẳng. Trả lời ngắn gọn bằng tiếng Việt."
+            ? `Khi cần xem/tìm/sửa code trong workspace hiện tại, gọi tool của connector k-studio kèm đúng leaseToken trên${skillsHintWritable}. Nếu chỉ trò chuyện bình thường thì trả lời thẳng. Trả lời ngắn gọn bằng tiếng Việt.`
             : canOrchestrateSubagents
-              ? "Vai trò của bạn trong K Studio là Planner / Orchestrator / Reviewer CHỈ ĐỌC (không có quyền tự ghi/sửa/xoá file hay chạy lệnh shell). Dùng 8 tool đọc của connector k-studio (node_tree, node_list, node_glob, node_grep, node_read, node_git_status, node_git_diff, node_git_log) kèm đúng leaseToken trên để kiểm chứng repo. Khi cần sửa code, chạy build hoặc test, gọi list_subagent_models (đã sắp theo thứ tự provider của người dùng, mỗi provider có thể có pinnedModel / model có pinned: true) rồi gọi spawn_subagent (mặc định permissionMode='acceptEdits', KHÔNG chọn adapterId='muse'). Chọn model theo thứ tự ưu tiên: (1) nếu người dùng đã chỉ định target qua /subagent hoặc nêu rõ model/provider thì truyền đúng adapterId/accountId/model/thinkingLevel đó; (2) nếu không, ƯU TIÊN dùng pinnedModel (model có pinned: true) của provider khả dụng đầu tiên có ghim model trong list_subagent_models (truyền đúng adapterId, model và accountId nếu có); (3) nếu chưa provider nào ghim model thì mới chọn model mặc định phù hợp. Sau khi spawn_subagent (tự động duyệt và chạy ngay), KẾT THÚC LƯỢT ngay (chạy bất đồng bộ) — K Studio sẽ tự đánh thức bạn kèm [SUBAGENT NOTIFICATION] khi subagent xong để bạn review lại bằng node_git_diff / node_read / read_subagent và dùng send_to_subagent nếu cần sửa tiếp hoặc close_subagent khi hoàn tất. KHÔNG gọi node_edit/node_write/node_mkdir/node_delete. KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt."
-              : "Vai trò của bạn trong K Studio là Planner / Reviewer CHỈ ĐỌC (read-only, không có quyền ghi/sửa/xoá file hay chạy lệnh shell). Chỉ dùng 8 tool đọc của connector k-studio (node_tree, node_list, node_glob, node_grep, node_read, node_git_status, node_git_diff, node_git_log) kèm đúng leaseToken trên để kiểm chứng thực tế trên repo, rồi đưa kế hoạch triển khai chi tiết (file/symbol, thay đổi đề xuất, bước verify, rủi ro) để agent khác thực thi. KHÔNG gọi node_edit/node_write/node_mkdir/node_delete. KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt.";
+              ? `Vai trò của bạn trong K Studio là Planner / Orchestrator / Reviewer CHỈ ĐỌC (không có quyền tự ghi/sửa/xoá file hay chạy lệnh shell). Dùng 8 tool đọc của connector k-studio (node_tree, node_list, node_glob, node_grep, node_read, node_git_status, node_git_diff, node_git_log)${skillsHintPlanner} kèm đúng leaseToken trên để kiểm chứng repo. Khi cần sửa code, chạy build hoặc test, gọi list_subagent_models (đã sắp theo thứ tự provider của người dùng, mỗi provider có thể có pinnedModel / model có pinned: true) rồi gọi spawn_subagent (mặc định permissionMode='acceptEdits', KHÔNG chọn adapterId='muse'). Chọn model theo thứ tự ưu tiên: (1) nếu người dùng đã chỉ định target qua /subagent hoặc nêu rõ model/provider thì truyền đúng adapterId/accountId/model/thinkingLevel đó; (2) nếu không, ƯU TIÊN dùng pinnedModel (model có pinned: true) của provider khả dụng đầu tiên có ghim model trong list_subagent_models (truyền đúng adapterId, model và accountId nếu có); (3) nếu chưa provider nào ghim model thì mới chọn model mặc định phù hợp. Sau khi spawn_subagent (tự động duyệt và chạy ngay), KẾT THÚC LƯỢT ngay (chạy bất đồng bộ) — K Studio sẽ tự đánh thức bạn kèm [SUBAGENT NOTIFICATION] khi subagent xong để bạn review lại bằng node_git_diff / node_read / read_subagent và dùng send_to_subagent nếu cần sửa tiếp hoặc close_subagent khi hoàn tất. KHÔNG gọi node_edit/node_write/node_mkdir/node_delete. KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt.`
+              : `Vai trò của bạn trong K Studio là Planner / Reviewer CHỈ ĐỌC (read-only, không có quyền ghi/sửa/xoá file hay chạy lệnh shell). Chỉ dùng 8 tool đọc của connector k-studio (node_tree, node_list, node_glob, node_grep, node_read, node_git_status, node_git_diff, node_git_log)${skillsHintPlanner} kèm đúng leaseToken trên để kiểm chứng thực tế trên repo, rồi đưa kế hoạch triển khai chi tiết (file/symbol, thay đổi đề xuất, bước verify, rủi ro) để agent khác thực thi. KHÔNG gọi node_edit/node_write/node_mkdir/node_delete. KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt.`;
+          const hasPreambleContext = Boolean(
+            sanitizedWorkspaceSkills || sanitizedHandover || sanitizedActivatedSkills,
+          );
           const musePrompt = [
             `[K Studio · project: ${projectName} · connector: k-studio · leaseToken: ${leaseToken}${modeTag}]`,
             modeInstruction,
             "",
-            ...(sanitizedHandover ? [sanitizedHandover, "", "[NEW USER MESSAGE]"] : []),
+            ...(sanitizedWorkspaceSkills ? [sanitizedWorkspaceSkills, ""] : []),
+            ...(sanitizedHandover ? [sanitizedHandover, ""] : []),
+            ...(sanitizedActivatedSkills ? [sanitizedActivatedSkills, ""] : []),
+            ...(hasPreambleContext ? ["[NEW USER MESSAGE]"] : []),
             promptText,
           ].join("\n");
 
@@ -3339,13 +3403,16 @@ export class MuseService {
       );
       const singleWritable =
         liveLeases.length === 1 && liveLeases[0]!.writable ? liveLeases[0]! : null;
-      const tools = singleWritable
+      const baseTools = singleWritable
         ? this.subagentManager && !singleWritable.isSubagent
           ? [...ALL_TOOL_DEFINITIONS, ...SUBAGENT_TOOL_DEFINITIONS]
           : ALL_TOOL_DEFINITIONS
         : this.subagentManager
           ? PLANNER_TOOL_DEFINITIONS
           : READ_ONLY_TOOL_DEFINITIONS;
+      const tools = isSkillsMcpEnabled(this.getStoredConfig())
+        ? [...baseTools, ...SKILL_TOOL_DEFINITIONS]
+        : baseTools;
       return c.json(jsonRpcResult(id, { tools }));
     }
     if (rpcMethod === "tools/call") {
@@ -4377,6 +4444,40 @@ export class MuseService {
         } catch (err) {
           return errOut(err instanceof Error ? err.message : String(err));
         }
+      }
+
+      case "skill_list":
+      case "skill_read":
+      case "skill_read_file": {
+        const stored = this.getStoredConfig();
+        if (!isSkillsMcpEnabled(stored)) {
+          return errOut("studio_skills is disabled in K Studio Settings.");
+        }
+        if (combinedSignal.aborted) return errOut("Muse lease aborted.");
+        const accessCtx = {
+          projectTarget: {
+            kind: "remote" as const,
+            nodeId: lease.nodeId,
+            projectPath: lease.projectPath,
+            projectId: lease.projectId,
+          },
+          stored,
+          sfClient: lease.sf,
+          redactContext: this.redactContext,
+          strictMuseRedaction: true,
+          widgetsAvailable: false,
+          todosAvailable: false,
+          signal: combinedSignal,
+        };
+        const res =
+          name === "skill_list"
+            ? await skillList(accessCtx, rawArgs)
+            : name === "skill_read"
+              ? await skillRead(accessCtx, rawArgs)
+              : await skillReadFile(accessCtx, rawArgs);
+        if (combinedSignal.aborted) return errOut("Muse lease aborted.");
+        if (!res.ok) return errOut(res.error);
+        return mcpToolOk(redactObjectDeep(res.payload, this.redactContext));
       }
 
       default:

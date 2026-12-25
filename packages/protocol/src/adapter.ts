@@ -64,6 +64,12 @@ export interface WidgetMcpConfig {
   envVarName: string;
 }
 
+export interface SkillsMcpConfig {
+  url: string;
+  bearerToken: string;
+  envVarName: string;
+}
+
 export interface NodeMcpConfig {
   url: string;
   bearerToken: string;
@@ -141,6 +147,7 @@ export interface RunTurnInput {
   subagentMcp?: SubagentMcpConfig;
   todoMcp?: TodoMcpConfig;
   widgetMcp?: WidgetMcpConfig;
+  skillsMcp?: SkillsMcpConfig;
   nodeMcp?: NodeMcpConfig;
   extMcp?: ExtMcpTurnConfig;
   mcpServers?: McpServerRuntimeConfig[];
