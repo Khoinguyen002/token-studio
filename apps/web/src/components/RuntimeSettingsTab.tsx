@@ -19,8 +19,10 @@ import type {
 import {
   Check,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   Copy,
   Cpu,
   ExternalLink,
@@ -36,7 +38,9 @@ import {
 } from "lucide-react";
 import { useId, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { InlineConfirm } from "./ui/InlineConfirm";
+import { useAccountOrder } from "../hooks/useAccountOrder";
 import { useProviderOrder } from "../hooks/useProviderOrder";
+import { sortItemsByAccountOrder } from "../lib/accountOrder";
 import { api, type EgressProxyProbeResponse, type SettingsResponse } from "../lib/api";
 import { mergeAgyModels } from "../lib/agy-orchestrator";
 import { mergeAgyAccountQuotas, mergeAgyQuota } from "../lib/agy-quota-merge";
@@ -354,6 +358,15 @@ export function RuntimeSettingsTab({
     },
     [onSettingsChange, queueProviderOrderSave],
   );
+
+  const handleAccountOrderError = useCallback(
+    (msg: string) => {
+      onToast(msg, "error");
+    },
+    [onToast],
+  );
+  const { accountOrderByProvider, moveAccount, resetAccountOrder } =
+    useAccountOrder(handleAccountOrderError);
 
   const handleResetProviderOrder = useCallback(() => {
     const committed = setProviderOrderLocal(null);
@@ -916,16 +929,20 @@ export function RuntimeSettingsTab({
   >(() => {
     if (!agyHubStatus) return [];
     if (agyHubStatus.accounts && agyHubStatus.accounts.length > 0) {
-      return agyHubStatus.accounts.map((acc: AgyAccountSummary) => ({
-        key: acc.id,
-        accountId: acc.id,
-        label: acc.email || acc.label || (acc.id === "default" ? "Default" : acc.id),
-        authenticated: acc.authenticated,
-        isDefault: acc.isDefault,
-        tierName: acc.tier?.name,
-        quota: acc.quota ?? (acc.isDefault && agyHubQuota?.available ? agyHubQuota : null),
-        isLegacySingle: false,
-      }));
+      return sortItemsByAccountOrder(
+        agyHubStatus.accounts.map((acc: AgyAccountSummary) => ({
+          key: acc.id,
+          accountId: acc.id,
+          label: acc.email || acc.label || (acc.id === "default" ? "Default" : acc.id),
+          authenticated: acc.authenticated,
+          isDefault: acc.isDefault,
+          tierName: acc.tier?.name,
+          quota: acc.quota ?? (acc.isDefault && agyHubQuota?.available ? agyHubQuota : null),
+          isLegacySingle: false,
+        })),
+        accountOrderByProvider["agy-acp"],
+        (row) => row.key,
+      );
     }
     if (agyHubStatus.authenticated) {
       return [
@@ -942,7 +959,7 @@ export function RuntimeSettingsTab({
       ];
     }
     return [];
-  }, [agyHubQuota, agyHubStatus]);
+  }, [accountOrderByProvider, agyHubQuota, agyHubStatus]);
 
   const agyOrchestratorModels = useMemo(() => {
     if (!agyHubStatus) return [];
@@ -967,25 +984,29 @@ export function RuntimeSettingsTab({
   >(() => {
     if (!codexOpenAiStatus) return [];
     if (codexOpenAiStatus.accounts && codexOpenAiStatus.accounts.length > 0) {
-      return codexOpenAiStatus.accounts.map((acc: CodexOpenAiAccountSummary) => ({
-        key: acc.id,
-        accountId: acc.id,
-        label:
-          acc.account?.email ||
-          acc.label ||
-          (acc.account?.type === "apiKey"
-            ? `API Key (${acc.id})`
-            : acc.id === "default"
-              ? "Default"
-              : acc.id),
-        authenticated: acc.authenticated,
-        isDefault: acc.isDefault,
-        planType: acc.account?.planType,
-        quota:
-          acc.quota ??
-          (acc.isDefault && codexOpenAiStatus.quota?.available ? codexOpenAiStatus.quota : null),
-        isLegacySingle: false,
-      }));
+      return sortItemsByAccountOrder(
+        codexOpenAiStatus.accounts.map((acc: CodexOpenAiAccountSummary) => ({
+          key: acc.id,
+          accountId: acc.id,
+          label:
+            acc.account?.email ||
+            acc.label ||
+            (acc.account?.type === "apiKey"
+              ? `API Key (${acc.id})`
+              : acc.id === "default"
+                ? "Default"
+                : acc.id),
+          authenticated: acc.authenticated,
+          isDefault: acc.isDefault,
+          planType: acc.account?.planType,
+          quota:
+            acc.quota ??
+            (acc.isDefault && codexOpenAiStatus.quota?.available ? codexOpenAiStatus.quota : null),
+          isLegacySingle: false,
+        })),
+        accountOrderByProvider["codex-openai"],
+        (row) => row.key,
+      );
     }
     if (codexOpenAiStatus.authenticated) {
       return [
@@ -1004,7 +1025,7 @@ export function RuntimeSettingsTab({
       ];
     }
     return [];
-  }, [codexOpenAiStatus]);
+  }, [accountOrderByProvider, codexOpenAiStatus]);
 
   const pureHubAdapters = useMemo(
     () =>
@@ -1425,7 +1446,25 @@ export function RuntimeSettingsTab({
           {/* Account rows with grouped quota cards */}
           {agyAccountRows.length > 0 && (
             <div className="border-t border-white/[0.06] p-3 space-y-2.5">
-              {agyAccountRows.map((row) => (
+              {agyAccountRows.length > 1 && (
+                <div className="flex items-center justify-between gap-2 px-0.5">
+                  <span className="text-[11px] font-medium text-zinc-400 tabular-nums">
+                    Thứ tự tài khoản ({agyAccountRows.length})
+                  </span>
+                  {accountOrderByProvider["agy-acp"].length > 0 && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => resetAccountOrder("agy-acp")}
+                      className="h-6 px-2 gap-1 text-[10.5px] text-zinc-400 hover:text-zinc-200"
+                    >
+                      <RotateCcw aria-hidden="true" className="w-3 h-3" />
+                      Đặt lại thứ tự
+                    </Button>
+                  )}
+                </div>
+              )}
+              {agyAccountRows.map((row, idx) => (
                 <div
                   key={row.key}
                   className="rounded-xl bg-agy-code/50 border border-white/[0.07] p-3 space-y-3"
@@ -1452,6 +1491,48 @@ export function RuntimeSettingsTab({
                     </div>
 
                     <div className="flex items-center gap-1 shrink-0">
+                      {agyAccountRows.length > 1 && row.accountId && !row.isLegacySingle && (
+                        <div className="flex items-center gap-0.5 mr-0.5">
+                          <Button
+                            variant="ghost"
+                            size="icon-2xs"
+                            disabled={idx === 0}
+                            onClick={() =>
+                              moveAccount(
+                                "agy-acp",
+                                agyAccountRows
+                                  .filter((r) => r.accountId && !r.isLegacySingle)
+                                  .map((r) => r.accountId!),
+                                row.accountId!,
+                                -1,
+                              )
+                            }
+                            title="Đưa lên trên"
+                            aria-label={`Đưa ${row.label} lên trên`}
+                          >
+                            <ChevronUp aria-hidden="true" className="w-3 h-3" />
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="icon-2xs"
+                            disabled={idx === agyAccountRows.length - 1}
+                            onClick={() =>
+                              moveAccount(
+                                "agy-acp",
+                                agyAccountRows
+                                  .filter((r) => r.accountId && !r.isLegacySingle)
+                                  .map((r) => r.accountId!),
+                                row.accountId!,
+                                1,
+                              )
+                            }
+                            title="Đưa xuống dưới"
+                            aria-label={`Đưa ${row.label} xuống dưới`}
+                          >
+                            <ChevronDown aria-hidden="true" className="w-3 h-3" />
+                          </Button>
+                        </div>
+                      )}
                       {!row.isDefault && row.accountId && (
                         <Button
                           variant="subtle"
@@ -1741,7 +1822,25 @@ export function RuntimeSettingsTab({
           {/* Account rows with grouped quota cards */}
           {codexAccountRows.length > 0 && (
             <div className="border-t border-white/[0.06] p-3 space-y-2.5">
-              {codexAccountRows.map((row) => (
+              {codexAccountRows.length > 1 && (
+                <div className="flex items-center justify-between gap-2 px-0.5">
+                  <span className="text-[11px] font-medium text-zinc-400 tabular-nums">
+                    Thứ tự tài khoản ({codexAccountRows.length})
+                  </span>
+                  {accountOrderByProvider["codex-openai"].length > 0 && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => resetAccountOrder("codex-openai")}
+                      className="h-6 px-2 gap-1 text-[10.5px] text-zinc-400 hover:text-zinc-200"
+                    >
+                      <RotateCcw aria-hidden="true" className="w-3 h-3" />
+                      Đặt lại thứ tự
+                    </Button>
+                  )}
+                </div>
+              )}
+              {codexAccountRows.map((row, idx) => (
                 <div
                   key={row.key}
                   className="rounded-xl bg-agy-code/50 border border-white/[0.07] p-3 space-y-3"
@@ -1768,6 +1867,48 @@ export function RuntimeSettingsTab({
                     </div>
 
                     <div className="flex items-center gap-1 shrink-0">
+                      {codexAccountRows.length > 1 && row.accountId && !row.isLegacySingle && (
+                        <div className="flex items-center gap-0.5 mr-0.5">
+                          <Button
+                            variant="ghost"
+                            size="icon-2xs"
+                            disabled={idx === 0}
+                            onClick={() =>
+                              moveAccount(
+                                "codex-openai",
+                                codexAccountRows
+                                  .filter((r) => r.accountId && !r.isLegacySingle)
+                                  .map((r) => r.accountId!),
+                                row.accountId!,
+                                -1,
+                              )
+                            }
+                            title="Đưa lên trên"
+                            aria-label={`Đưa ${row.label} lên trên`}
+                          >
+                            <ChevronUp aria-hidden="true" className="w-3 h-3" />
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="icon-2xs"
+                            disabled={idx === codexAccountRows.length - 1}
+                            onClick={() =>
+                              moveAccount(
+                                "codex-openai",
+                                codexAccountRows
+                                  .filter((r) => r.accountId && !r.isLegacySingle)
+                                  .map((r) => r.accountId!),
+                                row.accountId!,
+                                1,
+                              )
+                            }
+                            title="Đưa xuống dưới"
+                            aria-label={`Đưa ${row.label} xuống dưới`}
+                          >
+                            <ChevronDown aria-hidden="true" className="w-3 h-3" />
+                          </Button>
+                        </div>
+                      )}
                       {!row.isDefault && row.accountId && (
                         <Button
                           variant="subtle"

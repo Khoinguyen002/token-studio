@@ -66,6 +66,7 @@ import {
   resolveEffectiveDefaultSelection,
 } from "./lib/defaultModel";
 import { lazyWithRetry } from "./lib/lazyWithRetry";
+import { syncAccountOrderFromServer } from "./lib/accountOrder";
 import { syncPinnedModelsFromServer } from "./lib/pinnedModels";
 import { syncProviderOrderFromServer } from "./lib/providerOrder";
 
@@ -690,6 +691,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
     setEnabledModels(m.enabledModels ?? null);
     setEnabledModelsByProvider(m.enabledModelsByProvider ?? null);
     syncProviderOrderFromServer(h.providerOrder ?? m.providerOrder);
+    syncAccountOrderFromServer(h.accountOrderByProvider ?? m.accountOrderByProvider);
     syncPinnedModelsFromServer(h.pinnedModelsByProvider ?? m.pinnedModelsByProvider);
     setNightDiscountActive(Boolean(m.nightDiscountActive ?? h.nightDiscountActive));
   }, []);

@@ -257,6 +257,91 @@ test("PUT /api/settings updates per-provider concurrency limits and GET /api/hea
       "codex",
     ]);
 
+    // Per-provider accountOrderByProvider persistence, dedup/trim, partial update, per-provider & global reset
+    const saveAccOrderRes = await app.request("/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        accountOrderByProvider: {
+          "agy-acp": [" acc-2 ", "acc-1", "acc-2", ""],
+          muse: ["m-b", "m-a"],
+        },
+      }),
+    });
+    assert.equal(saveAccOrderRes.status, 200);
+    const saveAccOrderJson = await saveAccOrderRes.json();
+    assert.deepEqual(saveAccOrderJson.accountOrderByProvider, {
+      muse: ["m-b", "m-a"],
+      "codex-openai": [],
+      "agy-acp": ["acc-2", "acc-1"],
+      "claude-code": [],
+      codex: [],
+    });
+    const settingsAfterAccOrder = await (await app.request("/api/settings")).json();
+    assert.deepEqual(
+      settingsAfterAccOrder.accountOrderByProvider,
+      saveAccOrderJson.accountOrderByProvider,
+    );
+    const healthAfterAccOrder = await (await app.request("/api/health")).json();
+    assert.deepEqual(
+      healthAfterAccOrder.accountOrderByProvider,
+      saveAccOrderJson.accountOrderByProvider,
+    );
+    const modelsAfterAccOrder = await (await app.request("/api/models")).json();
+    assert.deepEqual(
+      modelsAfterAccOrder.accountOrderByProvider,
+      saveAccOrderJson.accountOrderByProvider,
+    );
+
+    const partialAccOrderRes = await app.request("/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        accountOrderByProvider: { "claude-code": ["p2", "p1"] },
+      }),
+    });
+    assert.equal(partialAccOrderRes.status, 200);
+    const partialAccOrderJson = await partialAccOrderRes.json();
+    assert.deepEqual(partialAccOrderJson.accountOrderByProvider, {
+      muse: ["m-b", "m-a"],
+      "codex-openai": [],
+      "agy-acp": ["acc-2", "acc-1"],
+      "claude-code": ["p2", "p1"],
+      codex: [],
+    });
+
+    const resetMuseAccOrderRes = await app.request("/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        accountOrderByProvider: { muse: null },
+      }),
+    });
+    assert.equal(resetMuseAccOrderRes.status, 200);
+    const resetMuseAccOrderJson = await resetMuseAccOrderRes.json();
+    assert.deepEqual(resetMuseAccOrderJson.accountOrderByProvider, {
+      muse: [],
+      "codex-openai": [],
+      "agy-acp": ["acc-2", "acc-1"],
+      "claude-code": ["p2", "p1"],
+      codex: [],
+    });
+
+    const resetAllAccOrderRes = await app.request("/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ accountOrderByProvider: null }),
+    });
+    assert.equal(resetAllAccOrderRes.status, 200);
+    const resetAllAccOrderJson = await resetAllAccOrderRes.json();
+    assert.deepEqual(resetAllAccOrderJson.accountOrderByProvider, {
+      muse: [],
+      "codex-openai": [],
+      "agy-acp": [],
+      "claude-code": [],
+      codex: [],
+    });
+
     // Per-provider pinnedModelsByProvider persistence, partial update, replace, and unpin
     const savePinRes = await app.request("/api/settings", {
       method: "PUT",

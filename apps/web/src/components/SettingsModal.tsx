@@ -40,6 +40,7 @@ import {
   X,
 } from "lucide-react";
 import { Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { syncAccountOrderFromServer } from "../lib/accountOrder";
 import { syncPinnedModelsFromServer } from "../lib/pinnedModels";
 import { useProviderOrder } from "../hooks/useProviderOrder";
 import { api, type SettingsResponse } from "../lib/api";
@@ -548,6 +549,7 @@ export function SettingsModal({
       .then((s) => {
         setSettings(s);
         syncProviderOrderFromServer(s.providerOrder);
+        syncAccountOrderFromServer(s.accountOrderByProvider);
         syncPinnedModelsFromServer(s.pinnedModelsByProvider);
         const normAdapter = normalizeDefaultAdapter(s.defaultAdapter);
         setDefaultSelection({

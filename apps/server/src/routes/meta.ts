@@ -5,13 +5,16 @@ import {
   redactProxyUrl,
 } from "@studio/adapters";
 import {
+  DEFAULT_PROVIDER_ACCOUNT_ORDER,
   DEFAULT_PROVIDER_DEFAULT_THINKING_BY_PROVIDER,
   DEFAULT_PROVIDER_ENABLED_MODELS,
   DEFAULT_PROVIDER_ORDER,
   DEFAULT_PROVIDER_PINNED_MODELS,
   isNightDiscountActive,
   McpScopeSchema,
+  normalizeAccountIdList,
   normalizePinnedModelEntry,
+  normalizeProviderAccountOrder,
   normalizeProviderOrder,
   ReplaceMcpSecretsBodySchema,
   SaveRawMcpConfigBodySchema,
@@ -31,6 +34,7 @@ import {
   type McpServerConfig,
   type McpTestCacheEntry,
   type PublicMcpSecretEntry,
+  type ResolvedProviderAccountOrder,
   type ResolvedProviderDefaultThinkingByProvider,
   type ResolvedProviderEnabledModels,
   type ResolvedProviderPinnedModels,
@@ -87,6 +91,7 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       defaultThinkingLevel: config.defaultThinkingLevel,
       defaultThinkingByProvider: config.defaultThinkingByProvider,
       providerOrder: config.providerOrder,
+      accountOrderByProvider: config.accountOrderByProvider ?? DEFAULT_PROVIDER_ACCOUNT_ORDER,
       pinnedModelsByProvider: config.pinnedModelsByProvider ?? DEFAULT_PROVIDER_PINNED_MODELS,
       claudeCodeConfigured: deps.claudeCodeService?.isConfigured() ?? false,
       openAiCompatConfigured: deps.openAiCompatService?.isConfigured() ?? false,
@@ -118,6 +123,7 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       enabledModels: config.enabledModels,
       enabledModelsByProvider: config.enabledModelsByProvider,
       providerOrder: config.providerOrder,
+      accountOrderByProvider: config.accountOrderByProvider ?? DEFAULT_PROVIDER_ACCOUNT_ORDER,
       pinnedModelsByProvider: config.pinnedModelsByProvider ?? DEFAULT_PROVIDER_PINNED_MODELS,
       models: catalog.models,
       multimodalModels: catalog.multimodalModels,
@@ -133,6 +139,7 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       defaultThinkingLevel: config.defaultThinkingLevel,
       defaultThinkingByProvider: config.defaultThinkingByProvider,
       providerOrder: config.providerOrder,
+      accountOrderByProvider: config.accountOrderByProvider ?? DEFAULT_PROVIDER_ACCOUNT_ORDER,
       pinnedModelsByProvider: config.pinnedModelsByProvider ?? DEFAULT_PROVIDER_PINNED_MODELS,
       claudeCodeConfigured: deps.claudeCodeService?.isConfigured() ?? false,
       openAiCompatConfigured: deps.openAiCompatService?.isConfigured() ?? false,
@@ -332,6 +339,25 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       }
     }
 
+    if (d.accountOrderByProvider !== undefined) {
+      if (d.accountOrderByProvider === null) {
+        const empty = normalizeProviderAccountOrder(null);
+        config.accountOrderByProvider = empty;
+        toSave.accountOrderByProvider = null;
+      } else {
+        const nextOrder: ResolvedProviderAccountOrder = normalizeProviderAccountOrder(
+          config.accountOrderByProvider,
+        );
+        for (const key of DEFAULT_PROVIDER_ORDER) {
+          const val = d.accountOrderByProvider[key];
+          if (val === undefined) continue;
+          nextOrder[key] = val === null ? [] : normalizeAccountIdList(val);
+        }
+        config.accountOrderByProvider = nextOrder;
+        toSave.accountOrderByProvider = nextOrder;
+      }
+    }
+
     if (d.defaultThinkingByProvider !== undefined) {
       const providerKeys: ConcurrencyProviderKey[] = [
         "codex",
@@ -431,6 +457,7 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       defaultThinkingLevel: config.defaultThinkingLevel,
       defaultThinkingByProvider: config.defaultThinkingByProvider,
       providerOrder: config.providerOrder,
+      accountOrderByProvider: config.accountOrderByProvider ?? DEFAULT_PROVIDER_ACCOUNT_ORDER,
       pinnedModelsByProvider: config.pinnedModelsByProvider ?? DEFAULT_PROVIDER_PINNED_MODELS,
       claudeCodeConfigured: deps.claudeCodeService?.isConfigured() ?? false,
       openAiCompatConfigured: deps.openAiCompatService?.isConfigured() ?? false,

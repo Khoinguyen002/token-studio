@@ -1,6 +1,8 @@
 import museLogo from "@lobehub/icons-static-svg/icons/muse-color.svg";
 import {
   Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Eye,
   EyeOff,
@@ -8,6 +10,7 @@ import {
   PlugZap,
   Plus,
   RefreshCw,
+  RotateCcw,
   Save,
   ShieldAlert,
   Star,
@@ -16,6 +19,8 @@ import {
 } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 
+import { useAccountOrder } from "../../hooks/useAccountOrder";
+import { sortItemsByAccountOrder } from "../../lib/accountOrder";
 import {
   api,
   type MuseAccountSummary,
@@ -871,7 +876,15 @@ export function MuseSettingsCard({
     }
   };
 
-  const accounts = status?.accounts ?? [];
+  const { accountOrderByProvider, moveAccount, resetAccountOrder } = useAccountOrder((msg) =>
+    onNotify(msg, "error"),
+  );
+  const accounts = sortItemsByAccountOrder(
+    status?.accounts ?? [],
+    accountOrderByProvider.muse,
+    (a) => a.id,
+  );
+  const accountVisibleIds = accounts.map((a) => a.id);
   const leases = status?.leases ?? [];
   const configuredCount = accounts.filter((a) => a.authConfigured).length;
   const onlineCount = accounts.filter((a) => a.workerConnected).length;
@@ -968,6 +981,19 @@ export function MuseSettingsCard({
             </Button>
           </div>
         </div>
+        {accounts.length > 1 && accountOrderByProvider.muse.length > 0 && (
+          <div className="flex items-center justify-end">
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => resetAccountOrder("muse")}
+              className="h-6 px-2 gap-1 text-[10.5px] text-zinc-400 hover:text-zinc-200"
+            >
+              <RotateCcw aria-hidden="true" className="w-3 h-3" />
+              Đặt lại thứ tự
+            </Button>
+          </div>
+        )}
 
         {/* Inline Add / Edit Form */}
         {formMode.kind !== "closed" && (
@@ -1094,7 +1120,7 @@ export function MuseSettingsCard({
           </div>
         ) : (
           <div className="space-y-2.5">
-            {accounts.map((acc) => {
+            {accounts.map((acc, idx) => {
               const testRes = testResultsById[acc.id];
               const isBusy =
                 busyKey === `test:${acc.id}` ||
@@ -1145,6 +1171,34 @@ export function MuseSettingsCard({
                     </div>
 
                     <div className="flex items-center gap-1 flex-wrap">
+                      {accounts.length > 1 && (
+                        <div className="flex items-center gap-0.5 mr-0.5">
+                          <Button
+                            variant="ghost"
+                            size="icon-2xs"
+                            disabled={idx === 0}
+                            onClick={() =>
+                              moveAccount("muse", accountVisibleIds, acc.id, -1)
+                            }
+                            title="Đưa lên trên"
+                            aria-label={`Đưa ${acc.label} lên trên`}
+                          >
+                            <ChevronUp aria-hidden="true" className="w-3 h-3" />
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="icon-2xs"
+                            disabled={idx === accounts.length - 1}
+                            onClick={() =>
+                              moveAccount("muse", accountVisibleIds, acc.id, 1)
+                            }
+                            title="Đưa xuống dưới"
+                            aria-label={`Đưa ${acc.label} xuống dưới`}
+                          >
+                            <ChevronDown aria-hidden="true" className="w-3 h-3" />
+                          </Button>
+                        </div>
+                      )}
                       <Button
                         variant="coastal"
                         size="sm"

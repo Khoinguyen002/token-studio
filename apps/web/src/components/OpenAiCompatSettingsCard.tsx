@@ -19,6 +19,7 @@ import {
   AlertTriangle,
   Check,
   ChevronDown,
+  ChevronUp,
   Eye,
   EyeOff,
   Loader2,
@@ -27,11 +28,14 @@ import {
   Pin,
   Plus,
   RefreshCw,
+  RotateCcw,
   Star,
   Trash2,
   X,
 } from "lucide-react";
 import { useId, useEffect, useMemo, useRef, useState } from "react";
+import { useAccountOrder } from "../hooks/useAccountOrder";
+import { sortItemsByAccountOrder } from "../lib/accountOrder";
 import { api } from "../lib/api";
 import { cn } from "../lib/cn";
 import {
@@ -279,7 +283,19 @@ export function OpenAiCompatSettingsCard({
         : FALLBACK_OPENAI_COMPAT_PRESETS,
     [status?.presets],
   );
-  const profiles: OpenAiCompatProfileSummary[] = status?.profiles ?? [];
+  const { accountOrderByProvider, moveAccount, resetAccountOrder } = useAccountOrder((msg) =>
+    onToast(msg, "error"),
+  );
+  const profiles: OpenAiCompatProfileSummary[] = useMemo(
+    () =>
+      sortItemsByAccountOrder(
+        status?.profiles ?? [],
+        accountOrderByProvider.codex,
+        (p) => p.id,
+      ),
+    [status?.profiles, accountOrderByProvider],
+  );
+  const profileVisibleIds = useMemo(() => profiles.map((p) => p.id), [profiles]);
   const defaultProfileId = status?.defaultProfileId ?? status?.profileId ?? profiles[0]?.id ?? null;
 
   const [selectedProfileId, setSelectedProfileId] = useState<string | null>(defaultProfileId);
@@ -882,7 +898,20 @@ export function OpenAiCompatSettingsCard({
         </div>
       ) : (
         <div className="space-y-1.5">
-          {profiles.map((p) => {
+          {profiles.length > 1 && accountOrderByProvider.codex.length > 0 && (
+            <div className="flex items-center justify-end px-0.5">
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => resetAccountOrder("codex")}
+                className="h-6 px-2 gap-1 text-[10.5px] text-zinc-400 hover:text-zinc-200"
+              >
+                <RotateCcw aria-hidden="true" className="w-3 h-3" />
+                Đặt lại thứ tự
+              </Button>
+            </div>
+          )}
+          {profiles.map((p, idx) => {
             const isSel = selectedProfile?.id === p.id;
             const isConfirmingDel = confirmDeleteId === p.id;
             const rowSyncedAt = p.quota?.fetchedAt ?? p.fetchedAt;
@@ -948,6 +977,30 @@ export function OpenAiCompatSettingsCard({
                   </button>
 
                   <div className="flex items-center gap-1 shrink-0">
+                    {profiles.length > 1 && (
+                      <div className="flex items-center gap-0.5 mr-0.5">
+                        <Button
+                          variant="ghost"
+                          size="icon-2xs"
+                          disabled={idx === 0}
+                          onClick={() => moveAccount("codex", profileVisibleIds, p.id, -1)}
+                          title="Đưa lên trên"
+                          aria-label={`Đưa ${p.label} lên trên`}
+                        >
+                          <ChevronUp aria-hidden="true" className="w-3 h-3" />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon-2xs"
+                          disabled={idx === profiles.length - 1}
+                          onClick={() => moveAccount("codex", profileVisibleIds, p.id, 1)}
+                          title="Đưa xuống dưới"
+                          aria-label={`Đưa ${p.label} xuống dưới`}
+                        >
+                          <ChevronDown aria-hidden="true" className="w-3 h-3" />
+                        </Button>
+                      </div>
+                    )}
                     {!p.isDefault && (
                       <Button
                         size="icon-2xs"

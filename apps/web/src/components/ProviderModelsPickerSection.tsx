@@ -43,7 +43,9 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useAccountOrder } from "../hooks/useAccountOrder";
 import { useProviderOrder } from "../hooks/useProviderOrder";
+import { sortItemsByAccountOrder } from "../lib/accountOrder";
 import { api, type SettingsResponse } from "../lib/api";
 import { sortItemsByProviderOrder } from "../lib/providerOrder";
 import {
@@ -234,12 +236,21 @@ export function ProviderModelsPickerSection({
   onToast,
 }: ProviderModelsPickerSectionProps) {
   const providerOrder = useProviderOrder();
+  const { accountOrderByProvider } = useAccountOrder();
   const orderedProviderTabs = useMemo(
     () => sortItemsByProviderOrder(PROVIDER_TABS, providerOrder, (t) => t.key),
     [providerOrder],
   );
   const [activeProvider, setActiveProvider] = useState<ConcurrencyProviderKey>("claude-code");
-  const claudeProfiles = claudeCodeStatus?.profiles ?? [];
+  const claudeProfiles = useMemo(
+    () =>
+      sortItemsByAccountOrder(
+        claudeCodeStatus?.profiles ?? [],
+        accountOrderByProvider["claude-code"],
+        (p) => p.id,
+      ),
+    [claudeCodeStatus?.profiles, accountOrderByProvider],
+  );
   const hasClaudeProfiles = claudeProfiles.length > 0;
   const claudeDefaultProfileId =
     claudeProfiles.find((p) => p.id === claudeCodeStatus?.defaultProfileId)?.id ??
@@ -263,7 +274,15 @@ export function ProviderModelsPickerSection({
   const [claudeEffortDraftByProfile, setClaudeEffortDraftByProfile] = useState<
     Record<string, Record<string, string>>
   >({});
-  const openAiCompatProfiles = openAiCompatStatus?.profiles ?? [];
+  const openAiCompatProfiles = useMemo(
+    () =>
+      sortItemsByAccountOrder(
+        openAiCompatStatus?.profiles ?? [],
+        accountOrderByProvider.codex,
+        (p) => p.id,
+      ),
+    [openAiCompatStatus?.profiles, accountOrderByProvider],
+  );
   const hasOpenAiCompatProfiles = openAiCompatProfiles.length > 0;
   const openAiCompatDefaultProfileId =
     openAiCompatProfiles.find((p) => p.id === openAiCompatStatus?.defaultProfileId)?.id ??

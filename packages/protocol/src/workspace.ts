@@ -221,6 +221,59 @@ export function normalizeProviderOrder(raw?: readonly string[] | null): Provider
   return ordered;
 }
 
+export const AccountIdListSchema = z.array(z.string().max(120)).max(200);
+
+export const ProviderAccountOrderSchema = z.object({
+  muse: AccountIdListSchema.nullable().optional(),
+  "codex-openai": AccountIdListSchema.nullable().optional(),
+  "agy-acp": AccountIdListSchema.nullable().optional(),
+  "claude-code": AccountIdListSchema.nullable().optional(),
+  codex: AccountIdListSchema.nullable().optional(),
+});
+export type ProviderAccountOrder = z.infer<typeof ProviderAccountOrderSchema>;
+
+export type ResolvedProviderAccountOrder = Record<ProviderOrderId, string[]>;
+
+export const DEFAULT_PROVIDER_ACCOUNT_ORDER: ResolvedProviderAccountOrder = {
+  muse: [],
+  "codex-openai": [],
+  "agy-acp": [],
+  "claude-code": [],
+  codex: [],
+};
+
+export function normalizeAccountIdList(raw?: readonly unknown[] | null): string[] {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const id = item.trim();
+    if (!id || id.length > 120 || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+    if (out.length >= 200) break;
+  }
+  return out;
+}
+
+export function normalizeProviderAccountOrder(raw?: unknown): ResolvedProviderAccountOrder {
+  const out: ResolvedProviderAccountOrder = {
+    muse: [],
+    "codex-openai": [],
+    "agy-acp": [],
+    "claude-code": [],
+    codex: [],
+  };
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  const obj = raw as Record<string, unknown>;
+  for (const key of DEFAULT_PROVIDER_ORDER) {
+    const val = obj[key];
+    out[key] = Array.isArray(val) ? normalizeAccountIdList(val) : [];
+  }
+  return out;
+}
+
 export const ProviderDefaultThinkingByProviderSchema = z.object({
   codex: z.record(z.string().min(1), z.string().trim().min(1).max(60)).optional(),
   "codex-openai": z.record(z.string().min(1), z.string().trim().min(1).max(60)).optional(),
@@ -314,6 +367,7 @@ export const UpdateSettingsSchema = z.object({
   enabledModels: z.array(z.string().min(1)).nullable().optional(),
   enabledModelsByProvider: ProviderEnabledModelsSchema.optional(),
   providerOrder: z.array(z.string().min(1)).max(32).nullable().optional(),
+  accountOrderByProvider: ProviderAccountOrderSchema.nullable().optional(),
   defaultThinkingByProvider: ProviderDefaultThinkingByProviderSchema.optional(),
   pinnedModelsByProvider: ProviderPinnedModelsSchema.optional(),
   /** Per-remote-node config layer: global > node > project inheritance. */

@@ -56,6 +56,7 @@ import type {
   OpenRouterEndpointsResult,
   PermissionMode,
   ProjectRecord,
+  ProviderAccountOrder,
   ProviderConcurrencyLimits,
   ProviderDefaultThinkingByProvider,
   ProviderEnabledModels,
@@ -67,6 +68,7 @@ import type {
   RemoteDirEntry,
   RemoteNodeExecResult,
   RemoteNodeSummary,
+  ResolvedProviderAccountOrder,
   ResolvedProviderConcurrencyLimits,
   ResolvedProviderDefaultThinkingByProvider,
   ResolvedProviderEnabledModels,
@@ -226,6 +228,7 @@ export interface HealthResponse {
   defaultThinkingLevel?: string | null;
   defaultThinkingByProvider?: ResolvedProviderDefaultThinkingByProvider;
   providerOrder?: ProviderOrderId[];
+  accountOrderByProvider?: ResolvedProviderAccountOrder;
   pinnedModelsByProvider?: ResolvedProviderPinnedModels;
   claudeCodeConfigured?: boolean;
   openAiCompatConfigured?: boolean;
@@ -264,6 +267,7 @@ export interface SettingsResponse {
   defaultThinkingLevel?: string | null;
   defaultThinkingByProvider?: ResolvedProviderDefaultThinkingByProvider;
   providerOrder?: ProviderOrderId[];
+  accountOrderByProvider?: ResolvedProviderAccountOrder;
   pinnedModelsByProvider?: ResolvedProviderPinnedModels;
   claudeCodeConfigured?: boolean;
   openAiCompatConfigured?: boolean;
@@ -441,6 +445,7 @@ export const api = {
       enabledModels: string[] | null;
       enabledModelsByProvider?: ResolvedProviderEnabledModels;
       providerOrder?: ProviderOrderId[];
+      accountOrderByProvider?: ResolvedProviderAccountOrder;
       pinnedModelsByProvider?: ResolvedProviderPinnedModels;
       models: TokenPlanModel[];
       multimodalModels?: TokenPlanModel[];
@@ -460,6 +465,7 @@ export const api = {
     enabledModels?: string[] | null;
     enabledModelsByProvider?: ProviderEnabledModels;
     providerOrder?: ProviderOrderId[] | null;
+    accountOrderByProvider?: ProviderAccountOrder | null;
     defaultThinkingByProvider?: ProviderDefaultThinkingByProvider;
     pinnedModelsByProvider?: ProviderPinnedModels;
     nodeOverrides?: Record<string, NodeConfigOverride>;

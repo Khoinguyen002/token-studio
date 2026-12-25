@@ -25,6 +25,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Eye,
   EyeOff,
   Loader2,
@@ -32,6 +33,7 @@ import {
   Pin,
   Plus,
   RefreshCw,
+  RotateCcw,
   Save,
   Search,
   Sparkles,
@@ -41,6 +43,8 @@ import {
 } from "lucide-react";
 import { useId, useEffect, useMemo, useRef, useState } from "react";
 import { InlineConfirm } from "./ui/InlineConfirm";
+import { useAccountOrder } from "../hooks/useAccountOrder";
+import { sortItemsByAccountOrder } from "../lib/accountOrder";
 import { api } from "../lib/api";
 import {
   detectClientClaudeProviderId,
@@ -1617,7 +1621,19 @@ export function ClaudeCodeSettingsCard({
   onSaved,
   onToast,
 }: ClaudeCodeSettingsCardProps) {
-  const profiles = status?.profiles ?? [];
+  const { accountOrderByProvider, moveAccount, resetAccountOrder } = useAccountOrder((msg) =>
+    onToast(msg, "error"),
+  );
+  const profiles = useMemo(
+    () =>
+      sortItemsByAccountOrder(
+        status?.profiles ?? [],
+        accountOrderByProvider["claude-code"],
+        (p) => p.id,
+      ),
+    [status?.profiles, accountOrderByProvider],
+  );
+  const profileVisibleIds = useMemo(() => profiles.map((p) => p.id), [profiles]);
   const presets = status?.presets && status.presets.length > 0 ? status.presets : FALLBACK_CLAUDE_PRESETS;
   const existingIds = useMemo(() => new Set(profiles.map((p) => p.id)), [profiles]);
   const existingProviderIds = useMemo(
@@ -1803,11 +1819,24 @@ export function ClaudeCodeSettingsCard({
         {/* Multi-profile list */}
         {profiles.length > 0 && (
           <div className="space-y-2">
-            <div className="text-[11px] font-medium text-zinc-400 tabular-nums">
-              Profiles đã cấu hình ({profiles.length})
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-[11px] font-medium text-zinc-400 tabular-nums">
+                Profiles đã cấu hình ({profiles.length})
+              </div>
+              {profiles.length > 1 && accountOrderByProvider["claude-code"].length > 0 && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => resetAccountOrder("claude-code")}
+                  className="h-6 px-2 gap-1 text-[10.5px] text-zinc-400 hover:text-zinc-200"
+                >
+                  <RotateCcw aria-hidden="true" className="w-3 h-3" />
+                  Đặt lại thứ tự
+                </Button>
+              )}
             </div>
             <div className="rounded-xl bg-agy-code/40 border border-white/[0.07] divide-y divide-white/[0.06]">
-              {profiles.map((p) => {
+              {profiles.map((p, idx) => {
                 const isEditing = editingKey === p.id;
                 const isBusyRow = rowBusyId === p.id;
                 const isConfirmingDelete = confirmDeleteId === p.id;
@@ -1860,6 +1889,34 @@ export function ClaudeCodeSettingsCard({
                       </button>
 
                       <div className="flex items-center gap-1 shrink-0">
+                        {profiles.length > 1 && (
+                          <div className="flex items-center gap-0.5 mr-0.5">
+                            <Button
+                              variant="ghost"
+                              size="icon-2xs"
+                              disabled={idx === 0}
+                              onClick={() =>
+                                moveAccount("claude-code", profileVisibleIds, p.id, -1)
+                              }
+                              title="Đưa lên trên"
+                              aria-label={`Đưa ${p.label} lên trên`}
+                            >
+                              <ChevronUp aria-hidden="true" className="w-3 h-3" />
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="icon-2xs"
+                              disabled={idx === profiles.length - 1}
+                              onClick={() =>
+                                moveAccount("claude-code", profileVisibleIds, p.id, 1)
+                              }
+                              title="Đưa xuống dưới"
+                              aria-label={`Đưa ${p.label} xuống dưới`}
+                            >
+                              <ChevronDown aria-hidden="true" className="w-3 h-3" />
+                            </Button>
+                          </div>
+                        )}
                         {!p.isDefault && (
                           <Button
                             variant="subtle"

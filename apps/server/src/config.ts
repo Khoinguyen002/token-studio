@@ -11,6 +11,7 @@ import {
   getDefaultAlibabaCompatModels,
   normalizeClaudeBaseUrl,
   normalizeOpenAiCompatBaseUrl,
+  normalizeProviderAccountOrder,
   normalizeProviderOrder,
   normalizeProviderPinnedModels,
   type AdapterId,
@@ -24,11 +25,13 @@ import {
   type NodeConfigOverride,
   type OpenAiCompatModelOption,
   type OpenAiCompatProviderId,
+  type ProviderAccountOrder,
   type ProviderConcurrencyLimits,
   type ProviderDefaultThinkingByProvider,
   type ProviderEnabledModels,
   type ProviderOrderId,
   type ProviderPinnedModels,
+  type ResolvedProviderAccountOrder,
   type ResolvedProviderConcurrencyLimits,
   type ResolvedProviderDefaultThinkingByProvider,
   type ResolvedProviderEnabledModels,
@@ -121,6 +124,7 @@ export interface StoredConfig {
   enabledModels?: string[] | null;
   enabledModelsByProvider?: ProviderEnabledModels;
   providerOrder?: ProviderOrderId[] | null;
+  accountOrderByProvider?: ProviderAccountOrder | null;
   defaultThinkingByProvider?: ProviderDefaultThinkingByProvider;
   pinnedModelsByProvider?: ProviderPinnedModels;
   nodeOverrides?: Record<string, NodeConfigOverride>;
@@ -178,6 +182,7 @@ export interface StudioRuntimeConfig {
   enabledModels: string[] | null;
   enabledModelsByProvider: ResolvedProviderEnabledModels;
   providerOrder: ProviderOrderId[];
+  accountOrderByProvider: ResolvedProviderAccountOrder;
   defaultThinkingByProvider: ResolvedProviderDefaultThinkingByProvider;
   pinnedModelsByProvider: ResolvedProviderPinnedModels;
   nodeOverrides: Record<string, NodeConfigOverride>;
@@ -832,6 +837,7 @@ export function initRuntimeConfig(): StudioRuntimeConfig {
     enabledModels: enabledModelsByProvider.codex,
     enabledModelsByProvider,
     providerOrder: normalizeProviderOrder(stored.providerOrder),
+    accountOrderByProvider: normalizeProviderAccountOrder(stored.accountOrderByProvider),
     defaultThinkingByProvider,
     pinnedModelsByProvider: normalizeProviderPinnedModels(stored.pinnedModelsByProvider),
     nodeOverrides: stored.nodeOverrides ?? {},

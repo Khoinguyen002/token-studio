@@ -119,8 +119,10 @@ import {
   resolveOrchestratorAcpModel,
 } from "../../lib/agy-orchestrator";
 import { isAndroidApp } from "../../lib/notifications";
+import { useAccountOrder } from "../../hooks/useAccountOrder";
 import { usePinnedModels } from "../../hooks/usePinnedModels";
 import { useProviderOrder } from "../../hooks/useProviderOrder";
+import { sortItemsByAccountOrder } from "../../lib/accountOrder";
 import { isPinnedModel, promotePinnedModel } from "../../lib/pinnedModels";
 import { sortItemsByProviderOrder, type ProviderOrderId } from "../../lib/providerOrder";
 import { AgyOrchestratorConfigPanel } from "../AgyOrchestratorConfigPanel";
@@ -129,6 +131,12 @@ import type { RuntimeProviderTab, SettingsDomainSubTab, SettingsTab } from "../S
 import type { NotifyFn } from "../ToastViewport";
 import { Button, TOOLBAR_BTN } from "../ui/Button";
 import { OverflowTooltip } from "../ui/OverflowTooltip";
+import {
+  AgyAccountQuotaCircles,
+  CodexAccountQuotaCircles,
+  GatewayProfileQuotaCircle,
+  MuseAccountQuotaCircle,
+} from "../ui/QuotaCircle";
 import { TabRail } from "../ui/TabRail";
 import { formatBytes, formatRelativeAgo } from "./formatters";
 import type { PreviewImageItem } from "./ImagePreviewModal";
@@ -509,6 +517,7 @@ export const ChatComposer = memo(function ChatComposer({
   const isModelModalOpen = openMenu === "model" || openMenu === "subagent-model";
   const [modelTab, setModelTab] = useState<AdapterId>("codex");
   const providerOrder = useProviderOrder();
+  const { accountOrderByProvider } = useAccountOrder();
   const { pinnedModels, togglePinnedModel } = usePinnedModels({
     onError: (msg) => onNotify?.(msg, "error"),
   });
@@ -758,19 +767,98 @@ export const ChatComposer = memo(function ChatComposer({
       });
   };
 
+  const refreshAllMuseQuotas = (
+    force = false,
+    accountsSnapshot?: MuseStatusPayload["accounts"],
+  ) => {
+    const configured = (accountsSnapshot ?? museStatus?.accounts ?? []).filter(
+      (a) => a.authConfigured,
+    );
+    if (configured.length === 0) return;
+    const seqSnapshot: Record<string, number> = {};
+    setMuseQuotaLoadingById((prev) => {
+      const next = { ...prev };
+      for (const a of configured) next[a.id] = true;
+      return next;
+    });
+    setMuseQuotaErrorById((prev) => {
+      const next = { ...prev };
+      for (const a of configured) next[a.id] = null;
+      return next;
+    });
+    for (const a of configured) {
+      const seq = (museQuotaReqSeqRef.current[a.id] ?? 0) + 1;
+      museQuotaReqSeqRef.current[a.id] = seq;
+      seqSnapshot[a.id] = seq;
+    }
+    api
+      .museQuota(force, { all: true })
+      .then((res) => {
+        if (res.quotas) {
+          setMuseQuotaById((prev) => {
+            const next = { ...prev };
+            for (const [id, q] of Object.entries(res.quotas!)) {
+              if (museQuotaReqSeqRef.current[id] !== seqSnapshot[id]) continue;
+              if (q.quota) next[id] = q.quota;
+            }
+            return next;
+          });
+          setMuseQuotaErrorById((prev) => {
+            const next = { ...prev };
+            for (const [id, q] of Object.entries(res.quotas!)) {
+              if (museQuotaReqSeqRef.current[id] !== seqSnapshot[id]) continue;
+              next[id] = q.ok ? null : q.error || "Không tải được hạn mức Muse.";
+            }
+            return next;
+          });
+        }
+      })
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : "Không tải được hạn mức Muse.";
+        setMuseQuotaErrorById((prev) => {
+          const next = { ...prev };
+          for (const a of configured) {
+            if (museQuotaReqSeqRef.current[a.id] !== seqSnapshot[a.id]) continue;
+            next[a.id] = msg;
+          }
+          return next;
+        });
+      })
+      .finally(() => {
+        setMuseQuotaLoadingById((prev) => {
+          const next = { ...prev };
+          for (const a of configured) {
+            if (museQuotaReqSeqRef.current[a.id] === seqSnapshot[a.id]) next[a.id] = false;
+          }
+          return next;
+        });
+      });
+  };
+
   const refreshMuseStatus = (fetchQuotaForAccountId?: string) => {
     setMuseStatusLoading(true);
     api
       .museStatus()
       .then((res) => {
         applyLocalMuseStatus(res);
-        const quotaTarget =
-          fetchQuotaForAccountId ??
-          res.defaultAccountId ??
-          res.accountId ??
-          res.accounts?.[0]?.id;
-        if (quotaTarget && res.accounts.some((a) => a.id === quotaTarget && a.authConfigured)) {
-          refreshMuseQuota(false, quotaTarget);
+        if (fetchQuotaForAccountId) {
+          if (res.accounts.some((a) => a.id === fetchQuotaForAccountId && a.authConfigured)) {
+            refreshMuseQuota(false, fetchQuotaForAccountId);
+          }
+          return;
+        }
+        const configured = res.accounts.filter((a) => a.authConfigured);
+        if (configured.length === 0) return;
+        const now = Date.now();
+        const needsQuota = configured.some((a) => {
+          const q = a.quota ?? museQuotaById[a.id];
+          return !q || now - q.fetchedAt >= 5 * 60_000;
+        });
+        if (!needsQuota) return;
+        if (configured.length > 1) {
+          refreshAllMuseQuotas(false, configured);
+        } else {
+          refreshMuseQuota(false, configured[0]!.id);
         }
       })
       .catch(() => {
@@ -809,9 +897,33 @@ export const ChatComposer = memo(function ChatComposer({
     }
   };
 
-  const codexAccounts: CodexOpenAiAccountSummary[] = codexOpenAiStatus?.accounts ?? [];
-  const agyAccounts: AgyAccountSummary[] = agyNodeStatus?.accounts ?? [];
-  const museAccounts = museStatus?.accounts ?? [];
+  const codexAccounts: CodexOpenAiAccountSummary[] = useMemo(
+    () =>
+      sortItemsByAccountOrder(
+        codexOpenAiStatus?.accounts ?? [],
+        accountOrderByProvider["codex-openai"],
+        (a) => a.id,
+      ),
+    [codexOpenAiStatus?.accounts, accountOrderByProvider],
+  );
+  const agyAccounts: AgyAccountSummary[] = useMemo(
+    () =>
+      sortItemsByAccountOrder(
+        agyNodeStatus?.accounts ?? [],
+        accountOrderByProvider["agy-acp"],
+        (a) => a.id,
+      ),
+    [agyNodeStatus?.accounts, accountOrderByProvider],
+  );
+  const museAccounts = useMemo(
+    () =>
+      sortItemsByAccountOrder(
+        museStatus?.accounts ?? [],
+        accountOrderByProvider.muse,
+        (a) => a.id,
+      ),
+    [museStatus?.accounts, accountOrderByProvider],
+  );
   const sessionMuseAccountId =
     (isMuse && accountId && museAccounts.some((a) => a.id === accountId)
       ? accountId
@@ -907,7 +1019,15 @@ export const ChatComposer = memo(function ChatComposer({
       ),
     [codexOpenAiModels, enabledModelsByProvider, pinnedModels],
   );
-  const claudeProfiles: ClaudeCodeProfileSummary[] = claudeCodeStatus?.profiles ?? [];
+  const claudeProfiles: ClaudeCodeProfileSummary[] = useMemo(
+    () =>
+      sortItemsByAccountOrder(
+        claudeCodeStatus?.profiles ?? [],
+        accountOrderByProvider["claude-code"],
+        (p) => p.id,
+      ),
+    [claudeCodeStatus?.profiles, accountOrderByProvider],
+  );
   const sessionClaudeProfileId =
     (isClaudeCode && accountId && claudeProfiles.some((p) => p.id === accountId)
       ? accountId
@@ -952,7 +1072,15 @@ export const ChatComposer = memo(function ChatComposer({
     );
   }, [visibleClaudeCodeModels, claudeSearch]);
 
-  const openAiCompatProfiles: OpenAiCompatProfileSummary[] = openAiCompatStatus?.profiles ?? [];
+  const openAiCompatProfiles: OpenAiCompatProfileSummary[] = useMemo(
+    () =>
+      sortItemsByAccountOrder(
+        openAiCompatStatus?.profiles ?? [],
+        accountOrderByProvider.codex,
+        (p) => p.id,
+      ),
+    [openAiCompatStatus?.profiles, accountOrderByProvider],
+  );
   const sessionOpenAiCompatProfileId =
     (isOpenAiCompat && accountId && openAiCompatProfiles.some((p) => p.id === accountId)
       ? accountId
@@ -2079,46 +2207,87 @@ export const ChatComposer = memo(function ChatComposer({
   }, [slashMenuOpen]);
 
   const refreshPickerQuotas = () => {
-    if (
-      codexOpenAiStatus?.installed &&
-      codexOpenAiStatus?.authenticated &&
-      !codexOpenAiQuotaLoading &&
-      (!displayedCodexQuota ||
-        !displayedCodexQuota.available ||
-        Date.now() - displayedCodexQuota.fetchedAt >= 5 * 60_000)
-    ) {
-      onRefreshCodexOpenAiQuota?.(false, activeCodexAccountId);
-    }
-    if (agyNodeStatus?.installed && agyNodeStatus?.authenticated) {
-      onSyncCachedAgyQuotas?.();
-      if (
-        !agyQuotaLoading &&
-        (!displayedAgyQuota ||
-          !displayedAgyQuota.available ||
-          Date.now() - displayedAgyQuota.fetchedAt >= 5 * 60_000)
-      ) {
-        onRefreshAgyQuota?.(false, activeAgyAccountId);
+    const now = Date.now();
+    const QUOTA_STALE_MS = 5 * 60_000;
+    if (codexOpenAiStatus?.installed && !codexOpenAiQuotaLoading) {
+      const authCodex = codexAccounts.filter((a) => a.authenticated);
+      const needsCodex =
+        authCodex.length > 0
+          ? authCodex.some(
+              (a) => !a.quota || !a.quota.available || now - a.quota.fetchedAt >= QUOTA_STALE_MS,
+            )
+          : Boolean(
+              codexOpenAiStatus.authenticated &&
+                (!displayedCodexQuota ||
+                  !displayedCodexQuota.available ||
+                  now - displayedCodexQuota.fetchedAt >= QUOTA_STALE_MS),
+            );
+      if (needsCodex) {
+        onRefreshCodexOpenAiQuota?.(false);
       }
     }
     if (
-      claudeCodeStatus?.installed &&
-      (activeClaudeProfile?.configured || claudeCodeStatus.configured) &&
-      !claudeCodeQuotaLoading &&
-      (!displayedClaudeQuota ||
-        (!displayedClaudeQuota.available && !displayedClaudeQuota.unsupported) ||
-        Date.now() - displayedClaudeQuota.fetchedAt >= 5 * 60_000)
+      agyNodeStatus?.installed &&
+      (agyNodeStatus.authenticated || agyAccounts.some((a) => a.authenticated))
     ) {
-      onRefreshClaudeCodeQuota?.(false, activeClaudeProfileId);
+      onSyncCachedAgyQuotas?.();
+      if (!agyQuotaLoading) {
+        const authAgy = agyAccounts.filter((a) => a.authenticated);
+        const needsAgy =
+          authAgy.length > 0
+            ? authAgy.some(
+                (a) => !a.quota || !a.quota.available || now - a.quota.fetchedAt >= QUOTA_STALE_MS,
+              )
+            : Boolean(
+                !displayedAgyQuota ||
+                  !displayedAgyQuota.available ||
+                  now - displayedAgyQuota.fetchedAt >= QUOTA_STALE_MS,
+              );
+        if (needsAgy) {
+          onRefreshAgyQuota?.(false);
+        }
+      }
     }
-    if (
-      openAiCompatStatus?.installed &&
-      (activeOpenAiCompatProfile?.configured || openAiCompatStatus.configured) &&
-      !openAiCompatQuotaLoading &&
-      (!displayedOpenAiCompatQuota ||
-        (!displayedOpenAiCompatQuota.available && !displayedOpenAiCompatQuota.unsupported) ||
-        Date.now() - displayedOpenAiCompatQuota.fetchedAt >= 5 * 60_000)
-    ) {
-      onRefreshOpenAiCompatQuota?.(false, activeOpenAiCompatProfileId);
+    if (claudeCodeStatus?.installed && !claudeCodeQuotaLoading) {
+      const confClaude = claudeProfiles.filter((p) => p.configured);
+      const needsClaude =
+        confClaude.length > 0
+          ? confClaude.some(
+              (p) =>
+                !p.quota ||
+                (!p.quota.available && !p.quota.unsupported) ||
+                now - p.quota.fetchedAt >= QUOTA_STALE_MS,
+            )
+          : Boolean(
+              claudeCodeStatus.configured &&
+                (!displayedClaudeQuota ||
+                  (!displayedClaudeQuota.available && !displayedClaudeQuota.unsupported) ||
+                  now - displayedClaudeQuota.fetchedAt >= QUOTA_STALE_MS),
+            );
+      if (needsClaude) {
+        onRefreshClaudeCodeQuota?.(false);
+      }
+    }
+    if (openAiCompatStatus?.installed && !openAiCompatQuotaLoading) {
+      const confOpenAi = openAiCompatProfiles.filter((p) => p.configured);
+      const needsOpenAi =
+        confOpenAi.length > 0
+          ? confOpenAi.some(
+              (p) =>
+                !p.quota ||
+                (!p.quota.available && !p.quota.unsupported) ||
+                now - p.quota.fetchedAt >= QUOTA_STALE_MS,
+            )
+          : Boolean(
+              openAiCompatStatus.configured &&
+                (!displayedOpenAiCompatQuota ||
+                  (!displayedOpenAiCompatQuota.available &&
+                    !displayedOpenAiCompatQuota.unsupported) ||
+                  now - displayedOpenAiCompatQuota.fetchedAt >= QUOTA_STALE_MS),
+            );
+      if (needsOpenAi) {
+        onRefreshOpenAiCompatQuota?.(false);
+      }
     }
   };
 
@@ -4508,6 +4677,9 @@ export const ChatComposer = memo(function ChatComposer({
                                   <div className="space-y-1">
                                     {museAccounts.map((acc) => {
                                       const isSelectedAcc = acc.id === selectedAccId;
+                                      const accQuota = museQuotaById[acc.id] ?? acc.quota ?? null;
+                                      const accQuotaError =
+                                        museQuotaErrorById[acc.id] ?? acc.quotaError ?? null;
                                       return (
                                         <button
                                           key={acc.id}
@@ -4567,6 +4739,13 @@ export const ChatComposer = memo(function ChatComposer({
                                                 Thiếu Cookie
                                               </span>
                                             )}
+                                            <MuseAccountQuotaCircle
+                                              quota={accQuota}
+                                              loading={Boolean(museQuotaLoadingById[acc.id])}
+                                              error={accQuotaError}
+                                              authConfigured={acc.authConfigured}
+                                              nowMs={pickerNowMs}
+                                            />
                                             {isSelectedAcc && (
                                               <Check aria-hidden="true" className="w-3 h-3 text-amber-400 shrink-0" />
                                             )}
@@ -4706,8 +4885,14 @@ export const ChatComposer = memo(function ChatComposer({
                                       </span>
                                     </span>
                                     <span className="flex items-center gap-1.5 shrink-0">
+                                      <GatewayProfileQuotaCircle
+                                        quota={p.quota}
+                                        loading={claudeCodeQuotaLoading}
+                                        configured={p.configured}
+                                        nowMs={pickerNowMs}
+                                      />
                                       <span
-                                        className="text-[10px] font-mono tabular-nums text-zinc-500 whitespace-nowrap"
+                                        className="hidden sm:inline text-[10px] font-mono tabular-nums text-zinc-500 whitespace-nowrap"
                                         title={
                                           syncedAt
                                             ? `Sync lúc ${new Date(syncedAt).toLocaleString("vi-VN")}`
@@ -4965,8 +5150,14 @@ export const ChatComposer = memo(function ChatComposer({
                                       </span>
                                     </span>
                                     <span className="flex items-center gap-1.5 shrink-0">
+                                      <GatewayProfileQuotaCircle
+                                        quota={p.quota}
+                                        loading={openAiCompatQuotaLoading}
+                                        configured={p.configured}
+                                        nowMs={pickerNowMs}
+                                      />
                                       <span
-                                        className="text-[10px] font-mono tabular-nums text-zinc-500 whitespace-nowrap"
+                                        className="hidden sm:inline text-[10px] font-mono tabular-nums text-zinc-500 whitespace-nowrap"
                                         title={
                                           syncedAt
                                             ? `Sync lúc ${new Date(syncedAt).toLocaleString("vi-VN")}`
@@ -5239,8 +5430,14 @@ export const ChatComposer = memo(function ChatComposer({
                                       )}
                                     </span>
                                     <span className="flex items-center gap-1.5 shrink-0">
+                                      <CodexAccountQuotaCircles
+                                        quota={accQuota}
+                                        loading={codexOpenAiQuotaLoading}
+                                        authenticated={acc.authenticated}
+                                        nowMs={pickerNowMs}
+                                      />
                                       <span
-                                        className="text-[10px] font-mono tabular-nums text-zinc-500 whitespace-nowrap"
+                                        className="hidden sm:inline text-[10px] font-mono tabular-nums text-zinc-500 whitespace-nowrap"
                                         title={
                                           syncedAt
                                             ? `Sync quota lúc ${new Date(syncedAt).toLocaleString("vi-VN")}`
@@ -5469,8 +5666,14 @@ export const ChatComposer = memo(function ChatComposer({
                                       )}
                                     </span>
                                     <span className="flex items-center gap-1.5 shrink-0">
+                                      <AgyAccountQuotaCircles
+                                        quota={accQuota}
+                                        loading={agyQuotaLoading}
+                                        authenticated={acc.authenticated}
+                                        nowMs={pickerNowMs}
+                                      />
                                       <span
-                                        className="text-[10px] font-mono tabular-nums text-zinc-500 whitespace-nowrap"
+                                        className="hidden sm:inline text-[10px] font-mono tabular-nums text-zinc-500 whitespace-nowrap"
                                         title={
                                           syncedAt
                                             ? `Sync quota lúc ${new Date(syncedAt).toLocaleString("vi-VN")}`
