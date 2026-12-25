@@ -936,13 +936,18 @@ export const api = {
   },
   updateSkillPref: (
     name: string,
-    payload: { enabled?: boolean; scope?: "global" | "project"; projectId?: string },
+    payload: {
+      enabled?: boolean;
+      showInSlash?: boolean;
+      scope?: "global" | "project";
+      projectId?: string;
+    },
   ) =>
     requestJson<{
       ok: boolean;
       name: string;
       key?: string;
-      preference: { enabled: boolean; loadMode: ExtensionLoadMode };
+      preference: { enabled: boolean; loadMode: ExtensionLoadMode; showInSlash?: boolean };
     }>(`/api/extensions/skills/${encodeURIComponent(name)}`, {
       method: "PUT",
       body: JSON.stringify(payload),
@@ -973,6 +978,7 @@ export const api = {
         content: string;
         filePath: string;
         enabled: boolean;
+        showInSlash?: boolean;
         builtin?: boolean;
         editable?: boolean;
       };

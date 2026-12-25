@@ -2486,6 +2486,7 @@ async function discoverExtensionsInternal(
           filePath: s.filePath,
           dirPath: s.dirPath,
           enabled: true,
+          showInSlash: true,
           loadMode: "on-demand" as const,
           aliases: s.aliases.length > 0 ? s.aliases : undefined,
           nodeId: s.nodeId,
@@ -2506,6 +2507,7 @@ async function discoverExtensionsInternal(
         filePath: s.filePath,
         dirPath: s.dirPath,
         enabled: pref?.enabled ?? true,
+        showInSlash: pref?.showInSlash ?? true,
         loadMode: "on-demand" as const,
         aliases: s.aliases.length > 0 ? s.aliases : undefined,
         nodeId: s.nodeId,
@@ -2672,7 +2674,7 @@ export async function listSlashCommands(
   ]);
 
   for (const skill of discovered.skills) {
-    if (!skill.enabled) continue;
+    if (!skill.enabled || !skill.showInSlash) continue;
     items.push({
       id: `skill:${skill.name}`,
       command: `/${skill.name}`,
@@ -2821,6 +2823,7 @@ export interface GlobalSkillDetail {
   content: string;
   filePath: string;
   enabled: boolean;
+  showInSlash: boolean;
   builtin?: boolean;
   editable?: boolean;
 }
@@ -2848,6 +2851,7 @@ export function readGlobalSkillDetail(
       content: builtin.content,
       filePath: `builtin://skills/${builtin.name}`,
       enabled: true,
+      showInSlash: true,
       builtin: true,
       editable: false,
     };
@@ -2867,6 +2871,7 @@ export function readGlobalSkillDetail(
     content: parsed.body,
     filePath: skill.filePath,
     enabled: pref?.enabled ?? true,
+    showInSlash: pref?.showInSlash ?? true,
     editable: true,
   };
 }

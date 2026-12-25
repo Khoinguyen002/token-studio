@@ -466,6 +466,107 @@ test("listSlashCommands orders project skills before global skills before MCP co
   });
 });
 
+test("showInSlash=false hides skills from slash suggestions while keeping them indexed and manually invocable, with per-project isolation", async () => {
+  await withTempHome(async (tmpHome) => {
+    writeSkillFile(
+      path.join(tmpHome, ".agents", "skills", "silent-global", "SKILL.md"),
+      "---\nname: silent-global\ndescription: Hidden from slash popup\n---\nApply silent global steps.",
+    );
+    writeSkillFile(
+      path.join(tmpHome, ".agents", "skills", "visible-global", "SKILL.md"),
+      "---\nname: visible-global\ndescription: Shown in slash popup\n---\nApply visible global steps.",
+    );
+
+    const sfClient = createMockSfClient({
+      treeByPath: {
+        "proj/.agents": {
+          entries: [{ path: "skills/shared-proj/SKILL.md", name: "SKILL.md", type: "file" }],
+        },
+      },
+      filesByPath: {
+        "proj/.agents/skills/shared-proj/SKILL.md":
+          "---\nname: shared-proj\ndescription: Project skill\n---\nProject skill body.",
+      },
+    });
+
+    const stored = makeBaseConfig({
+      skillPrefs: {
+        "global:silent-global": { enabled: true, loadMode: "on-demand", showInSlash: false },
+        "global:visible-global": { enabled: true, loadMode: "on-demand", showInSlash: true },
+        "project:p-hidden:shared-proj": {
+          enabled: true,
+          loadMode: "on-demand",
+          showInSlash: false,
+        },
+        "project:p-shown:shared-proj": {
+          enabled: true,
+          loadMode: "on-demand",
+          showInSlash: true,
+        },
+      },
+    });
+
+    // Global discovery reflects showInSlash flags
+    const globalDisc = await discoverExtensions(undefined, stored, { sfClient });
+    const silentDisc = globalDisc.skills.find((s) => s.name === "silent-global");
+    const visibleDisc = globalDisc.skills.find((s) => s.name === "visible-global");
+    assert.equal(silentDisc?.enabled, true);
+    assert.equal(silentDisc?.showInSlash, false);
+    assert.equal(visibleDisc?.enabled, true);
+    assert.equal(visibleDisc?.showInSlash, true);
+
+    // Slash commands omit silent-global but keep visible-global and built-in items
+    const globalSlash = await listSlashCommands(undefined, stored, { sfClient });
+    assert.deepEqual(
+      globalSlash.commands.filter((c) => c.source !== "builtin").map((c) => c.command),
+      ["/visible-global"],
+    );
+
+    // Plain prompt still indexes silent-global on-demand
+    const plainRes = await resolveTurnExtensions({
+      prompt: "Help me review this page",
+      stored,
+      sfClient,
+    });
+    assert.ok(plainRes.indexedSkills.includes("silent-global"));
+    assert.ok(plainRes.indexedSkills.includes("visible-global"));
+    assert.match(
+      plainRes.systemPromptAddition,
+      /- silent-global \(.*\/\.agents\/skills\/silent-global\/SKILL\.md\) — Hidden from slash popup/,
+    );
+
+    // Manual /silent-global invocation still activates the full skill body
+    const manualRes = await resolveTurnExtensions({
+      prompt: "/silent-global audit layout",
+      stored,
+      sfClient,
+    });
+    assert.deepEqual(manualRes.activatedSkills, ["silent-global"]);
+    assert.match(manualRes.turnPromptPrefix, /Apply silent global steps\./);
+
+    // Project-scoped showInSlash isolates per projectId
+    const hiddenProjSlash = await listSlashCommands(
+      { kind: "remote", nodeId: "n1", projectPath: "proj", projectId: "p-hidden" },
+      stored,
+      { sfClient },
+    );
+    assert.deepEqual(
+      hiddenProjSlash.commands.filter((c) => c.source !== "builtin").map((c) => c.command),
+      ["/visible-global"],
+    );
+
+    const shownProjSlash = await listSlashCommands(
+      { kind: "remote", nodeId: "n1", projectPath: "proj", projectId: "p-shown" },
+      stored,
+      { sfClient },
+    );
+    assert.deepEqual(
+      shownProjSlash.commands.filter((c) => c.source !== "builtin").map((c) => c.command),
+      ["/shared-proj", "/visible-global"],
+    );
+  });
+});
+
 test("resolveTurnExtensions injects compact workspace index on plain prompts, full skill in turnPromptPrefix on /skill, never makes skills always-on, and supports MCP", async () => {
   await withTempHome(async (tmpHome) => {
     writeSkillFile(

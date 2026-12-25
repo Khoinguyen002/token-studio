@@ -572,10 +572,12 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
     const prev = findScopedPrefByKey(stored.skillPrefs, prefKey, skillName) ?? {
       enabled: true,
       loadMode: "on-demand" as const,
+      showInSlash: true,
     };
     const nextPref = {
       enabled: parsed.data.enabled ?? prev.enabled,
       loadMode: "on-demand" as const,
+      showInSlash: parsed.data.showInSlash ?? prev.showInSlash ?? true,
     };
     const nextPrefs = upsertScopedPref(stored.skillPrefs, prefKey, nextPref);
     saveStoredConfig({ skillPrefs: nextPrefs });

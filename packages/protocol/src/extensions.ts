@@ -20,6 +20,8 @@ export const ExtensionNameSchema = z
 export const SkillPreferenceSchema = z.object({
   enabled: z.boolean().default(true),
   loadMode: ExtensionLoadModeSchema.optional().default("on-demand"),
+  /** Whether the skill appears in `/` slash-command autocomplete suggestions (default true). When false, the skill stays enabled on-demand in the background and can still be invoked manually via `/<name>`. */
+  showInSlash: z.boolean().optional().default(true),
 });
 export type SkillPreference = z.infer<typeof SkillPreferenceSchema>;
 
@@ -31,6 +33,7 @@ export interface DiscoveredSkill {
   dirPath: string;
   enabled: boolean;
   loadMode: ExtensionLoadMode;
+  showInSlash: boolean;
   aliases?: string[];
   nodeId?: string;
   builtin?: boolean;
@@ -244,6 +247,7 @@ export interface SlashCommandItem {
 
 export const UpdateSkillPrefBodySchema = z.object({
   enabled: z.boolean().optional(),
+  showInSlash: z.boolean().optional(),
   loadMode: ExtensionLoadModeSchema.optional(),
   scope: ExtensionScopeSchema.optional(),
   projectId: z.string().trim().min(1).optional(),

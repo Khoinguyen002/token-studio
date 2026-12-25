@@ -15,6 +15,7 @@ import {
   ChevronRight,
   Code2,
   Eye,
+  EyeOff,
   KeyRound,
   ListChecks,
   Loader2,
@@ -76,6 +77,7 @@ export function SkillsSettingsTab({
   onToast,
 }: SkillsSettingsTabProps) {
   const [busyName, setBusyName] = useState<string | null>(null);
+  const [busyAllSlash, setBusyAllSlash] = useState(false);
   const [form, setForm] = useState<SkillFormState | null>(null);
   const [savingForm, setSavingForm] = useState(false);
   const [loadingEditName, setLoadingEditName] = useState<string | null>(null);
@@ -100,6 +102,11 @@ export function SkillsSettingsTab({
     [isProject, skills],
   );
   const visibleCount = isProject ? customSkills.length : skills.length;
+  const slashVisibleCount = useMemo(
+    () => customSkills.filter((s) => s.showInSlash !== false).length,
+    [customSkills],
+  );
+  const anyShownInSlash = slashVisibleCount > 0;
 
   const handleOpenView = async (skill: DiscoveredSkill) => {
     setLoadingViewName(skill.name);
@@ -121,7 +128,7 @@ export function SkillsSettingsTab({
 
   const patchSkill = async (
     skill: DiscoveredSkill,
-    patch: { enabled?: boolean },
+    patch: { enabled?: boolean; showInSlash?: boolean },
   ) => {
     setBusyName(skill.name);
     try {
@@ -135,6 +142,34 @@ export function SkillsSettingsTab({
       onToast(err instanceof Error ? err.message : "Failed to update skill", "error");
     } finally {
       setBusyName(null);
+    }
+  };
+
+  const handleToggleAllSlash = async (nextShow: boolean) => {
+    const targets = customSkills.filter((s) => (s.showInSlash !== false) !== nextShow);
+    if (targets.length === 0) return;
+    setBusyAllSlash(true);
+    try {
+      await Promise.all(
+        targets.map((skill) =>
+          api.updateSkillPref(skill.name, {
+            showInSlash: nextShow,
+            scope,
+            ...(isProject && projectId ? { projectId } : {}),
+          }),
+        ),
+      );
+      await onUpdated();
+      onToast(
+        nextShow
+          ? `Đã hiện ${targets.length} skill trong gợi ý /.`
+          : `Đã chuyển ${targets.length} skill sang chạy ngầm (ẩn khỏi gợi ý /).`,
+        "info",
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Không cập nhật được gợi ý /", "error");
+    } finally {
+      setBusyAllSlash(false);
     }
   };
 
@@ -225,19 +260,49 @@ export function SkillsSettingsTab({
               Tự động quét <code className="font-mono text-zinc-300">.agents/skills/*/SKILL.md</code>{" "}
               (và <code className="font-mono text-zinc-300">.agents/skills/*.md</code>,{" "}
               <code className="font-mono text-zinc-300">.agents/*/SKILL.md</code>) của project này. Skills luôn chạy{" "}
-              <strong className="text-zinc-200 font-medium">On-demand</strong> — liệt kê tên + mô tả ngắn trong system prompt để agent tự đọc khi cần, hoặc gọi bằng{" "}
-              <code className="font-mono text-amber-200/90">/tên-skill</code>. Bật/tắt được lưu riêng cho từng project.
+              <strong className="text-zinc-200 font-medium">On-demand</strong> — chuyển sang{" "}
+              <strong className="text-zinc-200 font-medium">Ngầm</strong> để ẩn khỏi menu gợi ý{" "}
+              <code className="font-mono text-amber-200/90">/</code> mà vẫn index cho agent và gọi tay được bằng{" "}
+              <code className="font-mono text-amber-200/90">/tên-skill</code>. Bật/tắt và gợi ý lưu riêng theo từng project.
             </p>
           ) : (
             <p className="text-[11px] text-zinc-400 leading-relaxed">
               Quản lý skill trong <code className="font-mono text-zinc-300">~/.agents/skills/*/SKILL.md</code>{" "}
               (dùng chung cho mọi cuộc hội thoại). Skills luôn chạy{" "}
-              <strong className="text-zinc-200 font-medium">On-demand</strong> — liệt kê tên + mô tả ngắn trong system prompt hoặc gọi trực tiếp bằng{" "}
+              <strong className="text-zinc-200 font-medium">On-demand</strong> — chuyển sang{" "}
+              <strong className="text-zinc-200 font-medium">Ngầm</strong> để ẩn khỏi menu gợi ý{" "}
+              <code className="font-mono text-amber-200/90">/</code> mà vẫn index cho agent và gọi tay được bằng{" "}
               <code className="font-mono text-amber-200/90">/tên-skill</code>.
             </p>
           )}
         </div>
         <div className="flex items-center gap-2 shrink-0">
+          {customSkills.length > 0 && (
+            <button
+              type="button"
+              disabled={loading || busyAllSlash || busyName !== null}
+              onClick={() => void handleToggleAllSlash(!anyShownInSlash)}
+              title={
+                anyShownInSlash
+                  ? "Ẩn tất cả custom skill khỏi menu gợi ý / (vẫn chạy ngầm on-demand)"
+                  : "Hiện lại tất cả custom skill trong menu gợi ý /"
+              }
+              className={`px-2.5 py-1.5 rounded-lg border border-white/[0.08] text-[11px] text-zinc-300 hover:text-zinc-100 hover:bg-agy-elevated flex items-center gap-1.5 shrink-0 transition-colors disabled:opacity-40 ${
+                embedded ? "bg-agy-canvas/80" : "bg-agy-surface"
+              }`}
+            >
+              {busyAllSlash ? (
+                <Loader2 className="w-3 h-3 animate-spin" />
+              ) : anyShownInSlash ? (
+                <EyeOff className="w-3 h-3 text-zinc-400" />
+              ) : (
+                <Eye className="w-3 h-3 text-amber-300" />
+              )}
+              <span>
+                {anyShownInSlash ? "Ẩn khỏi /" : "Hiện trong /"} ({slashVisibleCount}/{customSkills.length})
+              </span>
+            </button>
+          )}
           <button
             type="button"
             disabled={loading}
@@ -423,8 +488,9 @@ export function SkillsSettingsTab({
       ) : (
         <div className="space-y-2">
           {customSkills.map((skill) => {
-            const busy = busyName === skill.name || loadingEditName === skill.name;
+            const busy = busyAllSlash || busyName === skill.name || loadingEditName === skill.name;
             const confirmingDelete = confirmDeleteName === skill.name;
+            const shownInSlash = skill.showInSlash !== false;
             return (
               <div
                 key={skill.name}
@@ -442,9 +508,21 @@ export function SkillsSettingsTab({
                   <div className="min-w-0 flex-1 space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-xs font-semibold text-zinc-100">{skill.name}</span>
-                      <code className="text-[11px] font-mono px-1.5 py-px rounded bg-white/[0.05] border border-amber-200/[0.14] text-amber-100/85">
+                      <code
+                        className={`text-[11px] font-mono px-1.5 py-px rounded border ${
+                          skill.enabled && !shownInSlash
+                            ? "bg-white/[0.02] border-white/[0.07] text-zinc-500"
+                            : "bg-white/[0.05] border-amber-200/[0.14] text-amber-100/85"
+                        }`}
+                      >
                         /{skill.name}
                       </code>
+                      {skill.enabled && !shownInSlash && (
+                        <span className="inline-flex items-center gap-1 text-[10px] font-mono font-medium px-1.5 py-px rounded-full bg-zinc-700 text-zinc-100">
+                          <EyeOff className="w-2.5 h-2.5" />
+                          <span>Chạy ngầm</span>
+                        </span>
+                      )}
                     </div>
                     {skill.description && (
                       <p className="text-[11.5px] text-zinc-400 leading-relaxed line-clamp-2">
@@ -504,6 +582,40 @@ export function SkillsSettingsTab({
                         </button>
                       </div>
                     )}
+
+                    {/* Slash suggestion visibility pill */}
+                    <div className="inline-flex items-center p-0.5 rounded-lg bg-agy-sidebar border border-white/[0.07] text-[10.5px]">
+                      <button
+                        type="button"
+                        disabled={busy || !skill.enabled}
+                        onClick={() => {
+                          if (!shownInSlash) void patchSkill(skill, { showInSlash: true });
+                        }}
+                        title="Hiện trong menu gợi ý khi gõ /"
+                        className={`px-2 py-0.5 rounded-md transition-colors disabled:opacity-40 ${
+                          shownInSlash
+                            ? "bg-agy-elevated text-amber-200 font-medium"
+                            : "text-zinc-500 hover:text-zinc-300"
+                        }`}
+                      >
+                        Gợi ý /
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy || !skill.enabled}
+                        onClick={() => {
+                          if (shownInSlash) void patchSkill(skill, { showInSlash: false });
+                        }}
+                        title="Ẩn khỏi menu gợi ý / — vẫn index ngầm on-demand và gọi tay được bằng /tên-skill"
+                        className={`px-2 py-0.5 rounded-md transition-colors disabled:opacity-40 ${
+                          !shownInSlash
+                            ? "bg-agy-elevated text-zinc-100 font-medium"
+                            : "text-zinc-500 hover:text-zinc-300"
+                        }`}
+                      >
+                        Ngầm
+                      </button>
+                    </div>
 
                     {/* Enable switch */}
                     <button
