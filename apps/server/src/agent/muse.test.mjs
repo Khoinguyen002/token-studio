@@ -26,7 +26,7 @@ import {
   stripBlockedGitDiffSections,
 } from "../../dist/agent/muse-guard.js";
 import { appendTurnWidgetBlock, StudioEventSchema } from "@studio/protocol";
-import { sanitizeMuseWidget, MUSE_READ_ONLY_TOOL_NAMES, MUSE_SKILL_TOOL_NAMES, MUSE_SUBAGENT_TOOL_NAMES, MUSE_TOOL_NAMES, MuseService, PythonMuseWorkerTransport } from "../../dist/agent/muse.js";
+import { sanitizeMuseWidget, MUSE_READ_ONLY_TOOL_NAMES, MUSE_SKILL_TOOL_NAMES, MUSE_SUBAGENT_TOOL_NAMES, MUSE_TOOL_NAMES, MuseService, MuseTitleTagExtractor, PythonMuseWorkerTransport } from "../../dist/agent/muse.js";
 import {
   buildMuseSandboxDockerCommand,
   formatMuseSandboxOutput,
@@ -2768,5 +2768,132 @@ test("muse-mcp: node_pull_attachment pulls binary files <=10MB in plan mode and 
     assert.match(sandboxPrompt, /node_pull_attachment/);
   } finally {
     rmSync(attachRoot, { recursive: true, force: true });
+  }
+});
+
+test("muse-title: MuseTitleTagExtractor strips tag across arbitrary splits, multi-bubble, rejects secrets/sentences, zero-loss on normal text", async () => {
+  // 1. Char-by-char split on first line
+  const ex1 = new MuseTitleTagExtractor();
+  const sample1 = "[[STUDIO_TITLE: Audit giao diện app VPN]]\n\nTao kiểm tra repo ngay.";
+  let text1 = "";
+  const titles1 = [];
+  for (const ch of sample1) {
+    const r = ex1.push(ch);
+    text1 += r.text;
+    if (r.title) titles1.push(r.title);
+  }
+  const f1 = ex1.finish();
+  text1 += f1.text;
+  if (f1.title) titles1.push(f1.title);
+  assert.deepEqual(titles1, ["Audit giao diện app VPN"]);
+  assert.equal(ex1.getTitle(), "Audit giao diện app VPN");
+  assert.equal(text1, "Tao kiểm tra repo ngay.");
+
+  // 2. Leading blank lines before tag + indentation preserved on first content line
+  const ex2 = new MuseTitleTagExtractor();
+  const p2 = ex2.push("\n [[STUDIO_TITLE: fix bug]]\n  const x = 1;");
+  const f2 = ex2.finish();
+  assert.equal(p2.title, "Fix bug");
+  assert.equal(p2.text + f2.text, "  const x = 1;");
+
+  // 3. Multi-bubble: extracts ONLY first title, strips BOTH tags cleanly
+  const ex3 = new MuseTitleTagExtractor();
+  const b1 = ex3.push("Đang check repo...");
+  const b2 = ex3.push("\n\n[[STUDIO_TITLE: Audit UI app]]\nXong rồi.");
+  const b3 = ex3.push("\n\n[[STUDIO_TITLE: Second ignored]]\nThêm nữa.");
+  const f3 = ex3.finish();
+  assert.equal(b1.title, undefined);
+  assert.equal(b2.title, "Audit UI app");
+  assert.equal(b3.title, undefined);
+  assert.equal(ex3.getTitle(), "Audit UI app");
+  assert.equal(b1.text + b2.text + b3.text + f3.text, "Đang check repo...\n\nXong rồi.\n\nThêm nữa.");
+
+  // 4. Normal text with brackets without any tag -> 100% lossless, no title
+  const ex4 = new MuseTitleTagExtractor();
+  const n1 = ex4.push("[link](url) và arr[0] [");
+  const n2 = ex4.push("x]");
+  const f4 = ex4.finish();
+  assert.equal(ex4.getTitle(), null);
+  assert.equal(n1.text + n2.text + f4.text, "[link](url) và arr[0] [x]");
+
+  // 5. Malformed/unclosed tag -> fails open cleanly, no hang, no title
+  const ex5 = new MuseTitleTagExtractor();
+  const m1 = ex5.push("[[STUDIO_TITLE: forgot close\nHello");
+  const f5 = ex5.finish();
+  assert.equal(ex5.getTitle(), null);
+  assert.equal(m1.text + f5.text, "[[STUDIO_TITLE: forgot close\nHello");
+
+  // 6. Overlong sentence inside tag (>10 words / >60 chars) -> tag stripped, title rejected
+  const ex6 = new MuseTitleTagExtractor();
+  const longTitle = "Đây là một câu trả lời rất dài vượt quá mười từ và sáu mươi ký tự nên phải bị từ chối";
+  const o1 = ex6.push(`[[STUDIO_TITLE: ${longTitle}]]\nNội dung chính.`);
+  const f6 = ex6.finish();
+  assert.equal(ex6.getTitle(), null);
+  assert.equal(o1.title, undefined);
+  assert.equal(o1.text + f6.text, "Nội dung chính.");
+
+  // 7. Secret inside tag via full runTurn (StreamingRedactor runs before MuseTitleTagExtractor)
+  const { events, setTurnHook, runTurn } = createTestHarness();
+  const titlesSeen = [];
+  setTurnHook(async (_req, cb) => {
+    cb.onDelta?.("[[STUDIO_TITLE: key sk-proj-12345");
+    cb.onDelta?.("67890abcdefghij]]\nOk.");
+    return { threadId: "t-secret-title", text: "" };
+  });
+  await runTurn({
+    requestSessionTitle: true,
+    onSessionTitle: (t) => titlesSeen.push(t),
+  });
+  const secretVisible = events.filter((e) => e.type === "text_delta").map((e) => e.delta).join("");
+  assert.equal(secretVisible, "Ok.");
+  assert.deepEqual(titlesSeen, []);
+});
+
+test("muse-title: runTurn injects Turn #1 tag instruction, strips tag from text_delta, calls onSessionTitle, and skips on Turn #2 / subagent", async () => {
+  const { events, setTurnHook, runTurn } = createTestHarness();
+  const prompts = [];
+  const titlesSeen = [];
+
+  setTurnHook(async (req, cb) => {
+    prompts.push(req.prompt);
+    cb.onDelta?.("[[STUDIO_TITLE: ");
+    cb.onDelta?.("audit giao diện app]]\n\n");
+    cb.onDelta?.("Tao bắt đầu đọc source.");
+    return { threadId: "t-title-1", text: "" };
+  });
+  await runTurn({
+    requestSessionTitle: true,
+    onSessionTitle: (t) => titlesSeen.push(t),
+  });
+  assert.match(prompts[0], /\[\[STUDIO_TITLE:/);
+  assert.deepEqual(titlesSeen, ["Audit giao diện app"]);
+  assert.equal(
+    events.filter((e) => e.type === "text_delta").map((e) => e.delta).join(""),
+    "Tao bắt đầu đọc source.",
+  );
+
+  // Turn #2 (requestSessionTitle: false) and subagent leave literal tag untouched and inject no instruction
+  for (const overrides of [
+    { requestSessionTitle: false },
+    { requestSessionTitle: true, isSubagent: true },
+  ]) {
+    const h = createTestHarness();
+    let seenPrompt = "";
+    const seenTitles = [];
+    h.setTurnHook(async (req, cb) => {
+      seenPrompt = req.prompt;
+      cb.onDelta?.("[[STUDIO_TITLE: literal]]\nHello");
+      return { threadId: "t-title-skip", text: "" };
+    });
+    await h.runTurn({
+      ...overrides,
+      onSessionTitle: (t) => seenTitles.push(t),
+    });
+    assert.doesNotMatch(seenPrompt, /\[\[STUDIO_TITLE:/);
+    assert.deepEqual(seenTitles, []);
+    assert.equal(
+      h.events.filter((e) => e.type === "text_delta").map((e) => e.delta).join(""),
+      "[[STUDIO_TITLE: literal]]\nHello",
+    );
   }
 });

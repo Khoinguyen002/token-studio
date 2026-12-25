@@ -495,3 +495,139 @@ test("Queued Muse turn emits Muse provider label and 1-slot concurrency limit (n
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("Muse Turn #1 updates auto-title via inline onSessionTitle, preserves manual rename, and skips Turn #2", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "studio-muse-title-"));
+  const db = openStudioDatabase(path.join(tmpRoot, "studio.db"));
+  const repo = new StudioRepository(db);
+  const registry = new AdapterRegistry({
+    maxConcurrentAgents: 3,
+    providerConcurrencyLimits: { codex: 3, "codex-openai": 3, "agy-acp": 3, "claude-code": 3 },
+    opencode: { getServerUrl: () => "http://127.0.0.1:4096" },
+    acp: { getCommand: () => ({ command: "qwen", args: ["--acp"] }) },
+  });
+  const sessionManager = new AgentSessionManager(registry, repo);
+  const seenInputs = [];
+  let onRunTurnHook = null;
+  const mockMuse = {
+    resolveAccountIdStrict: (id) => id || "default",
+    isConfigured: () => true,
+    isBusy: () => false,
+    slotStats: () => ({ active: 0, queued: 0, max: 1 }),
+    runTurn: async (input) => {
+      seenInputs.push({
+        sessionId: input.sessionId,
+        requestSessionTitle: input.requestSessionTitle,
+        hasCallback: typeof input.onSessionTitle === "function",
+      });
+      input.onSlotAcquired?.();
+      if (onRunTurnHook) await onRunTurnHook(input);
+      input.emit({ type: "text_delta", delta: "ok" });
+      return { threadId: `t-muse-${input.sessionId}` };
+    },
+  };
+  sessionManager.setTaskServices({
+    sfClient: {
+      fsRequest: async () => ({ id: "1", ok: false, error: "not found" }),
+      getNode: async () => null,
+    },
+    museService: mockMuse,
+  });
+
+  const runAndWait = async (sessionId, prompt) => {
+    const events = [];
+    let resolveDone;
+    const donePromise = new Promise((resolve) => {
+      resolveDone = resolve;
+    });
+    const unsubscribe = sessionManager.subscribe((event) => {
+      events.push(event);
+      if (event.type === "turn_done" && event.sessionId === sessionId) {
+        resolveDone();
+      }
+    });
+    try {
+      await sessionManager.runTurn({
+        sessionId,
+        prompt,
+        adapterId: "muse",
+        accountId: "default",
+        model: "Muse Web",
+        permissionMode: "plan",
+        apiKey: "",
+      });
+      await Promise.race([
+        donePromise,
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error("Timed out waiting for turn_done")), 2000),
+        ),
+      ]);
+    } finally {
+      unsubscribe();
+    }
+    return events;
+  };
+
+  try {
+    const project = repo.createProject({ name: "demo", path: "demo", nodeId: "node-1" });
+    const session = repo.createSession({
+      kind: "project",
+      projectId: project.id,
+      workDir: tmpRoot,
+      isScratch: true,
+      nodeId: "node-1",
+      title: "New Chat",
+      adapterId: "muse",
+      accountId: "default",
+      model: "Muse Web",
+      permissionMode: "plan",
+    });
+
+    // Turn #1 sets auto-title from inline callback and broadcasts session_updated
+    onRunTurnHook = (input) => {
+      input.onSessionTitle?.("Audit giao diện app VPN");
+    };
+    const events1 = await runAndWait(session.id, "dùng các skill UI để audit giao diện app VPN");
+    assert.equal(seenInputs[0].requestSessionTitle, true);
+    assert.equal(seenInputs[0].hasCallback, true);
+    assert.equal(repo.getSession(session.id).title, "Audit giao diện app VPN");
+    assert.ok(
+      events1.some(
+        (e) =>
+          e.type === "session_updated" &&
+          e.sessionId === session.id &&
+          e.title === "Audit giao diện app VPN",
+      ),
+    );
+
+    // Turn #2 skips inline title request completely
+    onRunTurnHook = null;
+    await runAndWait(session.id, "làm tiếp đi");
+    assert.equal(seenInputs[1].requestSessionTitle, false);
+    assert.equal(seenInputs[1].hasCallback, false);
+
+    // Second session: manual rename & lock mid-turn wins over inline title callback
+    const session2 = repo.createSession({
+      kind: "project",
+      projectId: project.id,
+      workDir: tmpRoot,
+      isScratch: true,
+      nodeId: "node-1",
+      title: "New Chat",
+      adapterId: "muse",
+      accountId: "default",
+      model: "Muse Web",
+      permissionMode: "plan",
+    });
+    onRunTurnHook = (input) => {
+      repo.updateSession(session2.id, { title: "Custom Name", titleLocked: true });
+      input.onSessionTitle?.("Should Not Overwrite");
+    };
+    await runAndWait(session2.id, "audit app thứ hai");
+    assert.equal(seenInputs[2].requestSessionTitle, true);
+    assert.equal(repo.getSession(session2.id).title, "Custom Name");
+  } finally {
+    closeStudioDatabase(db);
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

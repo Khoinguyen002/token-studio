@@ -2630,6 +2630,7 @@ export class AgentSessionManager {
     let codexTitlePlaceholder: string | undefined;
     let claudeTitlePlaceholder: string | undefined;
     let openAiCompatTitlePlaceholder: string | undefined;
+    let museTitlePlaceholder: string | undefined;
     if (trigger === "user" && storedTurn.seq === 1 && titleIsAuto && session.sessionType !== "sub") {
       const autoTitle = truncatedPrompt || session.title;
       this.repo.updateSession(session.id, { title: autoTitle, lastMessageAt: startedAt });
@@ -2667,6 +2668,8 @@ export class AgentSessionManager {
         this.taskServices?.claudeCodeService?.isConfigured(resolvedAccountId)
       ) {
         claudeTitlePlaceholder = autoTitle;
+      } else if (params.adapterId === "muse") {
+        museTitlePlaceholder = autoTitle;
       }
     } else {
       this.broadcast({
@@ -3387,6 +3390,41 @@ export class AgentSessionManager {
             sandboxExec: isMuseSandbox,
             isSubagent: session.sessionType === "sub",
             redactPromptInsteadOfThrow: trigger === "subagent",
+            requestSessionTitle: Boolean(museTitlePlaceholder),
+            onSessionTitle: museTitlePlaceholder
+              ? (rawTitle: string) => {
+                  const title = rawTitle.replace(/\s+/g, " ").trim().slice(0, 80);
+                  if (!title || this.shuttingDown || this.deletingSessions.has(session.id)) return;
+                  try {
+                    const current = this.repo.getSession(session.id);
+                    if (
+                      !current ||
+                      current.archived ||
+                      current.titleLocked ||
+                      current.title !== museTitlePlaceholder
+                    ) {
+                      return;
+                    }
+                    const now = Date.now();
+                    this.repo.updateSession(session.id, { title });
+                    this.broadcast({
+                      type: "session_updated",
+                      sessionId: session.id,
+                      title,
+                      updatedAt: now,
+                      lastMessageAt: current.lastMessageAt,
+                    });
+                    this.obs?.bus.info(
+                      "agent",
+                      "session.title_generated",
+                      `Auto-title via muse inline tag: ${title}`,
+                      { sessionId: session.id, data: { adapterId: "muse", titleChars: title.length } },
+                    );
+                  } catch {
+                    // ignore if session removed concurrently
+                  }
+                }
+              : undefined,
             onSlotAcquired: () => {
               if (rt.status !== "running") {
                 rt.statusNote = undefined;

@@ -82,6 +82,7 @@ import {
   resolveMuseSandboxImage,
   validateMuseSandboxArgs,
 } from "./muse-sandbox.js";
+import { isLabelLikeTitle, sanitizeSessionTitle } from "./title.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PYTHON_BIN = "/home/admin/tools/muse-venv/bin/python";
@@ -681,6 +682,172 @@ function fingerprintToken(token: string): string {
 function truncateTraceOutput(text: string): string {
   if (text.length <= MAX_TRACE_OUTPUT_CHARS) return text;
   return `${text.slice(0, MAX_TRACE_OUTPUT_CHARS)}\n...[truncated ${text.length - MAX_TRACE_OUTPUT_CHARS} chars]`;
+}
+
+const MUSE_TITLE_TAG_PREFIX = "[[STUDIO_TITLE:";
+const MUSE_TITLE_TAG_PREFIX_UPPER = MUSE_TITLE_TAG_PREFIX.toUpperCase();
+const MUSE_TITLE_TAG_RE = /\[\[\s*STUDIO_TITLE\s*:\s*((?:\[[^\[\]\r\n]*\]|[^\[\]\r\n]){1,120}?)\s*\]\]/i;
+const MUSE_TITLE_OPEN_RE = /\[\[\s*STUDIO_TITLE\s*:/i;
+const MAX_MUSE_TITLE_TAG_BUFFER_CHARS = 160;
+const MAX_MUSE_TITLE_LEADING_WS_CHARS = 16;
+
+function trailingTitlePrefixLength(s: string): number {
+  const maxLen = Math.min(MUSE_TITLE_TAG_PREFIX.length - 1, s.length);
+  if (maxLen <= 0) return 0;
+  const tailUpper = s.slice(-maxLen).toUpperCase();
+  for (let len = maxLen; len >= 1; len -= 1) {
+    if (MUSE_TITLE_TAG_PREFIX_UPPER.startsWith(tailUpper.slice(-len))) {
+      return len;
+    }
+  }
+  return 0;
+}
+
+export class MuseTitleTagExtractor {
+  private pending = "";
+  private extractedTitle: string | null = null;
+  private sawEmittedText = false;
+  private stripPostTagNewlines = false;
+  private stripMultiplePostTagLines = false;
+
+  getTitle(): string | null {
+    return this.extractedTitle;
+  }
+
+  push(chunk: string): { text: string; title?: string } {
+    if (!chunk) return { text: "" };
+    this.pending += chunk;
+    const out: string[] = [];
+    let newlyFoundTitle: string | undefined;
+
+    const emit = (s: string) => {
+      if (!s) return;
+      out.push(s);
+      this.sawEmittedText = true;
+    };
+
+    while (this.pending.length > 0) {
+      if (this.stripPostTagNewlines) {
+        if (this.stripMultiplePostTagLines) {
+          while (/^[ \t]*\r?\n/.test(this.pending)) {
+            this.pending = this.pending.replace(/^[ \t]*\r?\n/, "");
+          }
+          if (
+            /^[ \t]*\r?$/.test(this.pending) &&
+            this.pending.length <= MAX_MUSE_TITLE_LEADING_WS_CHARS
+          ) {
+            break;
+          }
+          this.stripPostTagNewlines = false;
+          this.stripMultiplePostTagLines = false;
+        } else {
+          const mNl = /^[ \t]*\r?\n/.exec(this.pending);
+          if (mNl) {
+            this.pending = this.pending.slice(mNl[0].length);
+            this.stripPostTagNewlines = false;
+          } else if (
+            /^[ \t]*\r?$/.test(this.pending) &&
+            this.pending.length <= MAX_MUSE_TITLE_LEADING_WS_CHARS
+          ) {
+            break;
+          } else {
+            this.stripPostTagNewlines = false;
+          }
+        }
+        if (this.pending.length === 0) break;
+      }
+
+      if (
+        !this.sawEmittedText &&
+        !this.extractedTitle &&
+        /^[ \t\r\n]+$/.test(this.pending) &&
+        this.pending.length <= MAX_MUSE_TITLE_LEADING_WS_CHARS
+      ) {
+        break;
+      }
+
+      const completeMatch = MUSE_TITLE_TAG_RE.exec(this.pending);
+      if (completeMatch && completeMatch.index !== undefined) {
+        const before = this.pending.slice(0, completeMatch.index);
+        if (this.sawEmittedText || before.trim().length > 0) {
+          emit(before);
+        }
+        const rawInner = completeMatch[1] ?? "";
+        if (!this.extractedTitle) {
+          const candidate = sanitizeSessionTitle(rawInner);
+          if (
+            candidate &&
+            isLabelLikeTitle(rawInner) &&
+            !containsRedactedMarker(candidate)
+          ) {
+            this.extractedTitle = candidate;
+            newlyFoundTitle = candidate;
+          }
+        }
+        this.pending = this.pending.slice(completeMatch.index + completeMatch[0].length);
+        this.stripPostTagNewlines = true;
+        this.stripMultiplePostTagLines = !this.sawEmittedText;
+        continue;
+      }
+
+      const openMatch = MUSE_TITLE_OPEN_RE.exec(this.pending);
+      if (openMatch && openMatch.index !== undefined) {
+        const openIdx = openMatch.index;
+        const afterOpen = this.pending.slice(openIdx);
+        const hasNewlineAfterOpen = /[\r\n]/.test(afterOpen);
+        if (!hasNewlineAfterOpen && afterOpen.length <= MAX_MUSE_TITLE_TAG_BUFFER_CHARS) {
+          const before = this.pending.slice(0, openIdx);
+          if (this.sawEmittedText || before.trim().length > 0) {
+            emit(before);
+            this.pending = afterOpen;
+          }
+          break;
+        }
+        emit(this.pending.slice(0, openIdx + 1));
+        this.pending = this.pending.slice(openIdx + 1);
+        continue;
+      }
+
+      const holdLen = trailingTitlePrefixLength(this.pending);
+      if (holdLen > 0) {
+        const safePrefix = this.pending.slice(0, this.pending.length - holdLen);
+        if (safePrefix) {
+          if (
+            this.sawEmittedText ||
+            safePrefix.trim().length > 0 ||
+            this.pending.length > MAX_MUSE_TITLE_LEADING_WS_CHARS + MUSE_TITLE_TAG_PREFIX.length
+          ) {
+            emit(safePrefix);
+            this.pending = this.pending.slice(this.pending.length - holdLen);
+          }
+        }
+        break;
+      }
+
+      emit(this.pending);
+      this.pending = "";
+      break;
+    }
+
+    return newlyFoundTitle
+      ? { text: out.join(""), title: newlyFoundTitle }
+      : { text: out.join("") };
+  }
+
+  finish(): { text: string; title?: string } {
+    if (!this.pending) return { text: "" };
+    const remaining = this.pending;
+    this.pending = "";
+    if (this.stripPostTagNewlines && /^[ \t\r\n]*$/.test(remaining)) {
+      this.stripPostTagNewlines = false;
+      this.stripMultiplePostTagLines = false;
+      return { text: "" };
+    }
+    this.stripPostTagNewlines = false;
+    this.stripMultiplePostTagLines = false;
+    this.sawEmittedText = true;
+    return { text: remaining };
+  }
 }
 
 function parseProxyHost(proxyUrl?: string): string | null {
@@ -1618,6 +1785,8 @@ export interface MuseRunInput {
   sandboxExec?: boolean;
   isSubagent?: boolean;
   redactPromptInsteadOfThrow?: boolean;
+  requestSessionTitle?: boolean;
+  onSessionTitle?: (title: string) => void;
   onSlotAcquired?: () => void;
 }
 
@@ -3315,9 +3484,23 @@ export class MuseService {
           const hasPreambleContext = Boolean(
             sanitizedWorkspaceSkills || sanitizedHandover || sanitizedActivatedSkills,
           );
+          const wantsInlineTitle = Boolean(input.requestSessionTitle && !input.isSubagent);
+          const titleInstruction = wantsInlineTitle
+            ? "Ở lượt đầu tiên này, TRƯỚC mọi nội dung trả lời (ngay dòng đầu tiên của tin nhắn đầu tiên), hãy xuất đúng 1 dòng thô (KHÔNG bọc backtick hay markdown): [[STUDIO_TITLE: <tiêu đề ngắn 2–6 từ, tối đa 50 ký tự, cùng ngôn ngữ với người dùng, mô tả đúng chủ đề hội thoại>]] rồi xuống dòng và trả lời bình thường (K Studio sẽ tự ẩn dòng này khỏi người dùng)."
+            : "";
+          const titleExtractor = wantsInlineTitle ? new MuseTitleTagExtractor() : null;
+          const emitTitleIfSafe = (t?: string) => {
+            if (!t || leaseSignal.aborted) return;
+            try {
+              input.onSessionTitle?.(t);
+            } catch {
+              // ignore title callback failure
+            }
+          };
           const musePrompt = [
             `[K Studio · project: ${projectName} · connector: k-studio · leaseToken: ${leaseToken}${modeTag}]`,
             modeInstruction,
+            ...(titleInstruction ? [titleInstruction] : []),
             "",
             ...(sanitizedWorkspaceSkills ? [sanitizedWorkspaceSkills, ""] : []),
             ...(sanitizedHandover ? [sanitizedHandover, ""] : []),
@@ -3348,15 +3531,28 @@ export class MuseService {
               onDelta: (rawDelta) => {
                 if (leaseSignal.aborted || !rawDelta) return;
                 const safeDelta = redactor.push(rawDelta);
-                if (safeDelta) {
-                  input.emit({
-                    sessionId: input.sessionId,
-                    turnId: input.turnId,
-                    type: "text_delta",
-                    delta: safeDelta,
-                    blockId: input.turnId,
-                  });
+                if (!safeDelta) return;
+                if (titleExtractor) {
+                  const extracted = titleExtractor.push(safeDelta);
+                  emitTitleIfSafe(extracted.title);
+                  if (extracted.text) {
+                    input.emit({
+                      sessionId: input.sessionId,
+                      turnId: input.turnId,
+                      type: "text_delta",
+                      delta: extracted.text,
+                      blockId: input.turnId,
+                    });
+                  }
+                  return;
                 }
+                input.emit({
+                  sessionId: input.sessionId,
+                  turnId: input.turnId,
+                  type: "text_delta",
+                  delta: safeDelta,
+                  blockId: input.turnId,
+                });
               },
               onMedia: (item) => {
                 if (!lease.stageDir) {
@@ -3376,14 +3572,24 @@ export class MuseService {
           if (res.threadId) resolvedThreadId = res.threadId;
 
           const tail = redactor.finish();
-          if (tail && !leaseSignal.aborted) {
-            input.emit({
-              sessionId: input.sessionId,
-              turnId: input.turnId,
-              type: "text_delta",
-              delta: tail,
-              blockId: input.turnId,
-            });
+          if (!leaseSignal.aborted) {
+            let finalText = tail;
+            if (titleExtractor) {
+              const pushed = tail ? titleExtractor.push(tail) : { text: "" };
+              emitTitleIfSafe(pushed.title);
+              const flushed = titleExtractor.finish();
+              emitTitleIfSafe(flushed.title);
+              finalText = pushed.text + flushed.text;
+            }
+            if (finalText) {
+              input.emit({
+                sessionId: input.sessionId,
+                turnId: input.turnId,
+                type: "text_delta",
+                delta: finalText,
+                blockId: input.turnId,
+              });
+            }
           }
           if (stagedMediaMarkdown.length > 0 && !leaseSignal.aborted) {
             input.emit({
