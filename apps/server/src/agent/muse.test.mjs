@@ -2897,3 +2897,371 @@ test("muse-title: runTurn injects Turn #1 tag instruction, strips tag from text_
     );
   }
 });
+
+test("muse-quickwins: node_grep defaults to RE2 regex with literal fallback, skips build/cache dirs while preserving targeted apk glob, and node_edit_batch clarifies atomic failure", async () => {
+  const cleanText = "line one\nline two\n";
+  const secretText = 'const safe = 1;\nconst API_KEY = "real_secret_123456789";\nconst end = 2;\n';
+  const files = new Map([
+    ["demo/src/main.kt", "NEEDLE_OK\n"],
+    ["demo/app/build/gen.kt", "NEEDLE_OK\n"],
+    ["demo/app/build/outputs/apk/release/app-release.apk", "APK"],
+    ["demo/.gradle/cache.txt", "NEEDLE_OK\n"],
+    ["demo/.cxx/a.cpp", "NEEDLE_OK\n"],
+    ["demo/target/debug/a.rs", "NEEDLE_OK\n"],
+    ["demo/__pycache__/a.py", "NEEDLE_OK\n"],
+    ["demo/.venv/a.py", "NEEDLE_OK\n"],
+    ["demo/.idea/a.xml", "NEEDLE_OK\n"],
+    ["demo/clean.txt", cleanText],
+    ["demo/secret.txt", secretText],
+  ]);
+  const grepCalls = [];
+  const customSf = {
+    async fsRequest(_node, req) {
+      if (req.op === "tree") {
+        return {
+          id: "1",
+          ok: true,
+          entries: [...files.keys()].map((p) => ({
+            name: p.split("/").pop(),
+            path: p,
+            type: "file",
+            size: 10,
+            mtime_ms: 1,
+          })),
+        };
+      }
+      if (req.op === "glob") {
+        return { id: "1", ok: true, matches: [...files.keys()] };
+      }
+      if (req.op === "grep") {
+        grepCalls.push({ pattern: req.pattern, regex: req.regex, glob: req.glob });
+        if (req.regex && req.pattern === "foo(bar") {
+          return { id: "1", ok: false, error: "invalid regex: missing closing )" };
+        }
+        return {
+          id: "1",
+          ok: true,
+          grep: [
+            { path: "demo/src/main.kt", line: 1, text: "NEEDLE_OK" },
+            { path: "demo/app/build/gen.kt", line: 1, text: "NEEDLE_OK" },
+            { path: "demo/.gradle/cache.txt", line: 1, text: "NEEDLE_OK" },
+            { path: "demo/.cxx/a.cpp", line: 1, text: "NEEDLE_OK" },
+            { path: "demo/target/debug/a.rs", line: 1, text: "NEEDLE_OK" },
+            { path: "demo/__pycache__/a.py", line: 1, text: "NEEDLE_OK" },
+            { path: "demo/.venv/a.py", line: 1, text: "NEEDLE_OK" },
+            { path: "demo/.idea/a.xml", line: 1, text: "NEEDLE_OK" },
+          ],
+        };
+      }
+      if (req.op === "read") {
+        const val = files.get(req.path);
+        if (val === undefined) return { id: "1", ok: false, error: "ENOENT" };
+        return { id: "1", ok: true, content_b64: Buffer.from(val, "utf8").toString("base64") };
+      }
+      return { id: "1", ok: false, error: "unsupported" };
+    },
+    async getNode() {
+      return { id: "n", os: "linux", platform: "linux/amd64" };
+    },
+  };
+
+  const { mcpCall, runTurn, setTurnHook } = createTestHarness();
+  setTurnHook(async (req) => {
+    const lt = /leaseToken:\s*([a-f0-9]{32})/.exec(req.prompt)[1];
+
+    // 1. node_tree & node_glob skip build/cache dirs, targeted APK glob still passes
+    const treeJson = JSON.parse(
+      (
+        await (
+          await mcpCall({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name: "node_tree", arguments: { leaseToken: lt } },
+          })
+        ).json()
+      ).result.content[0].text,
+    );
+    assert.deepEqual(
+      treeJson.entries.map((e) => e.path).sort(),
+      ["clean.txt", "secret.txt", "src/main.kt"],
+    );
+
+    const globAll = JSON.parse(
+      (
+        await (
+          await mcpCall({
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: { name: "node_glob", arguments: { leaseToken: lt, pattern: "**/*.kt" } },
+          })
+        ).json()
+      ).result.content[0].text,
+    );
+    assert.deepEqual(
+      globAll.matches.sort(),
+      ["clean.txt", "secret.txt", "src/main.kt"],
+    );
+
+    const globApk = JSON.parse(
+      (
+        await (
+          await mcpCall({
+            jsonrpc: "2.0",
+            id: 3,
+            method: "tools/call",
+            params: {
+              name: "node_glob",
+              arguments: { leaseToken: lt, pattern: "app/build/outputs/apk/**/*.apk" },
+            },
+          })
+        ).json()
+      ).result.content[0].text,
+    );
+    assert.ok(
+      globApk.matches.includes("app/build/outputs/apk/release/app-release.apk"),
+      "targeted build apk glob should remain visible",
+    );
+
+    // 2. node_grep defaults to regex:true, skips noisy dirs, falls back to literal when omitted, hints RE2 when explicit
+    const grepOk = JSON.parse(
+      (
+        await (
+          await mcpCall({
+            jsonrpc: "2.0",
+            id: 4,
+            method: "tools/call",
+            params: { name: "node_grep", arguments: { leaseToken: lt, pattern: "NEEDLE_OK" } },
+          })
+        ).json()
+      ).result.content[0].text,
+    );
+    assert.equal(grepCalls[0].regex, true);
+    assert.equal(grepOk.regex, true);
+    assert.deepEqual(
+      grepOk.matches.map((m) => m.path),
+      ["src/main.kt"],
+    );
+
+    const fallbackRes = JSON.parse(
+      (
+        await (
+          await mcpCall({
+            jsonrpc: "2.0",
+            id: 5,
+            method: "tools/call",
+            params: { name: "node_grep", arguments: { leaseToken: lt, pattern: "foo(bar" } },
+          })
+        ).json()
+      ).result.content[0].text,
+    );
+    assert.equal(fallbackRes.regex, false);
+    assert.equal(grepCalls[1].regex, true);
+    assert.equal(grepCalls[2].regex, false);
+
+    const explicitErr = await (
+      await mcpCall({
+        jsonrpc: "2.0",
+        id: 6,
+        method: "tools/call",
+        params: { name: "node_grep", arguments: { leaseToken: lt, pattern: "foo(bar", regex: true } },
+      })
+    ).json();
+    assert.equal(explicitErr.result.isError, true);
+    assert.match(explicitErr.result.content[0].text, /RE2/);
+
+    // 3. node_edit_batch clarifies atomic failure: sha256 on clean file, opaque rev_ on secret file
+    const expectedCleanSha = createHash("sha256").update(cleanText).digest("hex");
+    const cleanFail = await (
+      await mcpCall({
+        jsonrpc: "2.0",
+        id: 7,
+        method: "tools/call",
+        params: {
+          name: "node_edit_batch",
+          arguments: {
+            leaseToken: lt,
+            path: "clean.txt",
+            edits: [
+              { oldString: "line one", newString: "LINE ONE" },
+              { oldString: "does not exist", newString: "nope" },
+            ],
+          },
+        },
+      })
+    ).json();
+    assert.equal(cleanFail.result.isError, true);
+    assert.match(cleanFail.result.content[0].text, /no changes were written/i);
+    assert.ok(cleanFail.result.content[0].text.includes(`current sha256: ${expectedCleanSha}`));
+
+    const rawSecretSha = createHash("sha256").update(secretText).digest("hex");
+    const secretFail = await (
+      await mcpCall({
+        jsonrpc: "2.0",
+        id: 8,
+        method: "tools/call",
+        params: {
+          name: "node_edit_batch",
+          arguments: {
+            leaseToken: lt,
+            path: "secret.txt",
+            edits: [{ oldString: "missing line", newString: "nope" }],
+          },
+        },
+      })
+    ).json();
+    assert.equal(secretFail.result.isError, true);
+    assert.match(secretFail.result.content[0].text, /no changes were written/i);
+    assert.match(secretFail.result.content[0].text, /current revision: rev_[0-9a-f]+/);
+    assert.equal(secretFail.result.content[0].text.includes(rawSecretSha), false);
+
+    return { threadId: "t-qw1", text: "ok" };
+  });
+
+  await runTurn({ sf: customSf, writable: true, autoApproveWrites: true });
+});
+
+test("muse-quickwins: list_subagent_models exposes compact quotaStatus & active cooldownUntil without leaking PII or billing details", async () => {
+  const activeCooldown = Date.now() + 60_000;
+  const expiredCooldown = Date.now() - 60_000;
+  const subagentBridge = {
+    async listValidModels() {
+      return [
+        {
+          adapterId: "codex-openai",
+          label: "Codex (ChatGPT / OpenAI)",
+          available: true,
+          defaultModel: "gpt-5.4",
+          quotaStatus: "exhausted",
+          accounts: [
+            {
+              id: "acct-cx",
+              email: "secret@example.com",
+              isDefault: true,
+              authenticated: true,
+              quotaStatus: "exhausted",
+              quotaRemainingPercent: 0,
+              quotaResetsAt: 1799000000,
+              quota: { planType: "plus", limitUsd: 100, remainingUsd: 0 },
+            },
+          ],
+          models: [{ id: "gpt-5.4", label: "GPT 5.4", thinkingLevels: ["high"] }],
+        },
+        {
+          adapterId: "agy-acp",
+          label: "Antigravity ACP",
+          available: true,
+          defaultModel: "gemini-4-neon",
+          quotaStatus: "ok",
+          accounts: [
+            {
+              id: "acc-cool",
+              label: "cool@example.com",
+              email: "cool@example.com",
+              isDefault: false,
+              authenticated: true,
+              quotaStatus: "exhausted",
+              quotaExhaustedUntil: activeCooldown,
+              quota: { tier: { name: "Google AI Ultra" } },
+            },
+            {
+              id: "acc-ok",
+              label: "Main",
+              email: "main@example.com",
+              isDefault: true,
+              authenticated: true,
+              quotaStatus: "ok",
+              quotaRemainingPercent: 85,
+              quotaExhaustedUntil: expiredCooldown,
+              limitUsd: 50,
+              remainingUsd: 42,
+              planName: "Ultra",
+            },
+          ],
+          models: [{ id: "gemini-4-neon", label: "Gemini Neon", thinkingLevels: ["high"] }],
+        },
+      ];
+    },
+    async spawnSubagent() { return {}; },
+    async sendToSubagent() { return {}; },
+    listSubagents() { return []; },
+    readSubagent() { return {}; },
+    async stopSubagent() { return {}; },
+    async closeSubagent() { return {}; },
+  };
+
+  const { app, mcpCall, runTurn, setTurnHook } = createTestHarness();
+  const service = new MuseService({
+    transport: {
+      isConnected: () => true,
+      async reload() {},
+      async test() { return { ok: true, vmIdPrefix: "aa", latencyMs: 10, error: null }; },
+      async runTurn(req, cb) {
+        cb.onThread?.("t-qw-quota");
+        if (hook) return hook(req, cb);
+        return { threadId: "t-qw-quota", text: "ok" };
+      },
+      close() {},
+    },
+    token: INITIAL_TOKEN,
+    authConfig: { cookie: "hatch_sess=test_cookie_value_123456", proxyUrl: "", nodeId: "n" },
+    allowedHostSet: new Set([HOST]),
+    subagentManager: subagentBridge,
+  });
+  const qApp = new Hono();
+  service.registerApiRoutes(qApp);
+  qApp.all("/muse-mcp", (c) => service.handleMcpRequest(c));
+  const qMcp = (body) =>
+    qApp.request("/muse-mcp", {
+      method: "POST",
+      headers: { host: HOST, "content-type": "application/json", authorization: `Bearer ${INITIAL_TOKEN}` },
+      body: JSON.stringify(body),
+    });
+
+  let hook = async (req) => {
+    const lt = /leaseToken:\s*([a-f0-9]{32})/.exec(req.prompt)[1];
+    const res = await (
+      await qMcp({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "list_subagent_models", arguments: { leaseToken: lt } },
+      })
+    ).json();
+    assert.equal(res.result.isError, false);
+    const rawText = res.result.content[0].text;
+    assert.doesNotMatch(rawText, /secret@example\.com|cool@example\.com|main@example\.com|Google AI Ultra|limitUsd|remainingUsd|planName|"quota":/);
+    const providers = JSON.parse(rawText).providers;
+    const codex = providers.find((p) => p.adapterId === "codex-openai");
+    assert.equal(codex.quotaStatus, "exhausted");
+    assert.equal(codex.accounts[0].quotaStatus, "exhausted");
+    assert.equal(codex.accounts[0].quotaRemainingPercent, 0);
+    assert.equal(codex.accounts[0].quotaResetsAt, 1799000000);
+    const agy = providers.find((p) => p.adapterId === "agy-acp");
+    assert.equal(agy.quotaStatus, "ok");
+    assert.equal(agy.accounts[0].quotaStatus, "exhausted");
+    assert.equal(agy.accounts[0].cooldownUntil, activeCooldown);
+    assert.equal(agy.accounts[1].quotaStatus, "ok");
+    assert.equal(agy.accounts[1].quotaRemainingPercent, 85);
+    assert.equal(agy.accounts[1].cooldownUntil, undefined);
+    assert.equal(app !== undefined, true);
+    return { threadId: "t-qw-quota", text: "ok" };
+  };
+
+  void mcpCall;
+  void runTurn;
+  void setTurnHook;
+  await service.runTurn({
+    sessionId: "s-qw-quota",
+    turnId: "t-qw-quota",
+    node: "n",
+    base: "demo",
+    projectName: "demo",
+    prompt: "check models",
+    sf: { async fsRequest() { return { id: "1", ok: false, error: "ENOENT" }; } },
+    emit: () => {},
+    signal: AbortSignal.timeout(5_000),
+    writable: false,
+  });
+});

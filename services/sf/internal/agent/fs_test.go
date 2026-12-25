@@ -963,3 +963,64 @@ func projD(root string) string {
 	return filepath.Join(root, "proj-d")
 }
 
+func TestExecuteFSRequestSkipsBuildAndCacheDirsUnlessTargeted(t *testing.T) {
+	root := t.TempDir()
+	files := map[string]string{
+		"app/src/main.kt":                                   "NOISE_PROBE main\n",
+		"app/build/generated.kt":                            "NOISE_PROBE build_gen\n",
+		"app/build/outputs/apk/release/app-release.apk":     "APK_BYTES",
+		".gradle/cache.txt":                                 "NOISE_PROBE gradle\n",
+		".cxx/foo.cpp":                                      "NOISE_PROBE cxx\n",
+		"target/debug/a.rs":                                 "NOISE_PROBE target\n",
+		"__pycache__/a.py":                                  "NOISE_PROBE pycache\n",
+		".venv/lib.py":                                      "NOISE_PROBE venv\n",
+		".idea/misc.xml":                                    "NOISE_PROBE idea\n",
+	}
+	for rel, content := range files {
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0644); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+
+	// 1. tree from root skips all build/cache dirs
+	tr := executeFSRequest(root, protocol.FSRequest{ID: "t1", Op: "tree", Path: "", MaxDepth: 6, MaxResults: 200})
+	if !tr.OK {
+		t.Fatalf("tree failed: %+v", tr)
+	}
+	for _, e := range tr.Entries {
+		for _, noisy := range []string{"build", ".gradle", ".cxx", "target", "__pycache__", ".venv", ".idea"} {
+			if e.Name == noisy || strings.Contains("/"+e.Path+"/", "/"+noisy+"/") {
+				t.Fatalf("tree should skip %s, got entry %+v", noisy, e)
+			}
+		}
+	}
+
+	// 2. grep from root skips all build/cache dirs, finds only app/src/main.kt
+	gr := executeFSRequest(root, protocol.FSRequest{ID: "g1", Op: "grep", Path: "", Pattern: "NOISE_PROBE"})
+	if !gr.OK || len(gr.Grep) != 1 || gr.Grep[0].Path != "app/src/main.kt" {
+		t.Fatalf("expected only app/src/main.kt from root grep, got %+v", gr)
+	}
+
+	// 3. glob("**/*.kt") skips app/build/generated.kt
+	gl := executeFSRequest(root, protocol.FSRequest{ID: "gl1", Op: "glob", Path: "", Pattern: "**/*.kt"})
+	if !gl.OK || len(gl.Matches) != 1 || gl.Matches[0] != "app/src/main.kt" {
+		t.Fatalf("expected only app/src/main.kt from glob **/*.kt, got %+v", gl)
+	}
+
+	// 4. Explicit glob mentioning build still finds app-release.apk
+	glApk := executeFSRequest(root, protocol.FSRequest{ID: "gl2", Op: "glob", Path: "", Pattern: "app/build/outputs/apk/**/*.apk"})
+	if !glApk.OK || len(glApk.Matches) != 1 || glApk.Matches[0] != "app/build/outputs/apk/release/app-release.apk" {
+		t.Fatalf("expected targeted build apk glob to match, got %+v", glApk)
+	}
+
+	// 5. Explicit grep scoped to app/build still finds app/build/generated.kt
+	grBuild := executeFSRequest(root, protocol.FSRequest{ID: "g2", Op: "grep", Path: "app/build", Pattern: "NOISE_PROBE"})
+	if !grBuild.OK || len(grBuild.Grep) != 1 || grBuild.Grep[0].Path != "generated.kt" {
+		t.Fatalf("expected explicit app/build grep to find generated.kt, got %+v", grBuild)
+	}
+}
+

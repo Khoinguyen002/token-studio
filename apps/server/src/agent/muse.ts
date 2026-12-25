@@ -223,7 +223,7 @@ const ALL_TOOL_DEFINITIONS = [
   },
   {
     name: "node_grep",
-    description: "Search file contents inside the active project (secret values redacted).",
+    description: "Search file contents inside the active project (RE2 regex by default, set regex=false for literal substring; skips build/.gradle/.cxx/target/__pycache__/.venv/.idea; secret values redacted).",
     inputSchema: withLeaseToken({
       type: "object",
       properties: {
@@ -664,6 +664,38 @@ function isBlockedScopedPath(scoped: { nodePath: string; displayPath: string }):
     (Boolean(scoped.displayPath) && isBlockedMusePath(scoped.displayPath)) ||
     isBlockedMuseNodePath(scoped.nodePath)
   );
+}
+
+const NOISY_MUSE_BUILD_SEGMENTS = new Set([
+  "build",
+  ".gradle",
+  ".cxx",
+  "target",
+  "__pycache__",
+  ".venv",
+  ".idea",
+]);
+
+function collectAllowedNoisySegments(...inputs: Array<string | undefined>): Set<string> {
+  const allowed = new Set<string>();
+  for (const raw of inputs) {
+    if (!raw) continue;
+    for (const seg of raw.replace(/\\/g, "/").split("/")) {
+      if (NOISY_MUSE_BUILD_SEGMENTS.has(seg)) allowed.add(seg);
+    }
+  }
+  return allowed;
+}
+
+function isNoisyMuseBuildPath(relPath: string, allowSegments?: ReadonlySet<string>): boolean {
+  if (!relPath) return false;
+  const segs = relPath.replace(/\\/g, "/").split("/");
+  for (const seg of segs) {
+    if (NOISY_MUSE_BUILD_SEGMENTS.has(seg) && !allowSegments?.has(seg)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function isNotFoundError(err?: string): boolean {
@@ -1910,6 +1942,38 @@ function sanitizeSubagentAccountForMuse(raw: unknown): Record<string, unknown> |
   if (typeof a.isDefault === "boolean") out.isDefault = a.isDefault;
   if (typeof a.authenticated === "boolean") out.authenticated = a.authenticated;
   if (typeof a.defaultModel === "string") out.defaultModel = a.defaultModel;
+  const qs = a.quotaStatus;
+  if (qs === "ok" || qs === "low" || qs === "exhausted") {
+    out.quotaStatus = qs;
+  }
+  if (
+    typeof a.quotaRemainingPercent === "number" &&
+    Number.isFinite(a.quotaRemainingPercent) &&
+    a.quotaRemainingPercent >= 0 &&
+    a.quotaRemainingPercent <= 100
+  ) {
+    out.quotaRemainingPercent = Math.round(a.quotaRemainingPercent);
+  }
+  const nowMs = Date.now();
+  const rawCooldown =
+    typeof a.cooldownUntil === "number"
+      ? a.cooldownUntil
+      : typeof a.quotaExhaustedUntil === "number"
+        ? a.quotaExhaustedUntil
+        : null;
+  if (rawCooldown !== null && Number.isFinite(rawCooldown) && rawCooldown > nowMs) {
+    out.cooldownUntil = rawCooldown;
+  }
+  if (typeof a.quotaResetsAt === "number" && Number.isFinite(a.quotaResetsAt)) {
+    out.quotaResetsAt = a.quotaResetsAt;
+  } else if (
+    typeof a.quotaResetsAt === "string" &&
+    a.quotaResetsAt.trim() &&
+    a.quotaResetsAt.length <= 64 &&
+    !EMAIL_LIKE_RE.test(a.quotaResetsAt)
+  ) {
+    out.quotaResetsAt = a.quotaResetsAt.trim();
+  }
   if (Array.isArray(a.models)) {
     const models = a.models.map(sanitizeSubagentModelOption).filter(Boolean);
     if (models.length > 0) out.models = models;
@@ -1927,6 +1991,9 @@ function sanitizeSubagentModelsForMuse(raw: unknown): unknown[] {
       if (typeof p.label === "string") out.label = p.label;
       if (typeof p.available === "boolean") out.available = p.available;
       if (typeof p.defaultModel === "string") out.defaultModel = p.defaultModel;
+      if (p.quotaStatus === "ok" || p.quotaStatus === "low" || p.quotaStatus === "exhausted") {
+        out.quotaStatus = p.quotaStatus;
+      }
       if (p.pinnedModel && typeof p.pinnedModel === "object" && !Array.isArray(p.pinnedModel)) {
         const pm = p.pinnedModel as Record<string, unknown>;
         if (typeof pm.model === "string" && pm.model.trim()) {
@@ -3476,10 +3543,10 @@ export class MuseService {
             : " · mode: read-only · role: planner";
           const modeInstruction = input.writable
             ? input.sandboxExec && !input.isSubagent
-              ? `Vai trò của bạn trong K Studio đang chạy ở chế độ SANDBOX (tự động duyệt sửa/tạo/xoá file trong project qua node_edit, node_edit_batch, node_write, node_mkdir, node_delete và chạy lệnh npm/pnpm offline qua node_sandbox_exec trong Docker --network=none, .env bị che, .git chỉ đọc). Dùng các tool của connector k-studio${skillsHintWritable} kèm đúng leaseToken trên để đọc/sửa/kiểm chứng trực tiếp trong project. Khi cần tác vụ có mạng (như pnpm install), toolchain ngoài Node/pnpm, hoặc git commit/push, gọi list_subagent_models rồi spawn_subagent (ưu tiên pinnedModel / pinned: true nếu user không chỉ định khác, tối đa permissionMode='acceptEdits', KHÔNG chọn adapterId='muse') rồi kết thúc lượt để Hub đánh thức khi subagent xong. Khi cần gửi file build/binary (như APK, ZIP, PDF <=10MB) cho user tải trực tiếp trong chat, dùng node_pull_attachment kèm leaseToken rồi dán nguyên văn link markdown trả về (KHÔNG upload lên host công cộng bên ngoài). KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt.`
+              ? `Vai trò của bạn trong K Studio đang chạy ở chế độ SANDBOX (tự động duyệt sửa/tạo/xoá file trong project qua node_edit, node_edit_batch, node_write, node_mkdir, node_delete và chạy lệnh npm/pnpm offline qua node_sandbox_exec trong Docker --network=none, .env bị che, .git chỉ đọc). Dùng các tool của connector k-studio${skillsHintWritable} kèm đúng leaseToken trên để đọc/sửa/kiểm chứng trực tiếp trong project. Khi cần tác vụ có mạng (như pnpm install), toolchain ngoài Node/pnpm, hoặc git commit/push, gọi list_subagent_models rồi spawn_subagent (ưu tiên pinnedModel / pinned: true nếu user không chỉ định khác, tránh provider/account có quotaStatus='exhausted' hoặc đang cooldownUntil, tối đa permissionMode='acceptEdits', KHÔNG chọn adapterId='muse') rồi kết thúc lượt để Hub đánh thức khi subagent xong. Khi cần gửi file build/binary (như APK, ZIP, PDF <=10MB) cho user tải trực tiếp trong chat, dùng node_pull_attachment kèm leaseToken rồi dán nguyên văn link markdown trả về (KHÔNG upload lên host công cộng bên ngoài). KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt.`
               : `Khi cần xem/tìm/sửa code trong workspace hiện tại, gọi tool của connector k-studio kèm đúng leaseToken trên${skillsHintWritable}. Khi cần gửi file binary/tải về (<=10MB) cho user trong chat, dùng node_pull_attachment rồi dán nguyên văn link markdown trả về (KHÔNG upload lên host bên ngoài). KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Nếu chỉ trò chuyện bình thường thì trả lời thẳng. Trả lời ngắn gọn bằng tiếng Việt.`
             : canOrchestrateSubagents
-              ? `Vai trò của bạn trong K Studio là Planner / Orchestrator / Reviewer CHỈ ĐỌC (không có quyền tự ghi/sửa/xoá file hay chạy lệnh shell). Dùng 9 tool đọc của connector k-studio (node_tree, node_list, node_glob, node_grep, node_read, node_pull_attachment, node_git_status, node_git_diff, node_git_log)${skillsHintPlanner} kèm đúng leaseToken trên để kiểm chứng repo. Khi cần sửa code, chạy build hoặc test, gọi list_subagent_models (đã sắp theo thứ tự provider của người dùng, mỗi provider có thể có pinnedModel / model có pinned: true) rồi gọi spawn_subagent (mặc định và tối đa permissionMode='acceptEdits', KHÔNG chọn adapterId='muse'). Chọn model theo thứ tự ưu tiên: (1) nếu người dùng đã chỉ định target qua /subagent hoặc nêu rõ model/provider thì truyền đúng adapterId/accountId/model/thinkingLevel đó; (2) nếu không, ƯU TIÊN dùng pinnedModel (model có pinned: true) của provider khả dụng đầu tiên có ghim model trong list_subagent_models (truyền đúng adapterId, model và accountId nếu có); (3) nếu chưa provider nào ghim model thì mới chọn model mặc định phù hợp. Sau khi spawn_subagent (tự động duyệt và chạy ngay), KẾT THÚC LƯỢT ngay (chạy bất đồng bộ) — K Studio sẽ tự đánh thức bạn kèm [SUBAGENT NOTIFICATION] khi subagent xong để bạn review lại bằng node_git_diff / node_read / read_subagent và dùng send_to_subagent nếu cần sửa tiếp hoặc close_subagent khi hoàn tất. Khi cần gửi file kết quả/binary (APK, ZIP, PDF <=10MB) cho user tải trực tiếp trong chat, dùng node_pull_attachment rồi dán nguyên văn link markdown trả về (KHÔNG upload lên host công cộng). KHÔNG gọi node_edit/node_edit_batch/node_write/node_mkdir/node_delete/node_sandbox_exec. KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt.`
+              ? `Vai trò của bạn trong K Studio là Planner / Orchestrator / Reviewer CHỈ ĐỌC (không có quyền tự ghi/sửa/xoá file hay chạy lệnh shell). Dùng 9 tool đọc của connector k-studio (node_tree, node_list, node_glob, node_grep, node_read, node_pull_attachment, node_git_status, node_git_diff, node_git_log)${skillsHintPlanner} kèm đúng leaseToken trên để kiểm chứng repo. Khi cần sửa code, chạy build hoặc test, gọi list_subagent_models (đã sắp theo thứ tự provider của người dùng, mỗi provider có thể có pinnedModel / model có pinned: true và quotaStatus/cooldownUntil từ cache — tránh chọn provider/account đang exhausted hoặc cooldown) rồi gọi spawn_subagent (mặc định và tối đa permissionMode='acceptEdits', KHÔNG chọn adapterId='muse'). Chọn model theo thứ tự ưu tiên: (1) nếu người dùng đã chỉ định target qua /subagent hoặc nêu rõ model/provider thì truyền đúng adapterId/accountId/model/thinkingLevel đó; (2) nếu không, ƯU TIÊN dùng pinnedModel (model có pinned: true) của provider khả dụng đầu tiên có ghim model trong list_subagent_models (truyền đúng adapterId, model và accountId nếu có); (3) nếu chưa provider nào ghim model thì mới chọn model mặc định phù hợp. Sau khi spawn_subagent (tự động duyệt và chạy ngay), KẾT THÚC LƯỢT ngay (chạy bất đồng bộ) — K Studio sẽ tự đánh thức bạn kèm [SUBAGENT NOTIFICATION] khi subagent xong để bạn review lại bằng node_git_diff / node_read / read_subagent và dùng send_to_subagent nếu cần sửa tiếp hoặc close_subagent khi hoàn tất. Khi cần gửi file kết quả/binary (APK, ZIP, PDF <=10MB) cho user tải trực tiếp trong chat, dùng node_pull_attachment rồi dán nguyên văn link markdown trả về (KHÔNG upload lên host công cộng). KHÔNG gọi node_edit/node_edit_batch/node_write/node_mkdir/node_delete/node_sandbox_exec. KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt.`
               : `Vai trò của bạn trong K Studio là Planner / Reviewer CHỈ ĐỌC (read-only, không có quyền ghi/sửa/xoá file hay chạy lệnh shell). Chỉ dùng 9 tool đọc của connector k-studio (node_tree, node_list, node_glob, node_grep, node_read, node_pull_attachment, node_git_status, node_git_diff, node_git_log)${skillsHintPlanner} kèm đúng leaseToken trên để kiểm chứng thực tế trên repo, rồi đưa kế hoạch triển khai chi tiết (file/symbol, thay đổi đề xuất, bước verify, rủi ro) để agent khác thực thi. KHÔNG gọi node_edit/node_edit_batch/node_write/node_mkdir/node_delete/node_sandbox_exec. KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt.`;
           const hasPreambleContext = Boolean(
             sanitizedWorkspaceSkills || sanitizedHandover || sanitizedActivatedSkills,
@@ -3836,6 +3903,7 @@ export class MuseService {
         if (isBlockedScopedPath(scoped)) {
           return errOut("Access to sensitive path is blocked.");
         }
+        const allowNoisy = collectAllowedNoisySegments(parsed.data.path);
         const r = await lease.sf.fsRequest(
           lease.nodeId,
           {
@@ -3851,7 +3919,12 @@ export class MuseService {
         const entries = (r.entries ?? [])
           .filter((e) => {
             const rel = toProjectRelPath(lease.projectPath, e.path);
-            return rel && !isBlockedMusePath(rel) && !isBlockedMuseNodePath(e.path);
+            return (
+              rel &&
+              !isBlockedMusePath(rel) &&
+              !isBlockedMuseNodePath(e.path) &&
+              !isNoisyMuseBuildPath(rel, allowNoisy)
+            );
           })
           .map((e) => ({
             name: e.name,
@@ -3899,6 +3972,7 @@ export class MuseService {
         if (isBlockedScopedPath(scoped)) {
           return errOut("Access to sensitive path is blocked.");
         }
+        const allowNoisy = collectAllowedNoisySegments(parsed.data.path, parsed.data.pattern);
         const r = await lease.sf.fsRequest(
           lease.nodeId,
           {
@@ -3914,7 +3988,7 @@ export class MuseService {
         const matches = (r.matches ?? [])
           .filter((m) => !isBlockedMuseNodePath(m))
           .map((m) => toProjectRelPath(lease.projectPath, m))
-          .filter((m) => m && !isBlockedMusePath(m));
+          .filter((m) => m && !isBlockedMusePath(m) && !isNoisyMuseBuildPath(m, allowNoisy));
         return mcpToolOk({ matches, truncated: Boolean(r.truncated) });
       }
 
@@ -3926,21 +4000,44 @@ export class MuseService {
         if (isBlockedScopedPath(scoped)) {
           return errOut("Access to sensitive path is blocked.");
         }
-        const r = await lease.sf.fsRequest(
+        const allowNoisy = collectAllowedNoisySegments(parsed.data.path, parsed.data.glob);
+        const requestedMax = clamp(parsed.data.maxResults, 1, 200, 80);
+        const fetchMax = Math.min(200, Math.max(requestedMax, requestedMax * 2));
+        const explicitRegex = parsed.data.regex;
+        let effectiveRegex = explicitRegex ?? true;
+        const grepBaseReq = {
+          op: "grep" as const,
+          path: scoped.nodePath,
+          pattern: parsed.data.pattern,
+          glob: parsed.data.glob,
+          case_sensitive: parsed.data.caseSensitive,
+          max_results: fetchMax,
+        };
+        let r = await lease.sf.fsRequest(
           lease.nodeId,
-          {
-            op: "grep",
-            path: scoped.nodePath,
-            pattern: parsed.data.pattern,
-            glob: parsed.data.glob,
-            case_sensitive: parsed.data.caseSensitive,
-            regex: parsed.data.regex,
-            max_results: clamp(parsed.data.maxResults, 1, 200, 80),
-          },
+          { ...grepBaseReq, regex: effectiveRegex },
           FS_TIMEOUT_MS,
           combinedSignal,
         );
-        if (!r.ok) return errOut(r.error || "node_grep failed");
+        if (!r.ok) {
+          const errText = r.error || "node_grep failed";
+          if (explicitRegex === undefined && /invalid regex/i.test(errText)) {
+            effectiveRegex = false;
+            r = await lease.sf.fsRequest(
+              lease.nodeId,
+              { ...grepBaseReq, regex: false },
+              FS_TIMEOUT_MS,
+              combinedSignal,
+            );
+            if (!r.ok) return errOut(r.error || "node_grep failed");
+          } else if (explicitRegex === true && /invalid regex/i.test(errText)) {
+            return errOut(
+              `${errText}. Note: node_grep uses Go RE2 regex syntax (no lookahead/backreferences) — simplify the pattern or set regex=false for literal substring search.`,
+            );
+          } else {
+            return errOut(errText);
+          }
+        }
 
         const rawMatches = (r.grep ?? [])
           .map((m) => ({
@@ -3948,10 +4045,16 @@ export class MuseService {
             path: toProjectRelPath(lease.projectPath, m.path),
             line: m.line,
           }))
-          .filter((m) => m.path && !isBlockedMusePath(m.path) && !isBlockedMuseNodePath(m.rawPath));
+          .filter(
+            (m) =>
+              m.path &&
+              !isBlockedMusePath(m.path) &&
+              !isBlockedMuseNodePath(m.rawPath) &&
+              !isNoisyMuseBuildPath(m.path, allowNoisy),
+          );
 
         let grepRegex: RegExp | null = null;
-        if (parsed.data.regex) {
+        if (effectiveRegex) {
           try {
             grepRegex = new RegExp(parsed.data.pattern, parsed.data.caseSensitive ? "" : "i");
           } catch {
@@ -3960,7 +4063,7 @@ export class MuseService {
         }
         const needle = parsed.data.caseSensitive ? parsed.data.pattern : parsed.data.pattern.toLowerCase();
         const stillMatchesAfterRedaction = (lineText: string): boolean => {
-          if (parsed.data.regex) {
+          if (effectiveRegex) {
             return grepRegex ? grepRegex.test(lineText) : false;
           }
           const haystack = parsed.data.caseSensitive ? lineText : lineText.toLowerCase();
@@ -4023,7 +4126,13 @@ export class MuseService {
           matches.push({ path: m.path, line: m.line, text: redactedLine });
         }
 
-        return mcpToolOk({ matches, truncated: Boolean(r.truncated) || cappedTruncated });
+        const slicedTruncated = matches.length > requestedMax;
+        const finalMatches = slicedTruncated ? matches.slice(0, requestedMax) : matches;
+        return mcpToolOk({
+          matches: finalMatches,
+          regex: effectiveRegex,
+          truncated: Boolean(r.truncated) || cappedTruncated || slicedTruncated,
+        });
       }
 
       case "node_read": {
@@ -4553,7 +4662,7 @@ export class MuseService {
             expectedSha = mapped.sha256;
           }
           if (expectedSha !== currentSha256) {
-            return errOut("File hash mismatch; re-read the file first.");
+            return errOut("File hash mismatch; batch aborted atomically — no changes were written. Re-read the file first.");
           }
         }
 
@@ -4565,6 +4674,30 @@ export class MuseService {
         }
 
         const originalRedacted = computeRedactedLineSet(currentText, this.redactContext);
+        const existingRead = lease.readFilesByPath.get(scoped.displayPath);
+        const hasRedacted = originalRedacted.size > 0 || Boolean(existingRead?.redacted);
+        let atomicStateHint: string;
+        if (hasRedacted) {
+          let safeRev =
+            existingRead && existingRead.sha256 === currentSha256
+              ? existingRead.revision
+              : undefined;
+          if (!safeRev) {
+            safeRev = `rev_${crypto.randomBytes(8).toString("hex")}`;
+            lease.readFilesByPath.set(scoped.displayPath, {
+              revision: safeRev,
+              sha256: currentSha256,
+              redacted: true,
+            });
+            lease.readFilesByRev.set(safeRev, {
+              path: scoped.displayPath,
+              sha256: currentSha256,
+            });
+          }
+          atomicStateHint = `Batch aborted atomically — no changes were written and file is unchanged (current revision: ${safeRev}).`;
+        } else {
+          atomicStateHint = `Batch aborted atomically — no changes were written and file is unchanged (current sha256: ${currentSha256}).`;
+        }
         let workingText = currentText;
         const approvalBefore: string[] = [];
         const approvalAfter: string[] = [];
@@ -4576,11 +4709,13 @@ export class MuseService {
             Boolean(edit.replaceAll),
           );
           if (spanInfo.count === 0) {
-            return errOut(`Edit #${i + 1}: oldString not found in target file.`);
+            return errOut(
+              `Edit #${i + 1} of ${parsed.data.edits.length}: oldString not found in target file. ${atomicStateHint}`,
+            );
           }
           if (!edit.replaceAll && spanInfo.count > 1) {
             return errOut(
-              `Edit #${i + 1}: oldString matched multiple locations; provide more context or set replaceAll=true.`,
+              `Edit #${i + 1} of ${parsed.data.edits.length}: oldString matched multiple locations (${spanInfo.count} matches); provide more context or set replaceAll=true. ${atomicStateHint}`,
             );
           }
           const curRedacted =
@@ -4589,7 +4724,7 @@ export class MuseService {
             for (let ln = span.startLine; ln <= span.endLine; ln += 1) {
               if (curRedacted.has(ln)) {
                 return errOut(
-                  `Edit #${i + 1}: refusing to edit a section containing redacted secrets.`,
+                  `Edit #${i + 1} of ${parsed.data.edits.length}: refusing to edit a section containing redacted secrets. ${atomicStateHint}`,
                 );
               }
             }
@@ -4635,7 +4770,11 @@ export class MuseService {
           FS_TIMEOUT_MS,
           combinedSignal,
         );
-        if (!writeRes.ok) return errOut(writeRes.error || "Batch edit failed or file changed.");
+        if (!writeRes.ok) {
+          return errOut(
+            `${writeRes.error || "Batch edit failed or file changed."} No changes were written (file unchanged or modified externally).`,
+          );
+        }
         const readRec = lease.readFilesByPath.get(scoped.displayPath);
         if (readRec?.redacted || originalRedacted.size > 0) {
           const nextRev = `rev_${crypto.randomBytes(8).toString("hex")}`;

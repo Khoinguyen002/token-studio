@@ -52,6 +52,16 @@ var ignoredFSDirs = map[string]bool{
 	".next":        true,
 	".turbo":       true,
 	"coverage":     true,
+	".gradle":      true,
+	".cxx":         true,
+	"__pycache__":  true,
+	".venv":        true,
+	".idea":        true,
+}
+
+var ignoredBuildOutputDirs = map[string]bool{
+	"build":  true,
+	"target": true,
 }
 
 var ignoredDriveSystemDirs = map[string]bool{
@@ -66,6 +76,31 @@ func isIgnoredWalkDir(name string) bool {
 		return true
 	}
 	return ignoredDriveSystemDirs[strings.ToLower(name)]
+}
+
+func globPatternMentionsSegment(pattern, seg string) bool {
+	if pattern == "" || seg == "" {
+		return false
+	}
+	for _, part := range strings.Split(strings.ReplaceAll(pattern, "\\", "/"), "/") {
+		if part == seg {
+			return true
+		}
+	}
+	return false
+}
+
+func isIgnoredWalkDirForOp(name, op, pattern string) bool {
+	if isIgnoredWalkDir(name) {
+		return true
+	}
+	if ignoredBuildOutputDirs[name] {
+		if op == "glob" && globPatternMentionsSegment(pattern, name) {
+			return false
+		}
+		return true
+	}
+	return false
 }
 
 type fsConfig struct {
@@ -757,7 +792,7 @@ func executeFSRequestWithConfig(cfg fsConfig, req protocol.FSRequest) protocol.F
 						truncated = true
 						break
 					}
-					if de.IsDir() && isIgnoredWalkDir(de.Name()) {
+					if de.IsDir() && isIgnoredWalkDirForOp(de.Name(), "tree", "") {
 						continue
 					}
 					info, ok := resolveSafeDirEntry(driveRoots, filepath.Join(d.Root, de.Name()), de)
@@ -810,7 +845,7 @@ func executeFSRequestWithConfig(cfg fsConfig, req protocol.FSRequest) protocol.F
 			relSlash := filepath.ToSlash(relOS)
 			depth := strings.Count(relSlash, "/") + 1
 			if d.IsDir() {
-				if isIgnoredWalkDir(d.Name()) || depth > maxDepth {
+				if isIgnoredWalkDirForOp(d.Name(), "tree", "") || depth > maxDepth {
 					return filepath.SkipDir
 				}
 			} else if depth > maxDepth {
@@ -884,7 +919,7 @@ func executeFSRequestWithConfig(cfg fsConfig, req protocol.FSRequest) protocol.F
 				return nil
 			}
 			if d.IsDir() {
-				if isIgnoredWalkDir(d.Name()) {
+				if isIgnoredWalkDirForOp(d.Name(), "glob", req.Pattern) {
 					return filepath.SkipDir
 				}
 				return nil
@@ -1010,7 +1045,7 @@ func executeFSRequestWithConfig(cfg fsConfig, req protocol.FSRequest) protocol.F
 					return nil
 				}
 				if d.IsDir() {
-					if isIgnoredWalkDir(d.Name()) {
+					if isIgnoredWalkDirForOp(d.Name(), "grep", "") {
 						return filepath.SkipDir
 					}
 					return nil

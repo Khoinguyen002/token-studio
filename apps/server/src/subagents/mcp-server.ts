@@ -439,7 +439,9 @@ export class SubagentMcpServer {
                     .filter((b) => !b.disabled && typeof b.remainingFraction === "number")
                     .map((b) => b.remainingFraction as number);
                   const quotaExhausted =
-                    cooldownActive || (activeFracs.length > 0 && activeFracs.some((f) => f <= 0));
+                    cooldownActive ||
+                    rest.quotaStatus === "exhausted" ||
+                    (activeFracs.length > 0 && activeFracs.some((f) => f <= 0));
                   return {
                     ...rest,
                     ...(quotaExhausted ? { quotaExhausted: true } : {}),

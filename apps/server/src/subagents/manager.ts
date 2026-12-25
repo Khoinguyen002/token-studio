@@ -7,6 +7,8 @@ import {
   toEffectiveEffortSpecFromModel,
   type AdapterId,
   type AgyNodeQuota,
+  type ClaudeCodeQuota,
+  type CodexOpenAiQuota,
   type PermissionMode,
   type QueuedMessage,
   type SessionDetail,
@@ -52,12 +54,15 @@ export interface SubagentModelOption {
   pinned?: boolean;
 }
 
+export type SubagentQuotaStatus = "ok" | "low" | "exhausted" | "unknown";
+
 export interface SubagentProviderCatalog {
   adapterId: "agy-acp" | "codex-openai" | "claude-code" | "codex" | "muse";
   label: string;
   available: boolean;
   defaultModel?: string;
   pinnedModel?: { model: string; accountId?: string } | null;
+  quotaStatus?: SubagentQuotaStatus;
   accounts?: Array<{
     id: string;
     label?: string;
@@ -69,6 +74,10 @@ export interface SubagentProviderCatalog {
     models?: SubagentModelOption[];
     quota?: AgyNodeQuota | null;
     quotaExhaustedUntil?: number;
+    quotaStatus?: SubagentQuotaStatus;
+    quotaRemainingPercent?: number;
+    cooldownUntil?: number;
+    quotaResetsAt?: number | string;
   }>;
   models: SubagentModelOption[];
 }
@@ -138,6 +147,131 @@ function getAgyAccountQuotaState(
   }
   if (minFrac === undefined) return { exhausted: false };
   return { exhausted: minFrac <= 0, minRemainingFraction: minFrac };
+}
+
+type CompactQuotaHint = {
+  quotaStatus?: SubagentQuotaStatus;
+  quotaRemainingPercent?: number;
+  cooldownUntil?: number;
+  quotaResetsAt?: number | string;
+};
+
+function summarizeAgyAccountQuota(
+  quota: AgyNodeQuota | null | undefined,
+  cooldownUntil: number | undefined,
+  modelId: string | undefined,
+  nowMs: number,
+): CompactQuotaHint {
+  if (cooldownUntil && cooldownUntil > nowMs) {
+    return {
+      quotaStatus: "exhausted",
+      quotaRemainingPercent: 0,
+      cooldownUntil,
+    };
+  }
+  if (!quota || !quota.available) return {};
+  const primaryGroup = pickAgyQuotaGroup(quota, modelId);
+  const collectMinFrac = (groups: AgyNodeQuota["groups"]): number | undefined => {
+    let minFrac: number | undefined;
+    for (const g of groups) {
+      for (const b of g.buckets) {
+        if (b.disabled) continue;
+        if (typeof b.remainingFraction === "number" && Number.isFinite(b.remainingFraction)) {
+          minFrac = minFrac === undefined ? b.remainingFraction : Math.min(minFrac, b.remainingFraction);
+        }
+      }
+    }
+    return minFrac;
+  };
+  let minFrac = primaryGroup ? collectMinFrac([primaryGroup]) : undefined;
+  if (minFrac === undefined) minFrac = collectMinFrac(quota.groups ?? []);
+  if (minFrac === undefined) return {};
+  const pct = Math.max(0, Math.min(100, Math.round(minFrac * 100)));
+  return {
+    quotaStatus: pct <= 0 ? "exhausted" : pct <= 15 ? "low" : "ok",
+    quotaRemainingPercent: pct,
+  };
+}
+
+function summarizeCodexOpenAiAccountQuota(
+  quota: CodexOpenAiQuota | null | undefined,
+): CompactQuotaHint {
+  if (!quota || !quota.available) return {};
+  let minRem: number | null = null;
+  let earliestReset: number | undefined;
+  for (const bucket of quota.buckets ?? []) {
+    for (const w of bucket.windows ?? []) {
+      if (typeof w.remainingPercent === "number" && Number.isFinite(w.remainingPercent)) {
+        minRem = minRem === null ? w.remainingPercent : Math.min(minRem, w.remainingPercent);
+        if (w.remainingPercent <= 0 && typeof w.resetsAt === "number" && Number.isFinite(w.resetsAt)) {
+          earliestReset = earliestReset === undefined ? w.resetsAt : Math.min(earliestReset, w.resetsAt);
+        }
+      }
+    }
+  }
+  if (quota.ordinaryUsageAllowed === false || (minRem !== null && minRem <= 0)) {
+    return {
+      quotaStatus: "exhausted",
+      quotaRemainingPercent: 0,
+      ...(earliestReset !== undefined ? { quotaResetsAt: earliestReset } : {}),
+    };
+  }
+  if (minRem !== null) {
+    const pct = Math.max(0, Math.min(100, Math.round(minRem)));
+    return {
+      quotaStatus: pct <= 15 ? "low" : "ok",
+      quotaRemainingPercent: pct,
+    };
+  }
+  return {};
+}
+
+function summarizeCompatProfileQuota(
+  quota: ClaudeCodeQuota | null | undefined,
+): CompactQuotaHint {
+  if (!quota || !quota.available) return {};
+  const remPct =
+    typeof quota.remainingPercent === "number" && Number.isFinite(quota.remainingPercent)
+      ? Math.max(0, Math.min(100, Math.round(quota.remainingPercent)))
+      : undefined;
+  const remUsd =
+    typeof quota.remainingUsd === "number" && Number.isFinite(quota.remainingUsd)
+      ? quota.remainingUsd
+      : undefined;
+  if (
+    quota.status === "exhausted" ||
+    quota.status === "expired" ||
+    quota.status === "paused" ||
+    (remPct !== undefined && remPct <= 0) ||
+    (remUsd !== undefined && remUsd <= 0)
+  ) {
+    return {
+      quotaStatus: "exhausted",
+      ...(remPct !== undefined ? { quotaRemainingPercent: remPct } : {}),
+      ...(quota.resetsAt ? { quotaResetsAt: quota.resetsAt } : {}),
+    };
+  }
+  if (remPct !== undefined && remPct <= 15) {
+    return { quotaStatus: "low", quotaRemainingPercent: remPct };
+  }
+  if (quota.status === "active" || remPct !== undefined || (remUsd !== undefined && remUsd > 0)) {
+    return {
+      quotaStatus: "ok",
+      ...(remPct !== undefined ? { quotaRemainingPercent: remPct } : {}),
+    };
+  }
+  return {};
+}
+
+function aggregateProviderQuotaStatus(
+  accounts: SubagentAccountCatalogItem[],
+): SubagentQuotaStatus | undefined {
+  const authed = accounts.filter((a) => a.authenticated);
+  if (authed.length === 0) return undefined;
+  if (authed.some((a) => a.quotaStatus === "ok")) return "ok";
+  if (authed.some((a) => a.quotaStatus === "low")) return "low";
+  if (authed.some((a) => !a.quotaStatus || a.quotaStatus === "unknown")) return undefined;
+  return "exhausted";
 }
 
 function chooseBestAgyAccount(
@@ -610,30 +744,41 @@ export class SubagentManager {
         rawAgyDefault && agyFiltered.some((m) => m.id === rawAgyDefault)
           ? rawAgyDefault
           : (agyFiltered[0]?.id ?? rawAgyDefault);
+      const nowMs = Date.now();
+      const agyMappedAccounts: SubagentAccountCatalogItem[] = accounts.map((a) => {
+        const cooldownUntil = this.agyManager?.getHubAccountQuotaCooldownUntil?.(a.id);
+        const acctModels = agyAccountModelsById.get(a.id);
+        const promotedAcctModels = acctModels
+          ? promotePinnedSubagentModels(acctModels, validAgyPin?.model)
+          : undefined;
+        const hint = summarizeAgyAccountQuota(
+          a.quota ?? null,
+          cooldownUntil,
+          validAgyPin?.model ?? agyDefault,
+          nowMs,
+        );
+        return {
+          id: a.id,
+          ...(a.label ? { label: a.label } : {}),
+          ...(a.email ? { email: a.email } : {}),
+          isDefault: a.isDefault,
+          authenticated: a.authenticated,
+          ...(a.defaultModel ? { defaultModel: a.defaultModel } : {}),
+          ...(promotedAcctModels && promotedAcctModels.length > 0 ? { models: promotedAcctModels } : {}),
+          quota: a.quota ?? null,
+          ...(cooldownUntil ? { quotaExhaustedUntil: cooldownUntil } : {}),
+          ...hint,
+        };
+      });
+      const agyQuotaStatus = aggregateProviderQuotaStatus(agyMappedAccounts);
       out.push({
         adapterId: "agy-acp",
         label: "Antigravity ACP",
         available: accounts.some((a) => a.authenticated),
         defaultModel: agyDefault,
         ...(validAgyPin ? { pinnedModel: validAgyPin } : {}),
-        accounts: accounts.map((a) => {
-          const cooldownUntil = this.agyManager?.getHubAccountQuotaCooldownUntil?.(a.id);
-          const acctModels = agyAccountModelsById.get(a.id);
-          const promotedAcctModels = acctModels
-            ? promotePinnedSubagentModels(acctModels, validAgyPin?.model)
-            : undefined;
-          return {
-            id: a.id,
-            ...(a.label ? { label: a.label } : {}),
-            ...(a.email ? { email: a.email } : {}),
-            isDefault: a.isDefault,
-            authenticated: a.authenticated,
-            ...(a.defaultModel ? { defaultModel: a.defaultModel } : {}),
-            ...(promotedAcctModels && promotedAcctModels.length > 0 ? { models: promotedAcctModels } : {}),
-            quota: a.quota ?? null,
-            ...(cooldownUntil ? { quotaExhaustedUntil: cooldownUntil } : {}),
-          };
-        }),
+        ...(agyQuotaStatus ? { quotaStatus: agyQuotaStatus } : {}),
+        accounts: agyMappedAccounts,
         models: agyFiltered,
       });
     }
@@ -696,20 +841,24 @@ export class SubagentManager {
         rawCodexDefault && codexOpenAiFiltered.some((m) => m.id === rawCodexDefault)
           ? rawCodexDefault
           : (codexOpenAiFiltered[0]?.id ?? rawCodexDefault);
+      const codexMappedAccounts: SubagentAccountCatalogItem[] = accounts.map((a) => ({
+        id: a.id,
+        ...(a.label ? { label: a.label } : {}),
+        ...(a.account?.email ? { email: a.account.email } : {}),
+        isDefault: a.isDefault,
+        authenticated: a.authenticated,
+        ...(a.defaultModel ? { defaultModel: a.defaultModel } : {}),
+        ...summarizeCodexOpenAiAccountQuota(a.quota ?? null),
+      }));
+      const codexQuotaStatus = aggregateProviderQuotaStatus(codexMappedAccounts);
       out.push({
         adapterId: "codex-openai",
         label: "Codex (ChatGPT / OpenAI)",
         available: accounts.some((a) => a.authenticated),
         defaultModel: codexOpenAiDefault,
         ...(validCodexPin ? { pinnedModel: validCodexPin } : {}),
-        accounts: accounts.map((a) => ({
-          id: a.id,
-          ...(a.label ? { label: a.label } : {}),
-          ...(a.account?.email ? { email: a.account.email } : {}),
-          isDefault: a.isDefault,
-          authenticated: a.authenticated,
-          ...(a.defaultModel ? { defaultModel: a.defaultModel } : {}),
-        })),
+        ...(codexQuotaStatus ? { quotaStatus: codexQuotaStatus } : {}),
+        accounts: codexMappedAccounts,
         models: codexOpenAiFiltered,
       });
     }
@@ -776,6 +925,7 @@ export class SubagentManager {
           authenticated: prof.configured,
           defaultModel: prof.defaultModel,
           models: profFiltered,
+          ...summarizeCompatProfileQuota(prof.quota ?? null),
         });
       }
 
@@ -793,12 +943,14 @@ export class SubagentManager {
         rawClaudeDefault && claudeFiltered.some((m) => m.id === rawClaudeDefault)
           ? rawClaudeDefault
           : (claudeFiltered[0]?.id ?? rawClaudeDefault);
+      const claudeQuotaStatus = aggregateProviderQuotaStatus(mappedAccounts);
       out.push({
         adapterId: "claude-code",
         label: "Anthropic Compat",
         available: configured,
         defaultModel: claudeDefault,
         ...(validClaudePin ? { pinnedModel: validClaudePin } : {}),
+        ...(claudeQuotaStatus ? { quotaStatus: claudeQuotaStatus } : {}),
         ...(mappedAccounts.length > 0 ? { accounts: mappedAccounts } : {}),
         models: claudeFiltered,
       });
@@ -871,6 +1023,7 @@ export class SubagentManager {
             authenticated: prof.configured,
             defaultModel: prof.defaultModel,
             models: profFiltered,
+            ...summarizeCompatProfileQuota(prof.quota ?? null),
           });
         }
 
@@ -896,12 +1049,14 @@ export class SubagentManager {
           rawCodexDefault && codexFiltered.some((m) => m.id === rawCodexDefault)
             ? rawCodexDefault
             : (codexFiltered[0]?.id ?? rawCodexDefault);
+        const codexCompatQuotaStatus = aggregateProviderQuotaStatus(mappedAccounts);
         out.push({
           adapterId: "codex",
           label: "OpenAI Compat",
           available: configured,
           defaultModel: codexDefault,
           ...(validCodexCompatPin ? { pinnedModel: validCodexCompatPin } : {}),
+          ...(codexCompatQuotaStatus ? { quotaStatus: codexCompatQuotaStatus } : {}),
           ...(mappedAccounts.length > 0 ? { accounts: mappedAccounts } : {}),
           models: codexFiltered,
         });

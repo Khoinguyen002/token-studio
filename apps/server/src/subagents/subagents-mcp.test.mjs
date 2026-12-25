@@ -2303,3 +2303,217 @@ test("muse-origin guard: acceptEdits ceiling, recent user turns on wakeup, side-
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("listValidModels surfaces cached quotaStatus & cooldownUntil across agy-acp, codex-openai, claude-code, and codex without extra network calls", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "studio-subagent-quota-"));
+  const db = openStudioDatabase(path.join(root, "studio.db"));
+  const repo = new StudioRepository(db);
+  const registry = new ProviderConcurrencyPool({
+    codex: 2,
+    "codex-openai": 2,
+    "agy-acp": 2,
+    "claude-code": 2,
+  });
+  const taskManager = new BackgroundTaskManager({ tasksRoot: path.join(root, "tasks"), sfClient: {} });
+  const scheduleManager = new ScheduleManager({ repo, wakeup: () => {} });
+  const wakeupDispatcher = new WakeupDispatcher({
+    repo,
+    host: {
+      isSessionBusy: () => false,
+      isQueuePaused: () => false,
+      clearQueuePaused: () => {},
+      hasQueuedMessages: () => false,
+      getRuntimeDefaultsSafe: () => ({ apiKey: "" }),
+      runWakeupTurn: async () => {},
+      broadcast: () => {},
+    },
+  });
+  const activeCooldown = Date.now() + 120_000;
+  let quotaCalls = 0;
+
+  const subagentManager = new SubagentManager({
+    repo,
+    sessionHost: {
+      isSessionActive: () => false,
+      getSessionWithLiveState: () => null,
+      runTurn: async () => {},
+      abortTurn: () => false,
+      abortAndWait: async () => {},
+      enqueueMessage: () => { throw new Error("unused"); },
+      sendQueuedNow: async () => ({ ok: false, state: "sent", abortedActive: false, waitingTools: [] }),
+      getRuntimeDefaultsSafe: () => ({ apiKey: "" }),
+      broadcast: () => {},
+    },
+    wakeupDispatcher,
+    registry: { concurrency: registry },
+    agyManager: {
+      getHubAccountQuotaCooldownUntil: (id) => (id === "agy-cool" ? activeCooldown : undefined),
+      getHubModelCatalog: async () => ({
+        defaultAccountId: "agy-ok",
+        accounts: [
+          {
+            id: "agy-cool",
+            isDefault: false,
+            authenticated: true,
+            defaultModel: "gemini-4-neon",
+            models: [{ id: "gemini-4-neon", label: "Gemini Neon", thinkingLevels: [] }],
+            quota: { available: true, groups: [] },
+          },
+          {
+            id: "agy-ok",
+            isDefault: true,
+            authenticated: true,
+            defaultModel: "gemini-4-neon",
+            models: [{ id: "gemini-4-neon", label: "Gemini Neon", thinkingLevels: [] }],
+            quota: {
+              available: true,
+              groups: [
+                {
+                  name: "Gemini",
+                  buckets: [{ id: "gem-1", disabled: false, remainingFraction: 0.72 }],
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    },
+    codexOpenAiService: {
+      getQuota: async () => { quotaCalls += 1; throw new Error("must not fetch live quota"); },
+      getModelCatalog: async () => ({
+        defaultAccountId: "cx-1",
+        accounts: [
+          {
+            id: "cx-1",
+            isDefault: true,
+            authenticated: true,
+            defaultModel: "gpt-5.4",
+            models: [{ id: "gpt-5.4", label: "GPT-5.4", thinkingLevels: [] }],
+            quota: {
+              available: true,
+              ordinaryUsageAllowed: false,
+              buckets: [
+                {
+                  limitId: "primary",
+                  limitName: "Primary",
+                  windows: [
+                    { id: "w1", label: "5h", usedPercent: 100, remainingPercent: 0, resetsAt: 1799100000 },
+                  ],
+                },
+              ],
+              fetchedAt: Date.now(),
+            },
+          },
+        ],
+      }),
+    },
+    claudeCodeService: {
+      isConfigured: () => true,
+      getDefaultModel: () => "claude-sonnet-4-6",
+      getQuota: async () => { quotaCalls += 1; throw new Error("must not fetch live quota"); },
+      getProfiles: () => [
+        {
+          id: "cl-1",
+          label: "Claude Low",
+          providerId: "anthropic",
+          isDefault: true,
+          configured: true,
+          defaultModel: "claude-sonnet-4-6",
+          models: [{ id: "claude-sonnet-4-6", label: "Sonnet", contextWindow: 200_000, supportsEffort: true }],
+          quota: {
+            available: true,
+            status: "active",
+            remainingPercent: 10,
+            fetchedAt: Date.now(),
+          },
+        },
+      ],
+    },
+    openAiCompatService: {
+      isConfigured: () => true,
+      getDefaultModel: () => "glm-5.3",
+      getQuota: async () => { quotaCalls += 1; throw new Error("must not fetch live quota"); },
+      getProfiles: () => [
+        {
+          id: "oa-exhausted",
+          label: "Exhausted",
+          providerId: "openrouter",
+          isDefault: false,
+          configured: true,
+          defaultModel: "glm-5.3",
+          models: [{ id: "glm-5.3", label: "GLM 5.3", contextWindow: 128_000, supportsEffort: false }],
+          quota: {
+            available: true,
+            status: "exhausted",
+            remainingPercent: 0,
+            resetsAt: "2026-12-26T00:00:00Z",
+            fetchedAt: Date.now(),
+          },
+        },
+        {
+          id: "oa-ok",
+          label: "Healthy",
+          providerId: "openrouter",
+          isDefault: true,
+          configured: true,
+          defaultModel: "glm-5.3",
+          models: [{ id: "glm-5.3", label: "GLM 5.3", contextWindow: 128_000, supportsEffort: false }],
+          quota: {
+            available: true,
+            status: "active",
+            remainingPercent: 64,
+            fetchedAt: Date.now(),
+          },
+        },
+      ],
+    },
+    taskManager,
+    scheduleManager,
+    modelCatalog: new ModelCatalogService(),
+    config: {
+      defaultAdapter: "codex",
+      defaultModel: "glm-5.3",
+      defaultThinkingLevel: null,
+      enabledModels: null,
+      providerOrder: ["agy-acp", "codex-openai", "claude-code", "codex"],
+    },
+  });
+
+  try {
+    const cats = await subagentManager.listValidModels({ excludeMuse: true });
+    assert.equal(quotaCalls, 0);
+
+    const agy = cats.find((c) => c.adapterId === "agy-acp");
+    assert.equal(agy?.quotaStatus, "ok");
+    const agyCool = agy?.accounts?.find((a) => a.id === "agy-cool");
+    assert.equal(agyCool?.quotaStatus, "exhausted");
+    assert.equal(agyCool?.cooldownUntil, activeCooldown);
+    const agyOk = agy?.accounts?.find((a) => a.id === "agy-ok");
+    assert.equal(agyOk?.quotaStatus, "ok");
+    assert.equal(agyOk?.quotaRemainingPercent, 72);
+
+    const cx = cats.find((c) => c.adapterId === "codex-openai");
+    assert.equal(cx?.quotaStatus, "exhausted");
+    assert.equal(cx?.accounts?.[0]?.quotaStatus, "exhausted");
+    assert.equal(cx?.accounts?.[0]?.quotaRemainingPercent, 0);
+    assert.equal(cx?.accounts?.[0]?.quotaResetsAt, 1799100000);
+
+    const cl = cats.find((c) => c.adapterId === "claude-code");
+    assert.equal(cl?.quotaStatus, "low");
+    assert.equal(cl?.accounts?.[0]?.quotaStatus, "low");
+    assert.equal(cl?.accounts?.[0]?.quotaRemainingPercent, 10);
+
+    const oa = cats.find((c) => c.adapterId === "codex");
+    assert.equal(oa?.quotaStatus, "ok");
+    assert.equal(oa?.accounts?.find((a) => a.id === "oa-exhausted")?.quotaStatus, "exhausted");
+    assert.equal(oa?.accounts?.find((a) => a.id === "oa-exhausted")?.quotaResetsAt, "2026-12-26T00:00:00Z");
+    assert.equal(oa?.accounts?.find((a) => a.id === "oa-ok")?.quotaStatus, "ok");
+    assert.equal(oa?.accounts?.find((a) => a.id === "oa-ok")?.quotaRemainingPercent, 64);
+  } finally {
+    wakeupDispatcher.disposeAll();
+    scheduleManager.shutdownAll();
+    await taskManager.shutdownAll(500);
+    closeStudioDatabase(db);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
