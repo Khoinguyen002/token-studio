@@ -150,3 +150,75 @@ test("Project default_adapter & default_thinking_level persist in DB v18 and res
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("POST/PATCH /api/sessions resolves default Muse accountId and rejects missing explicit Muse accountId with 400", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "studio-muse-default-"));
+  const db = openStudioDatabase(path.join(tmpRoot, "studio.db"));
+  const repo = new StudioRepository(db);
+  const registry = new AdapterRegistry({
+    maxConcurrentAgents: 2,
+    opencode: { serverUrl: "" },
+    acp: { command: "" },
+  });
+  const sessionManager = new AgentSessionManager(registry, repo);
+  const app = new Hono();
+  const deps = {
+    config: { tokenPlanApiKey: "", defaultAdapter: "muse", defaultModel: "Muse Web" },
+    repo,
+    sfClient: { getNode: async (id) => ({ id, name: id }), fsRequest: async () => ({ ok: true, entries: [] }) },
+    museService: {
+      getDefaultAccountId: () => "acc_muse_1",
+      hasAccount: (id) => id === "acc_muse_1" || id === "acc_muse_2",
+    },
+    sessionManager,
+    logStore: { getSessionContextStats: () => null, deleteSessionLogs: () => {} },
+    modelCatalog: { getModels: async () => ({ models: [] }) },
+  };
+  registerProjectRoutes(app, deps);
+  registerSessionRoutes(app, deps);
+
+  try {
+    const okRes = await app.request("/api/sessions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ kind: "conversation", nodeId: "node-1", adapterId: "muse" }),
+    });
+    assert.equal(okRes.status, 201);
+    const created = (await okRes.json()).session;
+    assert.equal(created.adapterId, "muse");
+    assert.equal(created.accountId, "acc_muse_1");
+
+    const badPost = await app.request("/api/sessions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        kind: "conversation",
+        nodeId: "node-1",
+        adapterId: "muse",
+        accountId: "acc_missing",
+      }),
+    });
+    assert.equal(badPost.status, 400);
+    assert.match((await badPost.json()).error, /MUSE_ACCOUNT_NOT_FOUND/);
+
+    const badPatch = await app.request(`/api/sessions/${created.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ accountId: "acc_missing" }),
+    });
+    assert.equal(badPatch.status, 400);
+    assert.match((await badPatch.json()).error, /MUSE_ACCOUNT_NOT_FOUND/);
+
+    const okPatch = await app.request(`/api/sessions/${created.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ accountId: "acc_muse_2" }),
+    });
+    assert.equal(okPatch.status, 200);
+    assert.equal((await okPatch.json()).session.accountId, "acc_muse_2");
+  } finally {
+    await sessionManager.abortAllAndShutdown();
+    closeStudioDatabase(db);
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

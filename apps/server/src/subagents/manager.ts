@@ -185,6 +185,7 @@ function chooseBestAgyAccount(
 export interface SubagentSessionHost {
   isSessionActive(sessionId: string): boolean;
   isSessionDeleting?(sessionId: string): boolean;
+  getActiveTurnSnapshot?(sessionId: string): { adapterId: string; accountId?: string } | null;
   getSessionWithLiveState(sessionId: string, options?: { turnLimit?: number }): SessionDetail | null;
   runTurn(
     params: {
@@ -968,18 +969,25 @@ export class SubagentManager {
       const parentHasProject = !opts?.parentSessionId
         ? true
         : Boolean(parentProject && parentProject.nodeId === parentForMuse?.nodeId && parentProject.path.trim());
+      const museAccounts = this.museService?.listAccountSummaries().map((acc) => ({
+        id: acc.id,
+        label: acc.label,
+        isDefault: acc.isDefault,
+        authenticated: acc.authConfigured,
+      })) ?? [];
       out.push({
         adapterId: "muse",
         label: "Muse",
         available: Boolean(this.museService?.isConfigured()) && parentHasProject,
         defaultModel: "Muse Web",
+        ...(museAccounts.length > 0 ? { accounts: museAccounts } : {}),
         models: [
           {
             id: "Muse Web",
             label: "Muse Web",
             thinkingLevels: [],
             description: parentHasProject
-              ? "Meta Muse Web via Noise-XX WS + Remote MCP (project read-only, 1 concurrent)"
+              ? "Meta Muse Web via Noise-XX WS + Remote MCP (project read-only, 1 concurrent per account)"
               : "Requires a project session (unavailable in standalone conversations)",
           },
         ],
@@ -1411,7 +1419,9 @@ export class SubagentManager {
       throw new Error("Could not resolve target provider and model.");
     }
 
-    if (!resolvedAccount) {
+    if (chosenProvider.adapterId === "muse" && this.museService) {
+      resolvedAccount = this.museService.resolveAccountIdStrict(resolvedAccount ?? undefined);
+    } else if (!resolvedAccount) {
       if (chosenProvider.adapterId === "agy-acp" && chosenProvider.accounts?.length) {
         resolvedAccount =
           chooseBestAgyAccount(chosenProvider.accounts, {
@@ -1614,17 +1624,19 @@ export class SubagentManager {
       const promptPreview = args.prompt.replace(/\s+/g, " ").trim().slice(0, 60);
       const title = (args.title?.trim() || `${role}: ${promptPreview}`).slice(0, 120);
 
+      const callerSnapshot = this.sessionHost.getActiveTurnSnapshot?.(parent.id);
+      const callerAdapterId = callerSnapshot?.adapterId ?? parent.adapterId;
       const ceilingPermissionMode =
-        ctx.allowElevatedFromMusePlanner && parent.adapterId === "muse"
+        ctx.allowElevatedFromMusePlanner && callerAdapterId === "muse"
           ? ctx.permissionMode
           : PERMISSION_RANK[ctx.permissionMode] < PERMISSION_RANK[parent.permissionMode]
             ? ctx.permissionMode
             : parent.permissionMode;
       const requestedPermissionMode = capPermissionMode(ceilingPermissionMode, args.permissionMode);
 
-      if (parent.adapterId === "muse" && resolvedSpec.adapterId === "muse") {
+      if (callerAdapterId === "muse" && resolvedSpec.adapterId === "muse") {
         throw new Error(
-          "Muse Planner không thể spawn subagent Muse khác (tránh deadlock 1-slot). Hãy chọn codex, codex-openai, claude-code hoặc agy-acp.",
+          "Muse Planner không thể spawn subagent Muse khác (tránh deadlock). Hãy chọn codex, codex-openai, claude-code hoặc agy-acp.",
         );
       }
 
@@ -1633,9 +1645,11 @@ export class SubagentManager {
         if (!project || project.nodeId !== parent.nodeId || !project.path.trim()) {
           throw new Error("Muse subagent chỉ hỗ trợ trong phiên thuộc Project có thư mục riêng.");
         }
-        if (!this.museService?.isConfigured()) {
+        if (!this.museService?.isConfigured(resolvedSpec.accountId ?? undefined)) {
           throw new Error(
-            "Muse chưa được cấu hình cookie. Cấu hình trong Settings → Providers → Muse trước.",
+            resolvedSpec.accountId
+              ? `Muse account "${resolvedSpec.accountId}" chưa được cấu hình cookie. Cấu hình trong Settings → Providers → Muse trước.`
+              : "Muse chưa được cấu hình cookie. Cấu hình trong Settings → Providers → Muse trước.",
           );
         }
       }
@@ -1801,10 +1815,12 @@ export class SubagentManager {
     const parent = ctx.allowElevatedFromMusePlanner
       ? this.repo.getSession(ctx.sessionId)
       : null;
+    const callerSnapshot = this.sessionHost.getActiveTurnSnapshot?.(ctx.sessionId);
+    const callerAdapterId = callerSnapshot?.adapterId ?? parent?.adapterId;
     const museElevated = Boolean(
       ctx.allowElevatedFromMusePlanner &&
-        parent?.adapterId === "muse" &&
-        parent.sessionType !== "sub",
+        callerAdapterId === "muse" &&
+        parent?.sessionType !== "sub",
     );
     const effectivePermissionMode: PermissionMode =
       sub.adapterId === "muse"
@@ -1820,9 +1836,11 @@ export class SubagentManager {
       if (!project || project.nodeId !== sub.nodeId || !project.path.trim()) {
         throw new Error("Muse subagent chỉ hỗ trợ trong phiên thuộc Project có thư mục riêng.");
       }
-      if (!this.museService?.isConfigured()) {
+      if (!this.museService?.isConfigured(sub.accountId ?? undefined)) {
         throw new Error(
-          "Muse chưa được cấu hình cookie. Cấu hình trong Settings → Providers → Muse trước.",
+          sub.accountId
+            ? `Muse account "${sub.accountId}" chưa được cấu hình cookie. Cấu hình trong Settings → Providers → Muse trước.`
+            : "Muse chưa được cấu hình cookie. Cấu hình trong Settings → Providers → Muse trước.",
         );
       }
     }
@@ -2112,15 +2130,27 @@ export class SubagentManager {
 
     // Deadlock guard: if any target subagent is queued waiting for a concurrency slot,
     // or shares a max=1 concurrency pool with the caller, blocking this turn would deadlock.
+    const parentSnapshot = this.sessionHost.getActiveTurnSnapshot?.(parent.id);
+    const parentAdapterId = parentSnapshot?.adapterId ?? parent.adapterId;
+    const parentAccountId =
+      parentSnapshot?.accountId ?? parent.accountId ?? this.museService?.getDefaultAccountId() ?? "default";
     const parentBucket =
-      parent.adapterId === "muse" ? "muse" : resolveConcurrencyProviderBucket(parent.adapterId);
+      parentAdapterId === "muse"
+        ? `muse:${parentAccountId}`
+        : resolveConcurrencyProviderBucket(parentAdapterId);
     for (const sub of snapshots) {
       if (sub.status !== "queued" && sub.status !== "running") continue;
+      const subMuseAccountId =
+        sub.adapterId === "muse"
+          ? (sub.accountId ?? this.museService?.getDefaultAccountId() ?? "default")
+          : undefined;
       const subBucket =
-        sub.adapterId === "muse" ? "muse" : resolveConcurrencyProviderBucket(sub.adapterId);
+        sub.adapterId === "muse"
+          ? `muse:${subMuseAccountId}`
+          : resolveConcurrencyProviderBucket(sub.adapterId);
       const stats =
         sub.adapterId === "muse"
-          ? (this.museService?.slotStats() ?? { active: 0, queued: 0, max: 1 })
+          ? (this.museService?.slotStats(subMuseAccountId) ?? { active: 0, queued: 0, max: 1 })
           : this.registry.concurrency.statsFor(sub.adapterId);
       const isQueuedBlocked = sub.status === "queued" && subBucket === parentBucket;
       const isSingleSlotSamePool =

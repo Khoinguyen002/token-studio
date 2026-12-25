@@ -1349,11 +1349,15 @@ test("muse-planner: approval-gated subagent orchestration, nested subagent block
     ...MUSE_SUBAGENT_TOOL_NAMES,
   ]);
 
-  // Subagent Muse sees only 8 read tools and cannot spawn nested subagents
+  // Multi-account stable tools/list exposes the full planner+subagent superset for all leases;
+  // subagent leases are enforced at executeTool (cannot spawn or send to nested subagents).
   setTurnHook(async (req) => {
     const lt = /leaseToken:\s*([a-f0-9]{32})/.exec(req.prompt)[1];
     const subList = await (await mcpCall({ jsonrpc: "2.0", id: 2, method: "tools/list" })).json();
-    assert.deepEqual(subList.result.tools.map((t) => t.name), [...MUSE_READ_ONLY_TOOL_NAMES]);
+    assert.deepEqual(subList.result.tools.map((t) => t.name), [
+      ...MUSE_READ_ONLY_TOOL_NAMES,
+      ...MUSE_SUBAGENT_TOOL_NAMES,
+    ]);
     const nested = await (await mcpCall({
       jsonrpc: "2.0",
       id: 3,
@@ -1362,6 +1366,14 @@ test("muse-planner: approval-gated subagent orchestration, nested subagent block
     })).json();
     assert.equal(nested.result.isError, true);
     assert.match(nested.result.content[0].text, /nested subagents/i);
+    const nestedSend = await (await mcpCall({
+      jsonrpc: "2.0",
+      id: 30,
+      method: "tools/call",
+      params: { name: "send_to_subagent", arguments: { leaseToken: lt, subagentId: "sub-1", message: "ping" } },
+    })).json();
+    assert.equal(nestedSend.result.isError, true);
+    assert.match(nestedSend.result.content[0].text, /nested subagents/i);
     return { threadId: "t-sub", text: "ok" };
   });
   await runTurn({ writable: false, isSubagent: true });
@@ -1417,7 +1429,7 @@ test("muse-planner: approval-gated subagent orchestration, nested subagent block
       params: { name: "spawn_subagent", arguments: { leaseToken: lt, adapterId: "muse", role: "R", prompt: "p" } },
     })).json();
     assert.equal(museReject.result.isError, true);
-    assert.match(museReject.result.content[0].text, /deadlock/i);
+    assert.match(museReject.result.content[0].text, /không thể spawn subagent Muse khác/i);
 
     // Auto-approved spawn executes immediately with default acceptEdits and allowElevatedFromMusePlanner
     const okSpawnRes = await (await mcpCall({
@@ -1769,4 +1781,303 @@ test("muse-inbound: attachment-only turn with empty prompt uses default Vietname
   } finally {
     rmSync(attachRoot, { recursive: true, force: true });
   }
+});
+
+test("multi-account Muse: parallel barrier across A & B, FIFO within A, hash-keyed lease isolation & scoped revoke/rotate", async () => {
+  const cfgDir = mkdtempSync(path.join(tmpdir(), "muse-multi-cfg-"));
+  const app = new Hono();
+  const events = [];
+  const activeByAcc = new Map();
+  const seqByAcc = new Map();
+  let bothRunningResolve;
+  const bothRunning = new Promise((r) => { bothRunningResolve = r; });
+  let releaseBarrier;
+  const barrier = new Promise((r) => { releaseBarrier = r; });
+  const leaseTokens = [];
+  const turnOrderA = [];
+  const invalidated = [];
+  let busyHookAccount = null;
+
+  const service = new MuseService({
+    configDir: cfgDir,
+    token: INITIAL_TOKEN,
+    allowedHostSet: new Set([HOST]),
+    lifecycleHooks: {
+      hasActiveTurnForAccount: (id) => busyHookAccount === id,
+      onInvalidateAccountSessions: (id) => invalidated.push(id),
+    },
+    transportFactory: (accountId) => ({
+      isConnected: () => true,
+      async reload() {},
+      async test() { return { ok: true, vmIdPrefix: accountId.slice(0, 4), latencyMs: 5, error: null }; },
+      async runTurn(req, cb) {
+        const lt = /leaseToken:\s*([a-f0-9]{32})/.exec(req.prompt)?.[1];
+        if (lt) leaseTokens.push(lt);
+        const seq = (seqByAcc.get(accountId) ?? 0) + 1;
+        seqByAcc.set(accountId, seq);
+        activeByAcc.set(accountId, (activeByAcc.get(accountId) ?? 0) + 1);
+        assert.equal(activeByAcc.get(accountId), 1, `account ${accountId} must stay 1-slot`);
+        if (accountId === accA.id) turnOrderA.push(`start:${seq}`);
+        if (seq === 1) {
+          if (activeByAcc.get(accA.id) === 1 && activeByAcc.get(accB.id) === 1) {
+            bothRunningResolve();
+          }
+          await barrier;
+        }
+        cb.onDelta?.(`ok:${accountId}:${seq}`);
+        if (accountId === accA.id) turnOrderA.push(`end:${seq}`);
+        activeByAcc.set(accountId, 0);
+        return { threadId: `thread-${accountId}`, text: "done" };
+      },
+      close() {},
+    }),
+  });
+  service.registerApiRoutes(app);
+  app.all("/muse-mcp", (c) => service.handleMcpRequest(c));
+
+  const createA = await app.request("/api/muse/accounts", {
+    method: "POST",
+    headers: { host: HOST, "content-type": "application/json" },
+    body: JSON.stringify({ label: "Acc A", cookie: "hatch_sess=cookie_secret_account_A_1111111" }),
+  });
+  assert.equal(createA.status, 201);
+  const accA = (await createA.json()).account;
+
+  const createB = await app.request("/api/muse/accounts", {
+    method: "POST",
+    headers: { host: HOST, "content-type": "application/json" },
+    body: JSON.stringify({ label: "Acc B", cookie: "hatch_sess=cookie_secret_account_B_2222222" }),
+  });
+  assert.equal(createB.status, 201);
+  const accB = (await createB.json()).account;
+
+  const sf = { async fsRequest() { return { id: "1", ok: true, entries: [] }; } };
+  const baseInput = (accountId, sessionId, turnId) => ({
+    accountId,
+    sessionId,
+    turnId,
+    node: "n",
+    base: "demo",
+    prompt: "hello",
+    sf,
+    emit: (e) => events.push(e),
+    signal: AbortSignal.timeout(5_000),
+    writable: false,
+  });
+
+  try {
+    // 1. Parallel across A & B, while 2nd turn on A queues behind 1st turn on A
+    const pA1 = service.runTurn(baseInput(accA.id, "s-a1", "t-a1"));
+    const pB1 = service.runTurn(baseInput(accB.id, "s-b1", "t-b1"));
+    await bothRunning;
+    assert.equal(service.isBusy(accA.id), true);
+    assert.equal(service.isBusy(accB.id), true);
+
+    const statusDuring = await (await app.request("/api/muse/status", { headers: { host: HOST } })).json();
+    assert.equal(statusDuring.leases.length, 2);
+    for (const lt of leaseTokens) {
+      assert.doesNotMatch(JSON.stringify(statusDuring), new RegExp(lt));
+    }
+
+    // Admission gate: PATCH rejected with 409 while busy
+    const busyPatch = await app.request(`/api/muse/accounts/${accA.id}`, {
+      method: "PATCH",
+      headers: { host: HOST, "content-type": "application/json" },
+      body: JSON.stringify({ cookie: "hatch_sess=new_cookie_during_turn_333333" }),
+    });
+    assert.equal(busyPatch.status, 409);
+
+    const pA2 = service.runTurn(baseInput(accA.id, "s-a2", "t-a2"));
+    releaseBarrier();
+    await Promise.all([pA1, pB1, pA2]);
+    assert.deepEqual(turnOrderA, ["start:1", "end:1", "start:2", "end:2"]);
+
+    // 2. Empty revoke body returns 400
+    const badRevoke = await app.request("/api/muse/lease/revoke", {
+      method: "POST",
+      headers: { host: HOST, "content-type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    assert.equal(badRevoke.status, 400);
+
+    // 3. Lifecycle hook busy (queued turn) returns 409
+    busyHookAccount = accA.id;
+    const queuedPatch = await app.request(`/api/muse/accounts/${accA.id}`, {
+      method: "PATCH",
+      headers: { host: HOST, "content-type": "application/json" },
+      body: JSON.stringify({ cookie: "hatch_sess=new_cookie_queued_444444444" }),
+    });
+    assert.equal(queuedPatch.status, 409);
+    busyHookAccount = null;
+
+    // 4. Cookie change triggers onInvalidateAccountSessions
+    const okPatch = await app.request(`/api/muse/accounts/${accA.id}`, {
+      method: "PATCH",
+      headers: { host: HOST, "content-type": "application/json" },
+      body: JSON.stringify({ cookie: "hatch_sess=rotated_cookie_555555555555" }),
+    });
+    assert.equal(okPatch.status, 200);
+    assert.ok(invalidated.includes(accA.id));
+
+    // 5. rotateToken revokes all active leases & scoped revoke({ turnId }) kills only targeted lease
+    let revokeHoldResolve;
+    const revokeHold = new Promise((r) => { revokeHoldResolve = r; });
+    const service2 = new MuseService({
+      configDir: cfgDir,
+      token: INITIAL_TOKEN,
+      allowedHostSet: new Set([HOST]),
+      transportFactory: () => ({
+        isConnected: () => true,
+        async reload() {},
+        async test() { return { ok: true, vmIdPrefix: "aa", latencyMs: 1, error: null }; },
+        async runTurn(req) {
+          await new Promise((resolve, reject) => {
+            if (req.signal.aborted) {
+              reject(new Error("aborted"));
+              return;
+            }
+            req.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+            revokeHold.then(resolve);
+          });
+          return { threadId: "t-hold", text: "ok" };
+        },
+        close() {},
+      }),
+    });
+    const app2 = new Hono();
+    service2.registerApiRoutes(app2);
+    const heldA = service2.runTurn(baseInput(accA.id, "s-h1", "t-h1")).catch((e) => e);
+    const heldB = service2.runTurn(baseInput(accB.id, "s-h2", "t-h2")).catch((e) => e);
+    await new Promise((r) => setTimeout(r, 20));
+    const revokeOne = await app2.request("/api/muse/lease/revoke", {
+      method: "POST",
+      headers: { host: HOST, "content-type": "application/json" },
+      body: JSON.stringify({ turnId: "t-h1" }),
+    });
+    assert.equal(revokeOne.status, 200);
+    assert.equal((await revokeOne.json()).revokedCount, 1);
+    const resA = await heldA;
+    assert.ok(resA instanceof Error);
+    assert.equal(service2.isBusy(accB.id), true);
+    service2.rotateToken();
+    const resB = await heldB;
+    assert.ok(resB instanceof Error);
+    revokeHoldResolve();
+    await service2.closeAll();
+    await service.closeAll();
+  } finally {
+    rmSync(cfgDir, { recursive: true, force: true });
+  }
+});
+
+test("MuseAccountStore: legacy migration once, no resurrection on delete, corrupt fails loud, strict resolver", async () => {
+  const { MuseAccountStore, MuseAccountNotFoundError, MuseStoreError } = await import("../../dist/agent/muse-store.js");
+  const cfgDir = mkdtempSync(path.join(tmpdir(), "muse-store-test-"));
+  try {
+    writeFileSync(
+      path.join(cfgDir, "muse-auth.json"),
+      JSON.stringify({ cookie: "hatch_sess=legacy_cookie_secret_999999", proxyUrl: "" }),
+      { mode: 0o600 },
+    );
+    const store1 = new MuseAccountStore({ configDir: cfgDir });
+    const migrated = store1.listAccounts();
+    assert.equal(migrated.length, 1);
+    assert.equal(migrated[0].id, "default");
+    assert.throws(() => store1.resolveAccountForRequest("missing-id"), MuseAccountNotFoundError);
+
+    store1.deleteAccount("default");
+    // Recreating store must NOT resurrect legacy muse-auth.json
+    const store2 = new MuseAccountStore({ configDir: cfgDir });
+    assert.equal(store2.listAccounts().length, 0);
+    assert.equal(store2.resolveAccountForRequest(undefined), null);
+
+    // Corrupt registry fails loud
+    writeFileSync(path.join(cfgDir, "muse-accounts.json"), "{broken json", { mode: 0o600 });
+    assert.throws(() => new MuseAccountStore({ configDir: cfgDir }), MuseStoreError);
+  } finally {
+    rmSync(cfgDir, { recursive: true, force: true });
+  }
+});
+
+test("multi-account Muse: handover fail-closed secret check & subagent arg redaction", async () => {
+  const secretVal = "sk-live-super-secret-value-1234567890";
+  const spawnedArgs = [];
+  let capturedPrompt = "";
+  const serviceRed = new MuseService({
+    token: INITIAL_TOKEN,
+    allowedHostSet: new Set([HOST]),
+    redactContext: {
+      getExactSecrets: () => [{ label: "API_KEY", value: secretVal }],
+      getCustomPatterns: () => [],
+    },
+    authConfig: { cookie: "hatch_sess=cookie_redact_test_222222222", proxyUrl: "", nodeId: "n" },
+    transport: {
+      isConnected: () => true,
+      async reload() {},
+      async test() { return { ok: true, vmIdPrefix: "aa", latencyMs: 1, error: null }; },
+      async runTurn(req) {
+        capturedPrompt = req.prompt;
+        const lt = /leaseToken:\s*([a-f0-9]{32})/.exec(req.prompt)?.[1];
+        const app = new Hono();
+        serviceRed.registerApiRoutes(app);
+        app.all("/muse-mcp", (c) => serviceRed.handleMcpRequest(c));
+        await app.request("/muse-mcp", {
+          method: "POST",
+          headers: {
+            host: HOST,
+            authorization: `Bearer ${INITIAL_TOKEN}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: {
+              name: "spawn_subagent",
+              arguments: {
+                leaseToken: lt,
+                role: `role ${secretVal}`,
+                title: `title ${secretVal}`,
+                prompt: `do work with ${secretVal}`,
+              },
+            },
+          }),
+        });
+        return { threadId: "t-red", text: "ok" };
+      },
+      close() {},
+    },
+    subagentManager: {
+      async listValidModels() { return []; },
+      async spawnSubagent(_ctx, args) {
+        spawnedArgs.push(args);
+        return { subagentId: "s1", status: "running", role: args.role, permissionMode: "acceptEdits" };
+      },
+      async sendToSubagent() { return { ok: true, subagentId: "s1", delivery: "queued" }; },
+      listSubagents() { return []; },
+      readSubagent() { return {}; },
+      async stopSubagent() { return { ok: true, subagentId: "s1" }; },
+      async closeSubagent() { return { ok: true, subagentId: "s1" }; },
+    },
+  });
+
+  await serviceRed.runTurn({
+    sessionId: "s-red",
+    turnId: "t-red",
+    node: "n",
+    base: "demo",
+    prompt: "continue",
+    handoverContext: `Prior output leaked ${secretVal} and leaseToken: 0123456789abcdef0123456789abcdef`,
+    sf: { async fsRequest() { return { id: "1", ok: true }; } },
+    emit: () => {},
+    signal: AbortSignal.timeout(5_000),
+    writable: false,
+  });
+  assert.doesNotMatch(capturedPrompt, new RegExp(secretVal));
+  assert.doesNotMatch(capturedPrompt, /0123456789abcdef0123456789abcdef/);
+  assert.equal(spawnedArgs.length, 1);
+  assert.doesNotMatch(spawnedArgs[0].role, new RegExp(secretVal));
+  assert.doesNotMatch(spawnedArgs[0].title, new RegExp(secretVal));
+  assert.doesNotMatch(spawnedArgs[0].prompt, new RegExp(secretVal));
+  await serviceRed.closeAll();
 });

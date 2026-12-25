@@ -16,6 +16,7 @@ const BLOCKED_SEGMENTS = new Set([
   "codex-openai-home",
   "agy-home",
   "claude-home",
+  "muse-profiles",
   "ssh-fleet",
   "infisical",
   "vault",
@@ -32,6 +33,8 @@ const BLOCKED_BASENAMES = new Set([
   "runtime.token",
   "muse-mcp.token",
   "muse-auth.json",
+  "muse-accounts.json",
+  "muse-action-id.json",
   "config.json",
   "auth.json",
   "credentials.json",
@@ -62,6 +65,10 @@ const BLOCKED_BASENAME_PREFIXES = [
   "id_ed25519.",
   "id_ecdsa.",
   "id_dsa.",
+  "muse-auth.json.tmp-",
+  "muse-mcp.token.tmp-",
+  "muse-accounts.json.tmp-",
+  "muse-action-id.json.tmp-",
 ];
 
 const BLOCKED_EXTENSIONS = new Set([
@@ -107,6 +114,8 @@ const TOKEN_REPLACEMENTS: Array<{ regex: RegExp; replace: string }> = [
   { regex: /(?<![A-Za-z0-9_-])sk-sp-[A-Za-z0-9_-]{8,}/g, replace: "[REDACTED_SECRET]" },
   { regex: /(?<![A-Za-z0-9_-])sk-(?:proj-|ant-|or-v1-)?[A-Za-z0-9_-]{16,}/g, replace: "[REDACTED_SECRET]" },
   { regex: /(?<![A-Za-z0-9_-])muse_mcp_[A-Za-z0-9_-]{16,}/g, replace: "[REDACTED_SECRET]" },
+  { regex: /(?<=leaseToken\s*:\s*)[a-fA-F0-9]{16,}/g, replace: "[REDACTED_MUSE_LEASE]" },
+  { regex: /("leaseToken"\s*:\s*")[a-fA-F0-9]{16,}(")/g, replace: "$1[REDACTED_MUSE_LEASE]$2" },
   { regex: /(?<![A-Za-z0-9_-])gh[pousr]_[A-Za-z0-9]{20,}/g, replace: "[REDACTED_SECRET]" },
   { regex: /(?<![A-Za-z0-9_-])github_pat_[A-Za-z0-9_]{20,}/g, replace: "[REDACTED_SECRET]" },
   { regex: /(?<![A-Za-z0-9_-])xox[baprs]-[A-Za-z0-9-]{10,}/g, replace: "[REDACTED_SECRET]" },

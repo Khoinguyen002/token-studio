@@ -49,7 +49,7 @@ import type { StudioRepository } from "../db/repository.js";
 import { resolveTurnExtensions, type SkillProjectTarget } from "../extensions/manager.js";
 import type { LoggerBus } from "../logging/bus.js";
 import type { LlmProxyLiveEvent, LlmProxyManager } from "../logging/llm-proxy.js";
-import { redactString } from "../logging/redact.js";
+import { redactString, type RedactContext } from "../logging/redact.js";
 import { traceEdit, type EditTrace } from "../nodes/edit-diagnostics.js";
 import type { LogStore } from "../logging/store.js";
 import { resolveNodeScopedPath } from "../nodes/paths.js";
@@ -75,6 +75,7 @@ export interface SessionObservability {
   store: LogStore;
   bus: LoggerBus;
   proxy: LlmProxyManager;
+  redactContext?: RedactContext;
   getNativeProxy?: () => { url: string };
 }
 
@@ -95,9 +96,16 @@ export interface SessionTaskServices {
   codexOpenAiService?: import("../codex-openai/service.js").CodexOpenAiService;
   claudeCodeService?: import("../claude-code/service.js").ClaudeCodeService;
   openAiCompatService?: import("../openai-compat/service.js").OpenAiCompatService;
+  museService?: MuseService;
 }
 
-import { getDefaultMuseService, runMuse } from "./muse.js";
+import {
+  getDefaultMuseService,
+  MuseAccountNotFoundError,
+  MuseThreadNotFoundError,
+  runMuse,
+  type MuseService,
+} from "./muse.js";
 
 function isCodexHubAdapter(id: AdapterId): boolean {
   return id === "codex" || id === "codex-openai";
@@ -432,7 +440,11 @@ function compactSingleLine(raw: string, maxLen: number): string {
   return flat.length > maxLen ? `${flat.slice(0, maxLen)}…` : flat;
 }
 
-function summarizeTurnTools(tools: StoredToolTrace[], isRecent: boolean): string {
+function summarizeTurnTools(
+  tools: StoredToolTrace[],
+  isRecent: boolean,
+  redactContext?: RedactContext,
+): string {
   // Exclude self-referential history retrieval tool calls so repeated switches don't echo old lookups.
   const filteredTools = tools.filter((tl) => !HISTORY_MCP_TOOL_RE.test(tl.name));
   if (filteredTools.length === 0) return "";
@@ -469,13 +481,14 @@ function summarizeTurnTools(tools: StoredToolTrace[], isRecent: boolean): string
     const tl = filteredTools[idx]!;
     const rawIn = redactString(
       typeof tl.input === "string" ? tl.input : JSON.stringify(tl.input ?? {}),
+      redactContext,
     );
     const inSnippet = compactSingleLine(rawIn, 120);
     const includeOutput =
       Boolean(tl.output?.trim()) &&
       (tl.isError || (isRecent && IMPORTANT_TOOL_RE.test(tl.name)));
     const outSnippet = includeOutput
-      ? ` -> ${compactSingleLine(redactString(tl.output!), tl.isError ? 160 : 90)}`
+      ? ` -> ${compactSingleLine(redactString(tl.output!, redactContext), tl.isError ? 160 : 90)}`
       : "";
     return `${tl.name}${tl.isError ? "(err)" : ""}(${inSnippet})${outSnippet}`;
   });
@@ -493,13 +506,14 @@ function handoverBudgetForModel(model: string): number {
 
 function buildCompactInputTranscript(
   session: SessionDetail,
-  opts?: { maxChars?: number },
+  opts?: { maxChars?: number; redactContext?: RedactContext },
 ): string {
   const MAX_CHARS = opts?.maxChars ?? 100_000;
+  const rctx = opts?.redactContext;
   const parts: string[] = [];
 
   if (session.compactedSummary?.trim()) {
-    parts.push(`[PREVIOUS COMPACTED SUMMARY]\n${redactString(session.compactedSummary.trim())}`);
+    parts.push(`[PREVIOUS COMPACTED SUMMARY]\n${redactString(session.compactedSummary.trim(), rctx)}`);
   }
 
   const turns = session.turns;
@@ -510,18 +524,18 @@ function buildCompactInputTranscript(
     const promptCap = isRecent ? 6000 : 1800;
     const textCap = isRecent ? 10_000 : 2800;
     // Redact secrets BEFORE truncating so partial tokens are never leaked across providers.
-    const promptPart = truncateHeadTail(redactString(t.prompt), promptCap);
-    const textPart = truncateHeadTail(redactString(t.text), textCap);
+    const promptPart = truncateHeadTail(redactString(t.prompt, rctx), promptCap);
+    const textPart = truncateHeadTail(redactString(t.text, rctx), textCap);
     const attachmentsLine =
       t.attachedContext && t.attachedContext.length > 0
         ? `ATTACHMENTS: ${t.attachedContext
             .map((a) => {
-              const label = a.name || a.path;
-              return a.mimeType ? `${label} (${a.mimeType})` : label;
+              const label = redactString(a.name || a.path, rctx);
+              return a.mimeType ? `${label} (${redactString(a.mimeType, rctx)})` : label;
             })
             .join(", ")}`
         : "";
-    const toolSummary = summarizeTurnTools(t.tools, isRecent);
+    const toolSummary = summarizeTurnTools(t.tools, isRecent, rctx);
 
     const block = [
       `=== Turn #${t.seq} [${t.adapterId} / ${t.model} | ${t.status}] ===`,
@@ -529,14 +543,14 @@ function buildCompactInputTranscript(
       attachmentsLine,
       toolSummary,
       textPart ? `ASSISTANT: ${textPart}` : "",
-      t.error ? `ERROR: ${redactString(t.error)}` : "",
+      t.error ? `ERROR: ${redactString(t.error, rctx)}` : "",
     ]
       .filter(Boolean)
       .join("\n");
     parts.push(block);
   }
 
-  const joined = parts.join("\n\n");
+  const joined = redactString(parts.join("\n\n"), rctx);
   if (joined.length <= MAX_CHARS) return joined;
   const headBudget = Math.floor(MAX_CHARS * 0.25);
   const tailBudget = Math.max(10_000, MAX_CHARS - headBudget - 120);
@@ -1253,6 +1267,40 @@ export class AgentSessionManager {
     return this.openAiCompatTitleQueues.has(`codex:${profileId}`);
   }
 
+  hasActiveTurnForMuseAccount(accountId: string): boolean {
+    const museSvc = this.taskServices?.museService ?? getDefaultMuseService();
+    const defaultId = museSvc?.getDefaultAccountId() ?? "default";
+    const matchesAccount = (candidate: string | null | undefined): boolean =>
+      (candidate && candidate.trim() ? candidate.trim() : defaultId) === accountId;
+    for (const rt of this.activeTurns.values()) {
+      if (rt.adapterId === "muse" && matchesAccount(rt.accountId)) {
+        return true;
+      }
+    }
+    for (const sessionId of this.compactingSessions) {
+      const s = this.repo.getSession(sessionId);
+      if (s && s.adapterId === "muse" && matchesAccount(s.accountId)) {
+        return true;
+      }
+    }
+    const queued = this.repo.listQueuedTargetsForAdapter("muse");
+    for (const q of queued) {
+      if (matchesAccount(q.accountId)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  getActiveTurnSnapshot(sessionId: string): { adapterId: string; accountId?: string } | null {
+    const rt = this.activeTurns.get(sessionId);
+    if (!rt?.adapterId) return null;
+    return {
+      adapterId: rt.adapterId,
+      ...(rt.accountId ? { accountId: rt.accountId } : {}),
+    };
+  }
+
   /**
    * Resolve the provider/model prefs a queued message should run with.
    * User-queued messages follow the session's CURRENT selection: the picker can be
@@ -1330,6 +1378,32 @@ export class AgentSessionManager {
         );
       }
     }
+    if (input.adapterId === "muse") {
+      const museSvc = this.taskServices?.museService ?? getDefaultMuseService();
+      if (!museSvc) {
+        throw new SessionQueueError(
+          "Muse chưa được khởi tạo. Mở Settings → Providers → Muse để cài đặt.",
+          400,
+        );
+      }
+      let resolvedId: string | null = null;
+      try {
+        resolvedId = museSvc.resolveAccountIdStrict(input.accountId);
+      } catch (err) {
+        if (err instanceof MuseAccountNotFoundError) {
+          throw new SessionQueueError(err.message, 404);
+        }
+        throw err;
+      }
+      if (!resolvedId || !museSvc.isConfigured(resolvedId)) {
+        throw new SessionQueueError(
+          resolvedId
+            ? `Muse account "${resolvedId}" chưa cấu hình cookie. Mở Settings → Providers → Muse để cài đặt.`
+            : "Muse chưa được cấu hình cookie. Mở Settings → Providers → Muse để cài đặt.",
+          400,
+        );
+      }
+    }
   }
 
   private async maybeDrainQueue(sessionId: string): Promise<void> {
@@ -1359,6 +1433,13 @@ export class AgentSessionManager {
       peekPrefs.adapterId === "claude-code" &&
       !peekPrefs.accountId &&
       !this.taskServices?.claudeCodeService?.isConfigured()
+    ) {
+      return;
+    }
+    if (
+      peekPrefs.adapterId === "muse" &&
+      !peekPrefs.accountId &&
+      !(this.taskServices?.museService ?? getDefaultMuseService())?.isConfigured()
     ) {
       return;
     }
@@ -1401,12 +1482,18 @@ export class AgentSessionManager {
     const session = this.repo.getSession(params.sessionId);
     if (!session) throw new SessionQueueError("Session not found.", 404);
     const sameFamily = engineFamily(params.adapterId) === engineFamily(session.adapterId);
-    const snapshotAccountId =
+    let snapshotAccountId =
       params.accountId !== undefined
         ? params.accountId
         : sameFamily
           ? (session.accountId ?? null)
           : null;
+    if (params.adapterId === "muse" && params.trigger && params.trigger !== "user") {
+      const museSvc = this.taskServices?.museService ?? getDefaultMuseService();
+      if (museSvc) {
+        snapshotAccountId = museSvc.resolveAccountIdStrict(snapshotAccountId ?? undefined);
+      }
+    }
     const snapshotThinking =
       params.thinkingLevel !== undefined
         ? params.thinkingLevel
@@ -1670,11 +1757,14 @@ export class AgentSessionManager {
       const transcriptTurns = keepSummary
         ? remaining.filter((t) => t.seq > (detail.compactedUpToSeq ?? 0))
         : remaining;
-      const transcript = buildCompactInputTranscript({
-        ...detail,
-        turns: transcriptTurns,
-        compactedSummary: keepSummary ? detail.compactedSummary : undefined,
-      });
+      const transcript = buildCompactInputTranscript(
+        {
+          ...detail,
+          turns: transcriptTurns,
+          compactedSummary: keepSummary ? detail.compactedSummary : undefined,
+        },
+        { redactContext: this.obs?.redactContext },
+      );
       const lastSeq = remaining[remaining.length - 1]!.seq;
       this.repo.setSessionCompaction(sessionId, {
         summary: transcript,
@@ -2209,15 +2299,34 @@ export class AgentSessionManager {
           : sameSessionFamily
             ? session.accountId
             : undefined;
-    const resolvedAccountId = isHubAgyAcp
-      ? this.taskServices?.agyManager?.resolveHubAccountId(requestedAccountId)
-      : params.adapterId === "codex-openai"
-        ? this.taskServices?.codexOpenAiService?.resolveAccountId(requestedAccountId)
-        : params.adapterId === "claude-code"
-          ? this.taskServices?.claudeCodeService?.resolveProfileId(requestedAccountId)
-          : params.adapterId === "codex"
-            ? this.taskServices?.openAiCompatService?.resolveProfileId(requestedAccountId)
-            : undefined;
+    let resolvedAccountId: string | undefined;
+    if (isHubAgyAcp) {
+      resolvedAccountId = this.taskServices?.agyManager?.resolveHubAccountId(requestedAccountId);
+    } else if (params.adapterId === "codex-openai") {
+      resolvedAccountId =
+        this.taskServices?.codexOpenAiService?.resolveAccountId(requestedAccountId);
+    } else if (params.adapterId === "claude-code") {
+      resolvedAccountId =
+        this.taskServices?.claudeCodeService?.resolveProfileId(requestedAccountId);
+    } else if (params.adapterId === "codex") {
+      resolvedAccountId =
+        this.taskServices?.openAiCompatService?.resolveProfileId(requestedAccountId);
+    } else if (params.adapterId === "muse") {
+      const museSvc = this.taskServices?.museService ?? getDefaultMuseService();
+      if (museSvc) {
+        try {
+          resolvedAccountId = museSvc.resolveAccountIdStrict(requestedAccountId) ?? undefined;
+        } catch (err) {
+          if (err instanceof MuseAccountNotFoundError) {
+            rejectTurn("account-not-found", err.code, err.message, 404);
+            return;
+          }
+          throw err;
+        }
+      } else {
+        resolvedAccountId = requestedAccountId;
+      }
+    }
 
     let resolvedThinkingLevel = !supportsThinking
       ? undefined
@@ -2249,7 +2358,7 @@ export class AgentSessionManager {
 
     // Lazy cross-provider / cross-account handover: only reset native thread
     // when a turn actually starts on a different engine family (or different
-    // Codex Official / Claude Code isolated profile).
+    // Codex Official / Claude Code / Muse isolated account/profile).
     let externalSessionId = session.externalSessionId;
     let priorDetail: SessionDetail | null = null;
     const getPriorDetail = (): SessionDetail | null => {
@@ -2272,7 +2381,8 @@ export class AgentSessionManager {
         ? lastPriorTurn.accountId
         : undefined) ??
       ((engineFamily(ownerAdapterId) === "claude-code" ||
-        engineFamily(ownerAdapterId) === "token-plan") &&
+        engineFamily(ownerAdapterId) === "token-plan" ||
+        engineFamily(ownerAdapterId) === "muse") &&
       externalSessionId
         ? "default"
         : engineFamily(ownerAdapterId) === engineFamily(session.adapterId)
@@ -2294,7 +2404,8 @@ export class AgentSessionManager {
       (isCrossAccountSwitch &&
         (params.adapterId === "codex-openai" ||
           params.adapterId === "claude-code" ||
-          params.adapterId === "codex"));
+          params.adapterId === "codex" ||
+          params.adapterId === "muse"));
 
     const shouldClosePreviousAgy =
       shouldProactiveHandover &&
@@ -2331,7 +2442,10 @@ export class AgentSessionManager {
                 turns: meaningfulTurns,
                 compactedSummary: undefined,
               },
-              { maxChars: handoverBudgetForModel(params.model) },
+              {
+                maxChars: handoverBudgetForModel(params.model),
+                redactContext: this.obs?.redactContext,
+              },
             );
             this.repo.setSessionCompaction(session.id, {
               summary: transcript,
@@ -2353,7 +2467,10 @@ export class AgentSessionManager {
                 turns: transcriptTurns,
                 compactedSummary: hasPendingSummary ? (existingCompaction!.summary ?? undefined) : undefined,
               },
-              { maxChars: handoverBudgetForModel(params.model) },
+              {
+                maxChars: handoverBudgetForModel(params.model),
+                redactContext: this.obs?.redactContext,
+              },
             );
             this.repo.setSessionCompaction(session.id, {
               summary: transcript,
@@ -2400,7 +2517,8 @@ export class AgentSessionManager {
       (engineFamily(ownerAdapterId) !== engineFamily(params.adapterId) ||
         ((params.adapterId === "codex-openai" ||
           params.adapterId === "claude-code" ||
-          params.adapterId === "codex") &&
+          params.adapterId === "codex" ||
+          params.adapterId === "muse") &&
           ownerAccountId &&
           resolvedAccountId &&
           ownerAccountId !== resolvedAccountId))
@@ -2441,7 +2559,7 @@ export class AgentSessionManager {
       : this.registry.semaphore.stats();
     const initialStatus: "queued" | "running" =
       params.adapterId === "muse"
-        ? getDefaultMuseService()?.isBusy()
+        ? (this.taskServices?.museService ?? getDefaultMuseService())?.isBusy(resolvedAccountId)
           ? "queued"
           : "running"
         : !isNodeThinClientAgy && statsBefore.active >= statsBefore.max
@@ -3133,32 +3251,106 @@ export class AgentSessionManager {
         }
         // Muse runs strictly as a read-only Planner in K Studio (shared-account safety)
         const writable = false;
-        const museRes = await runMuse({
-          sessionId: session.id,
-          turnId,
-          prompt: params.prompt,
-          attachedContext: params.attachedContext,
-          base: project.path,
-          projectName: project.name,
-          externalSessionId:
-            session.externalSessionAdapterId === "muse" ? externalSessionId : undefined,
-          node: session.nodeId,
-          sf,
-          emit: adapterEmit,
-          signal: abortController.signal,
-          writable,
-          isSubagent: session.sessionType === "sub",
-          redactPromptInsteadOfThrow: trigger === "subagent",
-          onSlotAcquired: () => {
-            if (rt.status !== "running") {
-              rt.statusNote = undefined;
-              emitSequenced({ type: "turn_status", sessionId: session.id, turnId, status: "running" });
-              if (session.sessionType === "sub") {
-                this.taskServices?.subagentManager?.onSubagentStateChanged(session);
+        const museSvc = this.taskServices?.museService ?? getDefaultMuseService();
+        const sameMuseOwner =
+          session.externalSessionAdapterId === "muse" &&
+          (!ownerAccountId || !resolvedAccountId || ownerAccountId === resolvedAccountId);
+        const initialMuseThreadId = sameMuseOwner ? externalSessionId : undefined;
+        let museHandoverContext: string | undefined;
+        if (!initialMuseThreadId) {
+          const museCompaction = this.repo.getSessionCompactionState(session.id);
+          if (museCompaction?.summary?.trim()) {
+            usedPendingCompaction = true;
+            const isSwitchHandover = museCompaction.handoverKind === "switch";
+            const isRevertHandover = museCompaction.handoverKind === "revert";
+            const header = isSwitchHandover
+              ? "[CONVERSATION CONTEXT HANDOVER AFTER ACCOUNT/PROVIDER SWITCH]"
+              : isRevertHandover
+                ? "[CONVERSATION CONTEXT HANDOVER AFTER REVERT]"
+                : "[COMPACTED CONTEXT HANDOVER FROM PREVIOUS TURNS]";
+            museHandoverContext = `${header}\n${museCompaction.summary.trim()}`;
+          }
+        }
+        const invokeMuse = (threadId: string | undefined, handover: string | undefined) => {
+          const museInput = {
+            sessionId: session.id,
+            turnId,
+            accountId: resolvedAccountId,
+            prompt: params.prompt,
+            handoverContext: handover,
+            attachedContext: params.attachedContext,
+            base: project.path,
+            projectName: project.name,
+            externalSessionId: threadId,
+            node: session.nodeId!,
+            sf,
+            emit: adapterEmit,
+            signal: abortController.signal,
+            writable,
+            isSubagent: session.sessionType === "sub",
+            redactPromptInsteadOfThrow: trigger === "subagent",
+            onSlotAcquired: () => {
+              if (rt.status !== "running") {
+                rt.statusNote = undefined;
+                emitSequenced({ type: "turn_status", sessionId: session.id, turnId, status: "running" });
+                if (session.sessionType === "sub") {
+                  this.taskServices?.subagentManager?.onSubagentStateChanged(session);
+                }
               }
-            }
-          },
-        });
+            },
+          };
+          return museSvc ? museSvc.runTurn(museInput) : runMuse(museInput);
+        };
+        let museRes: { threadId: string | null } | undefined;
+        try {
+          museRes = await invokeMuse(initialMuseThreadId, museHandoverContext);
+        } catch (err) {
+          if (
+            !(err instanceof MuseThreadNotFoundError) ||
+            !initialMuseThreadId ||
+            abortController.signal.aborted
+          ) {
+            throw err;
+          }
+          // Upstream thread vanished before prompt was sent: build sanitized handover & retry once.
+          const detailForHandover = this.repo.getSessionWithTurns(session.id);
+          const priorTurns = detailForHandover
+            ? {
+                ...detailForHandover,
+                turns: detailForHandover.turns.filter(
+                  (t) =>
+                    t.id !== turnId &&
+                    !(t.status === "error" && !t.text.trim() && t.tools.length === 0),
+                ),
+              }
+            : null;
+          let retryHandover = museHandoverContext;
+          if (priorTurns && priorTurns.turns.length > 0) {
+            const summary = buildCompactInputTranscript(priorTurns, {
+              maxChars: handoverBudgetForModel(params.model),
+              redactContext: this.obs?.redactContext,
+            });
+            const lastPriorSeq = priorTurns.turns[priorTurns.turns.length - 1]!.seq;
+            this.repo.setSessionCompaction(session.id, {
+              summary,
+              archivePath: null,
+              compactedAt: Date.now(),
+              compactedUpToSeq: lastPriorSeq,
+              resetExternalSessionId: true,
+              handoverKind: "switch",
+            });
+            usedPendingCompaction = true;
+            retryHandover = `[CONVERSATION CONTEXT HANDOVER AFTER EXPIRED THREAD]\n${summary}`;
+          } else {
+            this.repo.updateSession(session.id, {
+              externalSessionId: null,
+              externalSessionAdapterId: null,
+              externalSessionAccountId: null,
+            });
+          }
+          nextExternalSessionId = undefined;
+          museRes = await invokeMuse(undefined, retryHandover);
+        }
         if (museRes?.threadId) nextExternalSessionId = museRes.threadId;
       } else if (isNodeThinClientAgy) {
         const agyManager = this.taskServices?.agyManager;
@@ -3850,6 +4042,7 @@ export class AgentSessionManager {
           if (priorTurns && priorTurns.turns.length > 0) {
             const summary = buildCompactInputTranscript(priorTurns, {
               maxChars: handoverBudgetForModel(params.model),
+              redactContext: this.obs?.redactContext,
             });
             const lastPriorSeq = priorTurns.turns[priorTurns.turns.length - 1]!.seq;
             this.repo.setSessionCompaction(session.id, {
@@ -4780,7 +4973,9 @@ export class AgentSessionManager {
         mode: 0o600,
       });
 
-      const transcript = buildCompactInputTranscript(session);
+      const transcript = buildCompactInputTranscript(session, {
+        redactContext: this.obs?.redactContext,
+      });
       const endpoint = `${compactBase.replace(/\/+$/, "")}/chat/completions`;
 
       const systemInstruction = [
@@ -4861,7 +5056,7 @@ export class AgentSessionManager {
         );
       }
 
-      const finalSummary = `${summaryText}\n\n---\n_Archive transcript gốc đã lưu tại: \`${archivePath}\`_`;
+      const finalSummary = `${redactString(summaryText, this.obs?.redactContext)}\n\n---\n_Archive transcript gốc đã lưu tại: \`${archivePath}\`_`;
       const now = Date.now();
       const lastSeq = session.turns[session.turns.length - 1]?.seq ?? session.turnCount;
 

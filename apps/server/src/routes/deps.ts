@@ -23,6 +23,7 @@ import type { AndroidReleaseService } from "../android/release-service.js";
 import type { CodexOpenAiService } from "../codex-openai/service.js";
 import type { ClaudeCodeService } from "../claude-code/service.js";
 import type { OpenAiCompatService } from "../openai-compat/service.js";
+import type { MuseService } from "../agent/muse.js";
 import type { ExtMcpProxy } from "../extensions/mcp-proxy.js";
 import type { TtsService } from "../tts/service.js";
 import type { InfisicalSecretManager } from "../vault/infisical.js";
@@ -49,6 +50,7 @@ export interface ServerDeps {
   codexOpenAiService: CodexOpenAiService;
   claudeCodeService?: ClaudeCodeService;
   openAiCompatService?: OpenAiCompatService;
+  museService?: MuseService;
   infisicalSecrets?: InfisicalSecretManager;
   registry: AdapterRegistry;
   logStore: LogStore;

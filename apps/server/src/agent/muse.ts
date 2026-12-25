@@ -7,8 +7,45 @@ import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import type { Context, Hono } from "hono";
 import { ConcurrencySemaphore } from "@studio/adapters";
-import { TurnWidgetSchema, type TurnWidget, type AttachedContext, type PermissionMode, type StudioEvent } from "@studio/protocol";
+import {
+  CreateMuseAccountBodySchema,
+  RevokeMuseLeaseBodySchema,
+  SetDefaultMuseAccountBodySchema,
+  TurnWidgetSchema,
+  UpdateMuseAccountBodySchema,
+  type AttachedContext,
+  type MuseAccountSummary,
+  type MuseLeaseSummary,
+  type MuseQuotaSnapshot,
+  type PermissionMode,
+  type StudioEvent,
+  type TurnWidget,
+} from "@studio/protocol";
 import { z } from "zod";
+import {
+  MuseAccountNotFoundError,
+  MuseAccountStore,
+  MuseStoreError,
+  type MuseAccountRecord,
+  type MuseAuthConfig,
+} from "./muse-store.js";
+export {
+  MuseAccountNotFoundError,
+  MuseAccountStore,
+  MuseStoreError,
+  type MuseAccountRecord,
+  type MuseAuthConfig,
+  type MuseQuotaSnapshot,
+};
+
+export class MuseThreadNotFoundError extends Error {
+  readonly code = "THREAD_NOT_FOUND";
+
+  constructor(message = "Muse thread not found") {
+    super(message);
+    this.name = "MuseThreadNotFoundError";
+  }
+}
 import type { LoggerBus } from "../logging/bus.js";
 import type { ExactSecretEntry, RedactContext } from "../logging/redact.js";
 import { parsePorcelainStatusWithBranch, shellQuote, validateGitRef } from "../nodes/git.js";
@@ -592,28 +629,35 @@ function stripAuthorEmail(name: string): string {
   return name.replace(/<[^>]+>/g, "").trim();
 }
 
-export interface MuseAuthConfig {
-  cookie: string;
-  proxyUrl: string;
-  nodeId: string;
-}
+const ALLOWED_WORKER_ENV_KEYS = [
+  "PATH",
+  "HOME",
+  "USER",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "TMPDIR",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "REQUESTS_CA_BUNDLE",
+  "CURL_CA_BUNDLE",
+] as const;
 
-export interface MuseQuotaSnapshot {
-  tierId: string | null;
-  tierName: string | null;
-  isPaid: boolean;
-  percentUsed: number;
-  quotaStatus: string | null;
-  resetsAt: number | null;
-  usageLabel: string | null;
-  usageValueLabel: string | null;
-  topupLabel: string | null;
-  topupValueLabel: string | null;
-  topupBalance: number | null;
-  topupTotal: number | null;
-  topupPercentUsed: number | null;
-  renewsAt: number | null;
-  fetchedAt: number;
+function buildWorkerEnv(authFile: string, stageDir: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    PYTHONUNBUFFERED: "1",
+    NO_PROXY: "localhost,127.0.0.1",
+    no_proxy: "localhost,127.0.0.1",
+    MUSE_AUTH_FILE: authFile,
+    MUSE_STAGE_DIR: stageDir,
+  };
+  for (const key of ALLOWED_WORKER_ENV_KEYS) {
+    const val = process.env[key];
+    if (typeof val === "string" && val.length > 0) {
+      env[key] = val;
+    }
+  }
+  return env;
 }
 
 export interface MuseMediaItem {
@@ -669,6 +713,7 @@ export interface MuseTurnTransportCallbacks {
 
 export interface MuseTransport {
   isConnected(): boolean;
+  getStageDir?(): string | null;
   reload(): Promise<void>;
   test(): Promise<{ ok: boolean; vmIdPrefix?: string | null; latencyMs?: number; error?: string | null }>;
   quota?(): Promise<{ ok: boolean; quota?: MuseQuotaSnapshot | null; error?: string | null }>;
@@ -682,13 +727,14 @@ export interface MuseTransport {
     },
     cb: MuseTurnTransportCallbacks,
   ): Promise<{ threadId: string | null; text: string }>;
-  close(): void;
+  close(): void | Promise<void>;
 }
 
 type WorkerEvent = {
   widget?: unknown;
   type?: string;
   reqId?: string;
+  code?: string;
   threadId?: string | null;
   text?: string;
   delta?: string;
@@ -713,17 +759,30 @@ export class PythonMuseWorkerTransport implements MuseTransport {
   private readonly scriptPath: string;
   private readonly authFile: string;
   private readonly cancelAckTimeoutMs: number;
+  private readonly explicitStageDir?: string;
+  private stageDir: string | null = null;
   private proc: ChildProcessWithoutNullStreams | null = null;
+  private procGen = 0;
   private rl: readline.Interface | null = null;
   private connected = false;
   private readyPromise: Promise<void> | null = null;
-  private pendingTest: ((res: { ok: boolean; vmIdPrefix?: string | null; latencyMs?: number; error?: string | null }) => void) | null = null;
-  private pendingReload: (() => void) | null = null;
+  private pendingTests = new Map<
+    string,
+    {
+      procGen: number;
+      resolve: (res: { ok: boolean; vmIdPrefix?: string | null; latencyMs?: number; error?: string | null }) => void;
+    }
+  >();
+  private pendingReload: { procGen: number; resolve: () => void } | null = null;
   private pendingQuotas = new Map<
     string,
-    (res: { ok: boolean; quota?: MuseQuotaSnapshot | null; error?: string | null }) => void
+    {
+      procGen: number;
+      resolve: (res: { ok: boolean; quota?: MuseQuotaSnapshot | null; error?: string | null }) => void;
+    }
   >();
   private activeTurn: {
+    procGen: number;
     reqId: string;
     cb: MuseTurnTransportCallbacks;
     resolve: (res: { threadId: string | null; text: string }) => void;
@@ -732,16 +791,19 @@ export class PythonMuseWorkerTransport implements MuseTransport {
     cancelling: boolean;
     onCancelAck?: (cleaned: boolean) => void;
   } | null = null;
+  private closePromise: Promise<void> | null = null;
 
   constructor(opts: {
     pythonBin?: string;
     scriptPath?: string;
     authFile: string;
+    stageDir?: string;
     cancelAckTimeoutMs?: number;
   }) {
     this.pythonBin = opts.pythonBin?.trim() || process.env.STUDIO_MUSE_PYTHON?.trim() || DEFAULT_PYTHON_BIN;
     this.scriptPath = opts.scriptPath || WORKER_SCRIPT_PATH;
     this.authFile = opts.authFile;
+    this.explicitStageDir = opts.stageDir;
     this.cancelAckTimeoutMs = opts.cancelAckTimeoutMs ?? DEFAULT_CANCEL_ACK_TIMEOUT_MS;
   }
 
@@ -749,8 +811,64 @@ export class PythonMuseWorkerTransport implements MuseTransport {
     return this.connected && this.proc !== null;
   }
 
-  private ensureProc(): Promise<void> {
-    if (this.proc && this.readyPromise) return this.readyPromise;
+  getStageDir(): string | null {
+    return this.stageDir;
+  }
+
+  private ensureStageDir(): string {
+    if (this.stageDir && fs.existsSync(this.stageDir)) return this.stageDir;
+    if (this.explicitStageDir) {
+      fs.mkdirSync(this.explicitStageDir, { recursive: true, mode: 0o700 });
+      fs.chmodSync(this.explicitStageDir, 0o700);
+      this.stageDir = fs.realpathSync(this.explicitStageDir);
+      return this.stageDir;
+    }
+    const baseTmp = fs.realpathSync(os.tmpdir());
+    const dir = fs.mkdtempSync(path.join(baseTmp, "muse-media-"));
+    fs.chmodSync(dir, 0o700);
+    this.stageDir = fs.realpathSync(dir);
+    return this.stageDir;
+  }
+
+  private cleanupStageDir(): void {
+    const dir = this.stageDir;
+    this.stageDir = null;
+    if (!dir || this.explicitStageDir) return;
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup error
+    }
+  }
+
+  private rejectPendingForGen(gen: number, message: string): void {
+    for (const [id, entry] of [...this.pendingTests.entries()]) {
+      if (entry.procGen !== gen) continue;
+      this.pendingTests.delete(id);
+      entry.resolve({ ok: false, error: message });
+    }
+    if (this.pendingReload?.procGen === gen) {
+      const entry = this.pendingReload;
+      this.pendingReload = null;
+      entry.resolve();
+    }
+    for (const [id, entry] of [...this.pendingQuotas.entries()]) {
+      if (entry.procGen !== gen) continue;
+      this.pendingQuotas.delete(id);
+      entry.resolve({ ok: false, quota: null, error: message });
+    }
+    if (this.activeTurn?.procGen === gen) {
+      const t = this.activeTurn;
+      this.activeTurn = null;
+      t.reject(new Error(message));
+    }
+  }
+
+  private ensureProc(): Promise<{ gen: number }> {
+    if (this.proc && this.readyPromise) {
+      const gen = this.procGen;
+      return this.readyPromise.then(() => ({ gen }));
+    }
     if (!fs.existsSync(this.pythonBin)) {
       return Promise.reject(new Error(`Muse Python venv không tồn tại tại ${this.pythonBin}`));
     }
@@ -758,28 +876,55 @@ export class PythonMuseWorkerTransport implements MuseTransport {
       return Promise.reject(new Error(`Muse worker script không tồn tại tại ${this.scriptPath}`));
     }
 
+    const stageDir = this.ensureStageDir();
+    const myGen = ++this.procGen;
     const child = spawn(this.pythonBin, ["-u", this.scriptPath], {
-      env: { ...process.env, MUSE_AUTH_FILE: this.authFile, PYTHONUNBUFFERED: "1" },
+      env: buildWorkerEnv(this.authFile, stageDir),
       stdio: ["pipe", "pipe", "pipe"],
     });
     this.proc = child;
     this.connected = false;
+    this.closePromise = null;
 
     const rl = readline.createInterface({ input: child.stdout });
     this.rl = rl;
 
+    let readySettled = false;
     let readyResolve: (() => void) | null = null;
     let readyReject: ((err: Error) => void) | null = null;
     this.readyPromise = new Promise<void>((resolve, reject) => {
-      readyResolve = resolve;
-      readyReject = reject;
+      readyResolve = () => {
+        if (readySettled) return;
+        readySettled = true;
+        resolve();
+      };
+      readyReject = (err: Error) => {
+        if (readySettled) return;
+        readySettled = true;
+        reject(err);
+      };
     });
     const readyTimer = setTimeout(() => {
-      readyReject?.(new Error("Muse worker ready timed out."));
+      const err = new Error("Muse worker ready timed out.");
+      if (this.proc === child) {
+        this.proc = null;
+        this.rl?.close();
+        this.rl = null;
+        this.readyPromise = null;
+        this.connected = false;
+      }
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      readyReject?.(err);
+      this.rejectPendingForGen(myGen, err.message);
     }, 15_000);
     readyTimer.unref?.();
 
     rl.on("line", (line) => {
+      if (this.proc !== child) return;
       const trimmed = line.trim();
       if (!trimmed) return;
       let ev: WorkerEvent;
@@ -799,40 +944,45 @@ export class PythonMuseWorkerTransport implements MuseTransport {
       }
       if (ev.type === "reloaded") {
         if (!ev.deferred) this.connected = false;
-        const fn = this.pendingReload;
-        this.pendingReload = null;
-        fn?.();
+        if (this.pendingReload?.procGen === myGen) {
+          const entry = this.pendingReload;
+          this.pendingReload = null;
+          entry.resolve();
+        }
         return;
       }
       if (ev.type === "test_result") {
         if (!this.activeTurn) this.connected = Boolean(ev.ok);
-        const fn = this.pendingTest;
-        this.pendingTest = null;
-        fn?.({
-          ok: Boolean(ev.ok),
-          vmIdPrefix: ev.vmIdPrefix ?? null,
-          latencyMs: ev.latencyMs,
-          error: ev.error ?? null,
-        });
+        if (ev.reqId && this.pendingTests.has(ev.reqId)) {
+          const entry = this.pendingTests.get(ev.reqId)!;
+          if (entry.procGen === myGen) {
+            this.pendingTests.delete(ev.reqId);
+            entry.resolve({
+              ok: Boolean(ev.ok),
+              vmIdPrefix: ev.vmIdPrefix ?? null,
+              latencyMs: ev.latencyMs,
+              error: ev.error ?? null,
+            });
+          }
+        }
         return;
       }
       if (ev.type === "quota_result") {
-        const key = ev.reqId && this.pendingQuotas.has(ev.reqId)
-          ? ev.reqId
-          : this.pendingQuotas.keys().next().value;
-        if (key) {
-          const fn = this.pendingQuotas.get(key);
-          this.pendingQuotas.delete(key);
-          fn?.({
-            ok: Boolean(ev.ok),
-            quota: ev.quota ?? null,
-            error: ev.error ?? null,
-          });
+        if (ev.reqId && this.pendingQuotas.has(ev.reqId)) {
+          const entry = this.pendingQuotas.get(ev.reqId)!;
+          if (entry.procGen === myGen) {
+            this.pendingQuotas.delete(ev.reqId);
+            entry.resolve({
+              ok: Boolean(ev.ok),
+              quota: ev.quota ?? null,
+              error: ev.error ?? null,
+            });
+          }
         }
         return;
       }
       const turn = this.activeTurn;
-      if (!turn || (ev.reqId && ev.reqId !== turn.reqId)) return;
+      if (!turn || turn.procGen !== myGen || (ev.reqId && ev.reqId !== turn.reqId)) return;
       if (ev.type === "cancelled") {
         turn.onCancelAck?.(ev.cleaned !== false);
         return;
@@ -867,7 +1017,11 @@ export class PythonMuseWorkerTransport implements MuseTransport {
         });
       } else if (ev.type === "error") {
         this.activeTurn = null;
-        turn.reject(new Error(ev.error || "Muse worker error"));
+        if (ev.code === "THREAD_NOT_FOUND") {
+          turn.reject(new MuseThreadNotFoundError(ev.error || "Muse thread not found"));
+        } else {
+          turn.reject(new Error(ev.error || "Muse worker error"));
+        }
       }
     });
 
@@ -885,31 +1039,12 @@ export class PythonMuseWorkerTransport implements MuseTransport {
         this.connected = false;
       }
       readyReject?.(new Error("Muse worker exited unexpectedly."));
-      if (this.pendingTest) {
-        const fn = this.pendingTest;
-        this.pendingTest = null;
-        fn({ ok: false, error: "Muse worker exited unexpectedly." });
-      }
-      if (this.pendingReload) {
-        const fn = this.pendingReload;
-        this.pendingReload = null;
-        fn();
-      }
-      if (this.pendingQuotas.size > 0) {
-        const fns = [...this.pendingQuotas.values()];
-        this.pendingQuotas.clear();
-        for (const fn of fns) fn({ ok: false, quota: null, error: "Muse worker exited unexpectedly." });
-      }
-      if (this.activeTurn) {
-        const t = this.activeTurn;
-        this.activeTurn = null;
-        t.reject(new Error("Muse worker exited unexpectedly."));
-      }
+      this.rejectPendingForGen(myGen, "Muse worker exited unexpectedly.");
     };
     child.on("exit", onExit);
     child.on("error", onExit);
 
-    return this.readyPromise;
+    return this.readyPromise.then(() => ({ gen: myGen }));
   }
 
   private send(payload: Record<string, unknown>): void {
@@ -922,17 +1057,17 @@ export class PythonMuseWorkerTransport implements MuseTransport {
       this.connected = false;
       return;
     }
-    await this.ensureProc();
+    const { gen } = await this.ensureProc();
     await new Promise<void>((resolve) => {
       const timer = setTimeout(() => {
-        if (this.pendingReload === done) this.pendingReload = null;
+        if (this.pendingReload?.resolve === done) this.pendingReload = null;
         resolve();
       }, 5_000);
       const done = () => {
         clearTimeout(timer);
         resolve();
       };
-      this.pendingReload = done;
+      this.pendingReload = { procGen: gen, resolve: done };
       try {
         this.send({ cmd: "reload" });
       } catch {
@@ -942,33 +1077,32 @@ export class PythonMuseWorkerTransport implements MuseTransport {
   }
 
   async test(): Promise<{ ok: boolean; vmIdPrefix?: string | null; latencyMs?: number; error?: string | null }> {
-    if (this.pendingTest) {
-      return { ok: false, error: "Đang kiểm tra kết nối Muse..." };
-    }
-    await this.ensureProc();
-    if (this.pendingTest) {
-      return { ok: false, error: "Đang kiểm tra kết nối Muse..." };
-    }
+    const { gen } = await this.ensureProc();
+    const reqId = randomUUID();
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
-        if (this.pendingTest === done) this.pendingTest = null;
-        resolve({ ok: false, error: "Muse connection test timed out." });
+        if (this.pendingTests.has(reqId)) {
+          this.pendingTests.delete(reqId);
+          resolve({ ok: false, error: "Muse connection test timed out." });
+        }
       }, 35_000);
+      timer.unref?.();
       const done = (res: { ok: boolean; vmIdPrefix?: string | null; latencyMs?: number; error?: string | null }) => {
         clearTimeout(timer);
         resolve(res);
       };
-      this.pendingTest = done;
+      this.pendingTests.set(reqId, { procGen: gen, resolve: done });
       try {
-        this.send({ cmd: "test" });
+        this.send({ cmd: "test", reqId });
       } catch (err) {
+        this.pendingTests.delete(reqId);
         done({ ok: false, error: err instanceof Error ? err.message : String(err) });
       }
     });
   }
 
   async quota(): Promise<{ ok: boolean; quota?: MuseQuotaSnapshot | null; error?: string | null }> {
-    await this.ensureProc();
+    const { gen } = await this.ensureProc();
     const reqId = randomUUID();
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
@@ -982,7 +1116,7 @@ export class PythonMuseWorkerTransport implements MuseTransport {
         clearTimeout(timer);
         resolve(res);
       };
-      this.pendingQuotas.set(reqId, done);
+      this.pendingQuotas.set(reqId, { procGen: gen, resolve: done });
       try {
         this.send({ cmd: "quota", reqId });
       } catch (err) {
@@ -1003,7 +1137,7 @@ export class PythonMuseWorkerTransport implements MuseTransport {
     cb: MuseTurnTransportCallbacks,
   ): Promise<{ threadId: string | null; text: string }> {
     req.signal.throwIfAborted();
-    await this.ensureProc();
+    const { gen } = await this.ensureProc();
     if (this.activeTurn) throw new Error("Muse worker is already running a turn.");
 
     const reqId = randomUUID();
@@ -1021,6 +1155,7 @@ export class PythonMuseWorkerTransport implements MuseTransport {
         clearCancelTimer();
       };
       const turnState: NonNullable<PythonMuseWorkerTransport["activeTurn"]> = {
+        procGen: gen,
         reqId,
         cb,
         lastThreadId: req.threadId ?? null,
@@ -1047,7 +1182,7 @@ export class PythonMuseWorkerTransport implements MuseTransport {
           settled = true;
           cleanup();
           if (!cleaned) {
-            this.close();
+            void this.close();
           } else if (this.activeTurn?.reqId === reqId) {
             this.activeTurn = null;
           }
@@ -1088,43 +1223,55 @@ export class PythonMuseWorkerTransport implements MuseTransport {
     });
   }
 
-  close(): void {
+  close(): Promise<void> {
+    if (this.closePromise && !this.proc) return this.closePromise;
     const child = this.proc;
+    const closingGen = this.procGen;
     this.proc = null;
-    try {
-      child?.stdin.write('{"cmd":"close"}\n');
-    } catch {
-      // ignore
-    }
-    try {
-      child?.kill();
-    } catch {
-      // ignore
-    }
     this.rl?.close();
     this.rl = null;
     this.readyPromise = null;
     this.connected = false;
-    if (this.pendingTest) {
-      const fn = this.pendingTest;
-      this.pendingTest = null;
-      fn({ ok: false, error: "Muse worker closed." });
+    this.rejectPendingForGen(closingGen, "Muse worker closed.");
+
+    if (!child) {
+      this.cleanupStageDir();
+      this.closePromise = Promise.resolve();
+      return this.closePromise;
     }
-    if (this.pendingReload) {
-      const fn = this.pendingReload;
-      this.pendingReload = null;
-      fn();
-    }
-    if (this.pendingQuotas.size > 0) {
-      const fns = [...this.pendingQuotas.values()];
-      this.pendingQuotas.clear();
-      for (const fn of fns) fn({ ok: false, quota: null, error: "Muse worker closed." });
-    }
-    if (this.activeTurn) {
-      const t = this.activeTurn;
-      this.activeTurn = null;
-      t.reject(new Error("Muse worker closed."));
-    }
+
+    const done = new Promise<void>((resolve) => {
+      let finished = false;
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(killTimer);
+        this.cleanupStageDir();
+        resolve();
+      };
+      const killTimer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+        finish();
+      }, 1_500);
+      killTimer.unref?.();
+      child.once("exit", finish);
+      try {
+        child.stdin.write('{"cmd":"close"}\n');
+      } catch {
+        // ignore
+      }
+      try {
+        child.kill();
+      } catch {
+        finish();
+      }
+    });
+    this.closePromise = done;
+    return done;
   }
 }
 
@@ -1181,12 +1328,19 @@ export interface MuseSubagentBridge {
   closeSubagent(ctx: { sessionId: string }, subagentId: string): Promise<unknown>;
 }
 
+export interface MuseLifecycleHooks {
+  hasActiveTurnForAccount?: (accountId: string) => boolean;
+  onInvalidateAccountSessions?: (accountId: string) => number | void;
+}
+
 export interface MuseServiceOptions {
   sf?: Pick<SfClient, "fsRequest"> & Partial<Pick<SfClient, "exec" | "getNode">>;
   configDir?: string;
   token?: string;
   authConfig?: Partial<MuseAuthConfig>;
   transport?: MuseTransport;
+  transportFactory?: (accountId: string, authFile: string) => MuseTransport;
+  lifecycleHooks?: MuseLifecycleHooks;
   allowedHostSet?: ReadonlySet<string>;
   redactContext?: RedactContext;
   loggerBus?: LoggerBus;
@@ -1344,7 +1498,9 @@ function sanitizeInboundStageName(filename: string): string {
 export interface MuseRunInput {
   sessionId: string;
   turnId: string;
+  accountId?: string;
   prompt: string;
+  handoverContext?: string;
   attachedContext?: AttachedContext[];
   base: string;
   projectName?: string;
@@ -1379,9 +1535,13 @@ interface ReadRecord {
 }
 
 interface MuseLease {
+  accountId: string;
+  accountLabel: string;
   sessionId: string;
   turnId: string;
-  leaseToken: string;
+  tokenHash: string;
+  rawLeaseToken: string;
+  stageDir: string | null;
   nodeId: string;
   projectPath: string;
   projectName: string;
@@ -1395,6 +1555,52 @@ interface MuseLease {
   inFlightMcpCalls: number;
   readFilesByPath: Map<string, ReadRecord>;
   readFilesByRev: Map<string, { path: string; sha256: string }>;
+}
+
+interface MuseAccountRuntime {
+  accountId: string;
+  state: "ready" | "updating" | "deleting";
+  generation: number;
+  activeOps: number;
+  transport: MuseTransport | null;
+  semaphore: ConcurrencySemaphore;
+  quotaCache: { data: MuseQuotaSnapshot; expiresAt: number } | null;
+  quotaInFlight: Promise<{
+    ok: boolean;
+    accountId: string;
+    quota: MuseQuotaSnapshot | null;
+    cached: boolean;
+    error: string | null;
+  }> | null;
+  quotaError: string | null;
+  vmIdPrefix: string | null;
+  mutationTail: Promise<void>;
+}
+
+const MAX_HANDOVER_CONTEXT_CHARS = 40_000;
+const MUSE_CONFLICT_ERROR =
+  "Tài khoản Muse đang bận xử lý hoặc có lượt đang chờ, không thể sửa/xoá lúc này.";
+
+function sha256Hex(raw: string): string {
+  return createHash("sha256").update(raw, "utf8").digest("hex");
+}
+
+function validateProxyUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (/[\r\n\0]/.test(trimmed)) {
+    throw new MuseStoreError("Proxy URL không được chứa ký tự xuống dòng.", 400);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new MuseStoreError("Proxy URL không hợp lệ.", 400);
+  }
+  if (!["http:", "https:", "socks5:", "socks5h:"].includes(parsed.protocol)) {
+    throw new MuseStoreError("Proxy URL phải dùng http://, https://, socks5:// hoặc socks5h://", 400);
+  }
+  return trimmed;
 }
 
 const EMAIL_LIKE_RE = /[^\s@]+@[^\s@]+\.[^\s@]+/;
@@ -1482,26 +1688,30 @@ function safeWriteText0600(filePath: string, text: string): void {
 
 export class MuseService {
   private readonly configDir?: string;
+  private readonly store: MuseAccountStore;
   private readonly sfFallback?: MuseServiceOptions["sf"];
   private readonly allowedHostSet?: ReadonlySet<string>;
   private readonly redactContext?: RedactContext;
   private readonly loggerBus?: LoggerBus;
   private readonly attachmentsDirResolver: (sessionId: string) => string;
-  private readonly transport: MuseTransport;
+  private readonly defaultTransport?: MuseTransport;
+  private readonly transportFactory?: (accountId: string, authFile: string) => MuseTransport;
+  private lifecycleHooks: MuseLifecycleHooks;
   private subagentManager: MuseSubagentBridge | null = null;
   private token: string;
-  private authConfig: MuseAuthConfig;
-  private occupied = false;
-  private readonly slotSemaphore = new ConcurrencySemaphore(1);
-  private activeLease: MuseLease | null = null;
-  private approvalQueue: Array<{ sessionId: string; item: ApprovalItem }> = [];
-  private quotaCache: { data: MuseQuotaSnapshot; expiresAt: number } | null = null;
-  private quotaInFlight: Promise<{
-    ok: boolean;
-    quota: MuseQuotaSnapshot | null;
-    cached: boolean;
-    error: string | null;
-  }> | null = null;
+  private readonly runtimes = new Map<string, MuseAccountRuntime>();
+  private readonly activeLeases = new Map<string, MuseLease>(); // key = sha256(leaseToken)
+  private readonly quotaBatchSemaphore = new ConcurrencySemaphore(3);
+  private approvalQueue: Array<{
+    sessionId: string;
+    turnId: string;
+    accountId: string;
+    item: ApprovalItem;
+  }> = [];
+  private secretVersion = 1;
+  private cachedSecretVersion = 0;
+  private cachedSecrets: ExactSecretEntry[] = [];
+  private shuttingDown = false;
 
   constructor(opts: MuseServiceOptions = {}) {
     this.sfFallback = opts.sf;
@@ -1511,25 +1721,33 @@ export class MuseService {
     this.loggerBus = opts.loggerBus;
     this.attachmentsDirResolver = opts.attachmentsDirResolver ?? ensureAttachmentsDir;
     this.subagentManager = opts.subagentManager ?? null;
+    this.defaultTransport = opts.transport;
+    this.transportFactory = opts.transportFactory;
+    this.lifecycleHooks = opts.lifecycleHooks ?? {};
     this.token = opts.token?.trim() || this.loadOrCreateToken();
-    this.authConfig = this.loadAuthConfig(opts.authConfig);
-    this.transport =
-      opts.transport ??
-      new PythonMuseWorkerTransport({
-        authFile: this.getAuthFilePath() ?? path.join("/var/lib/token-studio", MUSE_AUTH_FILE),
-      });
+    this.store = new MuseAccountStore({
+      configDir: opts.configDir,
+      initialAuthConfig: opts.configDir ? undefined : opts.authConfig,
+    });
+    for (const acc of this.store.listAccounts()) {
+      this.getOrCreateRuntime(acc.id);
+    }
   }
 
   setSubagentManager(manager: MuseSubagentBridge | null): void {
     this.subagentManager = manager;
   }
 
-  private getTokenFilePath(): string | null {
-    return this.configDir ? path.join(this.configDir, MUSE_TOKEN_FILE) : null;
+  setLifecycleHooks(hooks: MuseLifecycleHooks): void {
+    this.lifecycleHooks = hooks;
   }
 
-  private getAuthFilePath(): string | null {
-    return this.configDir ? path.join(this.configDir, MUSE_AUTH_FILE) : null;
+  private bumpSecretVersion(): void {
+    this.secretVersion += 1;
+  }
+
+  private getTokenFilePath(): string | null {
+    return this.configDir ? path.join(this.configDir, MUSE_TOKEN_FILE) : null;
   }
 
   private loadOrCreateToken(): string {
@@ -1548,103 +1766,451 @@ export class MuseService {
     return fresh;
   }
 
-  private loadAuthConfig(override?: Partial<MuseAuthConfig>): MuseAuthConfig {
-    let loaded: Partial<MuseAuthConfig> = {};
-    const filePath = this.getAuthFilePath();
-    if (filePath && fs.existsSync(filePath)) {
+  private getOrCreateRuntime(accountId: string): MuseAccountRuntime {
+    let rt = this.runtimes.get(accountId);
+    if (!rt) {
+      rt = {
+        accountId,
+        state: "ready",
+        generation: 1,
+        activeOps: 0,
+        transport: accountId === "default" && this.defaultTransport ? this.defaultTransport : null,
+        semaphore: new ConcurrencySemaphore(1),
+        quotaCache: null,
+        quotaInFlight: null,
+        quotaError: null,
+        vmIdPrefix: null,
+        mutationTail: Promise.resolve(),
+      };
+      this.runtimes.set(accountId, rt);
+    }
+    return rt;
+  }
+
+  private ensureTransport(runtime: MuseAccountRuntime): MuseTransport {
+    if (runtime.transport) return runtime.transport;
+    if (runtime.accountId === "default" && this.defaultTransport) {
+      runtime.transport = this.defaultTransport;
+      return runtime.transport;
+    }
+    const authFile = this.store.getAuthFilePath(runtime.accountId);
+    const created = this.transportFactory
+      ? this.transportFactory(runtime.accountId, authFile)
+      : new PythonMuseWorkerTransport({ authFile });
+    runtime.transport = created;
+    return created;
+  }
+
+  private async disposeTransport(runtime: MuseAccountRuntime): Promise<void> {
+    const t = runtime.transport;
+    if (!t) return;
+    if (t === this.defaultTransport) {
       try {
-        loaded = JSON.parse(fs.readFileSync(filePath, "utf8")) as Partial<MuseAuthConfig>;
+        await t.reload();
       } catch {
-        loaded = {};
+        // ignore reload error on injected test transport
+      }
+      return;
+    }
+    runtime.transport = null;
+    try {
+      await t.close();
+    } catch {
+      // ignore close failure
+    }
+  }
+
+  private enterOperation(accountId: string): {
+    runtime: MuseAccountRuntime;
+    gen: number;
+    release: () => void;
+  } {
+    if (this.shuttingDown) {
+      throw new MuseStoreError("Dịch vụ Muse đang dừng.", 503);
+    }
+    const rt = this.getOrCreateRuntime(accountId);
+    if (rt.state !== "ready") {
+      throw new MuseStoreError(MUSE_CONFLICT_ERROR, 409);
+    }
+    rt.activeOps += 1;
+    const gen = rt.generation;
+    let released = false;
+    return {
+      runtime: rt,
+      gen,
+      release: () => {
+        if (released) return;
+        released = true;
+        rt.activeOps = Math.max(0, rt.activeOps - 1);
+      },
+    };
+  }
+
+  private runAccountMutation<T>(
+    accountId: string,
+    targetState: "updating" | "deleting",
+    fn: (runtime: MuseAccountRuntime) => Promise<T> | T,
+  ): Promise<T> {
+    const rt = this.getOrCreateRuntime(accountId);
+    const run = async (): Promise<T> => {
+      // Synchronous check + state transition (no await in between!)
+      if (
+        rt.state !== "ready" ||
+        rt.activeOps > 0 ||
+        rt.semaphore.stats().active > 0 ||
+        rt.semaphore.stats().queued > 0 ||
+        Boolean(this.lifecycleHooks.hasActiveTurnForAccount?.(accountId))
+      ) {
+        throw new MuseStoreError(MUSE_CONFLICT_ERROR, 409);
+      }
+      rt.state = targetState;
+      rt.generation += 1;
+      rt.quotaCache = null;
+      rt.quotaInFlight = null;
+      rt.quotaError = null;
+      rt.vmIdPrefix = null;
+      try {
+        await this.disposeTransport(rt);
+        const result = await fn(rt);
+        this.bumpSecretVersion();
+        if (targetState === "deleting") {
+          this.runtimes.delete(accountId);
+        } else {
+          rt.state = "ready";
+        }
+        return result;
+      } catch (err) {
+        if (targetState === "updating" || this.store.hasAccount(accountId)) {
+          rt.state = "ready";
+        }
+        throw err;
+      }
+    };
+    const next = rt.mutationTail.then(run, run);
+    rt.mutationTail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  hasAccount(accountId: string): boolean {
+    return this.store.hasAccount(accountId);
+  }
+
+  getDefaultAccountId(): string | null {
+    return this.store.getDefaultAccountId();
+  }
+
+  resolveAccountIdStrict(requestedId?: string | null): string | null {
+    const acc = this.store.resolveAccountForRequest(requestedId);
+    return acc?.id ?? null;
+  }
+
+  listAccountSummaries(): MuseAccountSummary[] {
+    const defaultId = this.store.getDefaultAccountId();
+    return this.store.listAccounts().map((acc) => {
+      const auth = this.store.getAuthConfig(acc.id);
+      const rt = this.runtimes.get(acc.id);
+      const quota = rt?.quotaCache?.data ?? null;
+      return {
+        id: acc.id,
+        label: acc.label,
+        isDefault: acc.id === defaultId,
+        authConfigured: Boolean(auth?.cookie),
+        proxyConfigured: Boolean(auth?.proxyUrl),
+        proxyHost: parseProxyHost(auth?.proxyUrl),
+        workerConnected: Boolean(rt?.transport?.isConnected()),
+        busy: Boolean(
+          rt &&
+            (rt.state !== "ready" ||
+              rt.semaphore.stats().active > 0 ||
+              this.hasActiveLeaseForAccount(acc.id)),
+        ),
+        tierName: quota?.tierName ?? acc.tierName ?? null,
+        vmIdPrefix: rt?.vmIdPrefix ?? null,
+        quota,
+        quotaError: rt?.quotaError ?? null,
+        createdAt: acc.createdAt,
+        updatedAt: acc.updatedAt,
+      };
+    });
+  }
+
+  private hasActiveLeaseForAccount(accountId: string): boolean {
+    for (const lease of this.activeLeases.values()) {
+      if (lease.accountId === accountId && !lease.signal.aborted && Date.now() <= lease.expiresAt) {
+        return true;
       }
     }
+    return false;
+  }
+
+  private toLeaseSummary(lease: MuseLease): MuseLeaseSummary {
     return {
-      cookie: (override?.cookie ?? loaded.cookie ?? "").trim(),
-      proxyUrl: (override?.proxyUrl ?? loaded.proxyUrl ?? "").trim(),
-      nodeId: (override?.nodeId ?? loaded.nodeId ?? "").trim() || crypto.randomBytes(8).toString("hex"),
+      active: true,
+      accountId: lease.accountId,
+      accountLabel: lease.accountLabel,
+      sessionId: lease.sessionId,
+      turnId: lease.turnId,
+      projectPath: lease.projectPath,
+      projectName: lease.projectName,
+      writable: lease.writable,
+      expiresAt: lease.expiresAt,
+      inFlightMcpCalls: lease.inFlightMcpCalls,
     };
   }
 
-  private saveAuthConfig(patch: { cookie?: string; proxyUrl?: string }): void {
-    const next: MuseAuthConfig = {
-      cookie: patch.cookie !== undefined ? patch.cookie.trim() : this.authConfig.cookie,
-      proxyUrl: patch.proxyUrl !== undefined ? patch.proxyUrl.trim() : this.authConfig.proxyUrl,
-      nodeId: this.authConfig.nodeId || crypto.randomBytes(8).toString("hex"),
-    };
-    const filePath = this.getAuthFilePath();
-    if (filePath) safeWriteJson0600(filePath, next);
-    this.authConfig = next;
-    if (patch.cookie !== undefined || patch.proxyUrl !== undefined) {
-      this.quotaCache = null;
+  private listActiveLeaseSummaries(): MuseLeaseSummary[] {
+    const now = Date.now();
+    const out: MuseLeaseSummary[] = [];
+    for (const lease of this.activeLeases.values()) {
+      if (now <= lease.expiresAt && !lease.signal.aborted) {
+        out.push(this.toLeaseSummary(lease));
+      }
     }
+    return out;
   }
 
-  async getQuota(forceRefresh = false): Promise<{
+  private buildStatusPayload(c: Context, requestedAccountId?: string | null) {
+    const targetAcc = this.store.resolveAccountForRequest(requestedAccountId);
+    const defaultAccountId = this.store.getDefaultAccountId();
+    const accounts = this.listAccountSummaries();
+    const leases = this.listActiveLeaseSummaries();
+    const selectedSummary = targetAcc
+      ? accounts.find((a) => a.id === targetAcc.id) ?? null
+      : null;
+    const selectedLease =
+      (targetAcc ? leases.find((l) => l.accountId === targetAcc.id) : leases[0]) ?? null;
+    return {
+      endpointUrl: this.resolveEndpointUrl(c),
+      tokenFingerprint: fingerprintToken(this.token),
+      toolNames: this.subagentManager
+        ? [...MUSE_READ_ONLY_TOOL_NAMES, ...MUSE_SUBAGENT_TOOL_NAMES]
+        : [...MUSE_READ_ONLY_TOOL_NAMES],
+      accountId: targetAcc?.id ?? null,
+      defaultAccountId,
+      authConfigured: Boolean(selectedSummary?.authConfigured),
+      proxyConfigured: Boolean(selectedSummary?.proxyConfigured),
+      proxyHost: selectedSummary?.proxyHost ?? null,
+      workerConnected: Boolean(selectedSummary?.workerConnected),
+      quota: selectedSummary?.quota ?? null,
+      lease: selectedLease ?? ({ active: false } as const),
+      accounts,
+      leases,
+    };
+  }
+
+  async getQuota(
+    forceRefresh = false,
+    requestedAccountId?: string | null,
+  ): Promise<{
     ok: boolean;
+    accountId: string | null;
     quota: MuseQuotaSnapshot | null;
     cached: boolean;
     error: string | null;
   }> {
-    if (!this.isConfigured()) {
-      return { ok: false, quota: null, cached: false, error: "Chưa cấu hình Cookie Muse." };
-    }
-    if (!forceRefresh && this.quotaCache && Date.now() < this.quotaCache.expiresAt) {
-      return { ok: true, quota: this.quotaCache.data, cached: true, error: null };
-    }
-    if (!this.transport.quota) {
+    let acc: MuseAccountRecord | null;
+    try {
+      acc = this.store.resolveAccountForRequest(requestedAccountId);
+    } catch (err) {
       return {
         ok: false,
-        quota: this.quotaCache?.data ?? null,
+        accountId: requestedAccountId ?? null,
+        quota: null,
+        cached: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+    if (!acc) {
+      return { ok: false, accountId: null, quota: null, cached: false, error: "Chưa cấu hình Cookie Muse." };
+    }
+    const auth = this.store.getAuthConfig(acc.id);
+    if (!auth?.cookie) {
+      return { ok: false, accountId: acc.id, quota: null, cached: false, error: "Chưa cấu hình Cookie Muse." };
+    }
+    const rt = this.getOrCreateRuntime(acc.id);
+    if (!forceRefresh && rt.quotaCache && Date.now() < rt.quotaCache.expiresAt) {
+      return { ok: true, accountId: acc.id, quota: rt.quotaCache.data, cached: true, error: null };
+    }
+
+    let op: ReturnType<MuseService["enterOperation"]>;
+    try {
+      op = this.enterOperation(acc.id);
+    } catch (err) {
+      return {
+        ok: false,
+        accountId: acc.id,
+        quota: rt.quotaCache?.data ?? null,
+        cached: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+
+    let transport: MuseTransport;
+    try {
+      transport = this.ensureTransport(op.runtime);
+    } catch (err) {
+      op.release();
+      return {
+        ok: false,
+        accountId: acc.id,
+        quota: rt.quotaCache?.data ?? null,
+        cached: false,
+        error: this.sanitizeMsg(err instanceof Error ? err.message : String(err)),
+      };
+    }
+    if (!transport.quota) {
+      op.release();
+      return {
+        ok: false,
+        accountId: acc.id,
+        quota: rt.quotaCache?.data ?? null,
         cached: false,
         error: "Muse transport does not support quota lookup.",
       };
     }
-    if (!this.quotaInFlight) {
-      this.quotaInFlight = this.transport
+
+    if (!rt.quotaInFlight) {
+      const capturedGen = op.gen;
+      rt.quotaInFlight = transport
         .quota()
         .then((res) => {
+          if (rt.generation !== capturedGen || rt.state !== "ready") {
+            return {
+              ok: false,
+              accountId: acc.id,
+              quota: null,
+              cached: false,
+              error: "Tài khoản Muse đã thay đổi trong lúc kiểm tra hạn mức.",
+            };
+          }
           if (res.ok && res.quota) {
-            this.quotaCache = { data: res.quota, expiresAt: Date.now() + QUOTA_CACHE_TTL_MS };
-            return { ok: true, quota: res.quota, cached: false, error: null };
+            rt.quotaCache = { data: res.quota, expiresAt: Date.now() + QUOTA_CACHE_TTL_MS };
+            rt.quotaError = null;
+            this.store.updateTierName(acc.id, res.quota.tierName ?? null);
+            return { ok: true, accountId: acc.id, quota: res.quota, cached: false, error: null };
+          }
+          const msg = this.sanitizeMsg(res.error || "Không lấy được hạn mức Muse.");
+          rt.quotaError = msg;
+          return {
+            ok: false,
+            accountId: acc.id,
+            quota: rt.quotaCache?.data ?? null,
+            cached: false,
+            error: msg,
+          };
+        })
+        .catch((err) => {
+          const msg = this.sanitizeMsg(err instanceof Error ? err.message : String(err));
+          if (rt.generation === capturedGen && rt.state === "ready") {
+            rt.quotaError = msg;
           }
           return {
             ok: false,
-            quota: this.quotaCache?.data ?? null,
+            accountId: acc.id,
+            quota: rt.generation === capturedGen ? (rt.quotaCache?.data ?? null) : null,
             cached: false,
-            error: this.sanitizeMsg(res.error || "Không lấy được hạn mức Muse."),
+            error: msg,
           };
         })
-        .catch((err) => ({
-          ok: false,
-          quota: this.quotaCache?.data ?? null,
-          cached: false,
-          error: this.sanitizeMsg(err instanceof Error ? err.message : String(err)),
-        }))
         .finally(() => {
-          this.quotaInFlight = null;
+          if (rt.generation === capturedGen) {
+            rt.quotaInFlight = null;
+          }
+          op.release();
         });
+    } else {
+      op.release();
     }
-    return this.quotaInFlight;
+    return rt.quotaInFlight;
   }
 
-  private isAllowedStagePath(tempPath: string): string | null {
+  async getAllQuotas(forceRefresh = false): Promise<
+    Record<
+      string,
+      {
+        ok: boolean;
+        accountId: string | null;
+        quota: MuseQuotaSnapshot | null;
+        cached: boolean;
+        error: string | null;
+      }
+    >
+  > {
+    const accounts = this.store.listAccounts();
+    const out: Record<
+      string,
+      {
+        ok: boolean;
+        accountId: string | null;
+        quota: MuseQuotaSnapshot | null;
+        cached: boolean;
+        error: string | null;
+      }
+    > = {};
+    await Promise.all(
+      accounts.map(async (acc) => {
+        const release = await this.quotaBatchSemaphore.acquire();
+        try {
+          out[acc.id] = await this.getQuota(forceRefresh, acc.id);
+        } finally {
+          release();
+        }
+      }),
+    );
+    return out;
+  }
+
+  private isAllowedStagePath(
+    tempPath: string,
+    expectedStageDir?: string | null,
+    expectedReqPrefix?: string,
+  ): string | null {
     if (typeof tempPath !== "string" || !tempPath) return null;
-    const resolved = path.resolve(tempPath);
-    const tmpRoot = path.resolve(os.tmpdir());
-    const prefix = path.join(tmpRoot, "muse-media-");
-    if (!resolved.startsWith(prefix)) return null;
-    const rel = resolved.slice(tmpRoot.length + 1);
-    const parts = rel.split(path.sep);
-    if (parts.length !== 2 || !parts[0]?.startsWith("muse-media-") || !parts[1]) return null;
-    return resolved;
+    try {
+      const resolved = path.resolve(tempPath);
+      const fileLst = fs.lstatSync(resolved);
+      if (fileLst.isSymbolicLink() || !fileLst.isFile()) return null;
+      const parentDir = path.dirname(resolved);
+      const parentLst = fs.lstatSync(parentDir);
+      if (parentLst.isSymbolicLink() || !parentLst.isDirectory()) return null;
+      const realParent = fs.realpathSync(parentDir);
+      const realFile = path.join(realParent, path.basename(resolved));
+
+      if (expectedStageDir) {
+        const realStage = fs.realpathSync(expectedStageDir);
+        if (realParent !== realStage) return null;
+        if (expectedReqPrefix && !path.basename(realFile).startsWith(`${expectedReqPrefix}_`)) {
+          return null;
+        }
+        return realFile;
+      }
+
+      const tmpRoot = path.resolve(os.tmpdir());
+      const realTmpRoot = fs.existsSync(tmpRoot) ? fs.realpathSync(tmpRoot) : tmpRoot;
+      const baseDirName = path.basename(realParent);
+      const grandParent = path.dirname(realParent);
+      if (
+        (grandParent !== tmpRoot && grandParent !== realTmpRoot) ||
+        !baseDirName.startsWith("muse-media-")
+      ) {
+        return null;
+      }
+      return realFile;
+    } catch {
+      return null;
+    }
   }
 
-  private cleanupStagedFile(resolvedPath: string): void {
+  private cleanupStagedFile(resolvedPath: string, preserveParent = false): void {
     try {
       fs.unlinkSync(resolvedPath);
     } catch {
       // ignore
     }
+    if (preserveParent) return;
     try {
       const parent = path.dirname(resolvedPath);
       if (fs.readdirSync(parent).length === 0) {
@@ -1655,9 +2221,45 @@ export class MuseService {
     }
   }
 
-  private ingestStagedMedia(sessionId: string, item: MuseMediaItem): string | null {
-    const resolvedTemp = this.isAllowedStagePath(item.tempPath);
-    if (!resolvedTemp) return null;
+  private ingestStagedMedia(
+    sessionId: string,
+    item: MuseMediaItem,
+    expectedStageDir?: string | null,
+  ): string | null {
+    const resolvedTemp = this.isAllowedStagePath(item.tempPath, expectedStageDir);
+    if (!resolvedTemp) {
+      try {
+        const resolved = path.resolve(item.tempPath);
+        const fileLst = fs.lstatSync(resolved);
+        if (fileLst.isSymbolicLink()) {
+          const parentDir = path.dirname(resolved);
+          const parentLst = fs.lstatSync(parentDir);
+          if (!parentLst.isSymbolicLink() && parentLst.isDirectory()) {
+            const realParent = fs.realpathSync(parentDir);
+            const inAllowed = expectedStageDir
+              ? realParent === fs.realpathSync(expectedStageDir)
+              : (() => {
+                  const tmpRoot = path.resolve(os.tmpdir());
+                  const realTmpRoot = fs.existsSync(tmpRoot) ? fs.realpathSync(tmpRoot) : tmpRoot;
+                  const grandParent = path.dirname(realParent);
+                  return (
+                    (grandParent === tmpRoot || grandParent === realTmpRoot) &&
+                    path.basename(realParent).startsWith("muse-media-")
+                  );
+                })();
+            if (inAllowed) {
+              this.cleanupStagedFile(
+                path.join(realParent, path.basename(resolved)),
+                Boolean(expectedStageDir),
+              );
+            }
+          }
+        }
+      } catch {
+        // ignore
+      }
+      return null;
+    }
     let buf: Buffer | null = null;
     try {
       const stat = fs.lstatSync(resolvedTemp);
@@ -1668,7 +2270,7 @@ export class MuseService {
     } catch {
       return null;
     } finally {
-      this.cleanupStagedFile(resolvedTemp);
+      this.cleanupStagedFile(resolvedTemp, Boolean(expectedStageDir));
     }
     if (!buf || buf.byteLength <= 0 || buf.byteLength > MAX_MUSE_MEDIA_BYTES) return null;
 
@@ -1706,37 +2308,52 @@ export class MuseService {
     const filePath = this.getTokenFilePath();
     if (filePath) safeWriteText0600(filePath, `${fresh}\n`);
     this.token = fresh;
+    this.bumpSecretVersion();
+    this.revokeLeases({ all: true });
     return fresh;
   }
 
   getActiveEphemeralSecrets(): ExactSecretEntry[] {
+    if (this.cachedSecretVersion === this.secretVersion) {
+      return this.cachedSecrets;
+    }
+    const seen = new Set<string>();
     const out: ExactSecretEntry[] = [];
-    if (this.token) out.push({ value: this.token, mask: "[REDACTED_MUSE_MCP_TOKEN]" });
-    if (this.activeLease?.leaseToken) {
-      out.push({ value: this.activeLease.leaseToken, mask: "[REDACTED_MUSE_LEASE]" });
+    const push = (value: string | undefined | null, mask: string) => {
+      if (!value || value.length < 6 || seen.has(value)) return;
+      seen.add(value);
+      out.push({ value, mask });
+    };
+    push(this.token, "[REDACTED_MUSE_MCP_TOKEN]");
+    for (const lease of this.activeLeases.values()) {
+      push(lease.rawLeaseToken, "[REDACTED_MUSE_LEASE]");
     }
-    if (this.authConfig.cookie && this.authConfig.cookie.length >= 8) {
-      out.push({ value: this.authConfig.cookie, mask: "[REDACTED_MUSE_COOKIE]" });
-      for (const part of this.authConfig.cookie.split(";")) {
-        const eq = part.indexOf("=");
-        if (eq > 0) {
-          const val = part.slice(eq + 1).trim();
-          if (val.length >= 8) out.push({ value: val, mask: "[REDACTED_MUSE_COOKIE]" });
+    for (const { auth } of this.store.getAllCachedAuthConfigs()) {
+      if (auth.cookie && auth.cookie.length >= 8) {
+        push(auth.cookie, "[REDACTED_MUSE_COOKIE]");
+        for (const part of auth.cookie.split(";")) {
+          const eq = part.indexOf("=");
+          if (eq > 0) {
+            const val = part.slice(eq + 1).trim();
+            if (val.length >= 8) push(val, "[REDACTED_MUSE_COOKIE]");
+          }
+        }
+      }
+      if (auth.proxyUrl) {
+        try {
+          const parsed = new URL(auth.proxyUrl);
+          if (parsed.password && parsed.password.length >= 6) {
+            push(parsed.password, "[REDACTED_PROXY_PASSWORD]");
+            const decoded = decodeURIComponent(parsed.password);
+            if (decoded.length >= 6) push(decoded, "[REDACTED_PROXY_PASSWORD]");
+          }
+        } catch {
+          // ignore invalid proxy URL
         }
       }
     }
-    if (this.authConfig.proxyUrl) {
-      try {
-        const parsed = new URL(this.authConfig.proxyUrl);
-        if (parsed.password && parsed.password.length >= 6) {
-          out.push({ value: parsed.password, mask: "[REDACTED_PROXY_PASSWORD]" });
-          const decoded = decodeURIComponent(parsed.password);
-          if (decoded.length >= 6) out.push({ value: decoded, mask: "[REDACTED_PROXY_PASSWORD]" });
-        }
-      } catch {
-        // ignore invalid proxy URL
-      }
-    }
+    this.cachedSecretVersion = this.secretVersion;
+    this.cachedSecrets = out;
     return out;
   }
 
@@ -1744,19 +2361,59 @@ export class MuseService {
     return redactMuseText(raw, this.redactContext).text;
   }
 
-  revokeLease(): void {
-    const lease = this.activeLease;
-    if (lease && !lease.controller.signal.aborted) {
-      lease.controller.abort(new Error("Muse lease đã bị thu hồi."));
+  revokeLeases(filter: {
+    turnId?: string;
+    accountId?: string;
+    sessionId?: string;
+    all?: true;
+  }): number {
+    let revoked = 0;
+    const toRemove: string[] = [];
+    for (const [tokenHash, lease] of this.activeLeases.entries()) {
+      const match =
+        filter.all === true ||
+        (filter.turnId !== undefined && lease.turnId === filter.turnId) ||
+        (filter.turnId === undefined &&
+          (filter.accountId !== undefined || filter.sessionId !== undefined) &&
+          (filter.accountId === undefined || lease.accountId === filter.accountId) &&
+          (filter.sessionId === undefined || lease.sessionId === filter.sessionId));
+      if (!match) continue;
+      if (!lease.controller.signal.aborted) {
+        lease.controller.abort(new Error("Muse lease đã bị thu hồi."));
+      }
+      this.clearApprovals({ turnId: lease.turnId });
+      toRemove.push(tokenHash);
+      revoked += 1;
     }
-    this.clearApprovals();
-    this.activeLease = null;
+    for (const h of toRemove) {
+      this.activeLeases.delete(h);
+    }
+    if (filter.all === true) {
+      this.clearApprovals();
+    }
+    if (revoked > 0) {
+      this.bumpSecretVersion();
+    }
+    return revoked;
   }
 
-  private clearApprovals(sessionId?: string): void {
+  revokeLease(): void {
+    this.revokeLeases({ all: true });
+  }
+
+  private clearApprovals(filter?: {
+    sessionId?: string;
+    turnId?: string;
+    accountId?: string;
+  }): void {
     const keep: typeof this.approvalQueue = [];
     for (const entry of this.approvalQueue) {
-      if (!sessionId || entry.sessionId === sessionId) {
+      const matches =
+        !filter ||
+        ((filter.sessionId === undefined || entry.sessionId === filter.sessionId) &&
+          (filter.turnId === undefined || entry.turnId === filter.turnId) &&
+          (filter.accountId === undefined || entry.accountId === filter.accountId));
+      if (matches) {
         entry.item.cleanup();
         entry.item.resolve(false);
       } else {
@@ -1764,6 +2421,27 @@ export class MuseService {
       }
     }
     this.approvalQueue = keep;
+  }
+
+  async closeAll(): Promise<void> {
+    this.shuttingDown = true;
+    this.revokeLeases({ all: true });
+    const transports = new Set<MuseTransport>();
+    for (const rt of this.runtimes.values()) {
+      if (rt.transport) {
+        transports.add(rt.transport);
+        rt.transport = null;
+      }
+    }
+    await Promise.all(
+      [...transports].map(async (t) => {
+        try {
+          await t.close();
+        } catch {
+          // ignore close error on shutdown
+        }
+      }),
+    );
   }
 
   private resolveEndpointUrl(c: Context): string {
@@ -1777,39 +2455,64 @@ export class MuseService {
     return `${proto}://${hostOnly}/muse-mcp`;
   }
 
+  private resolveQueryAndBodyAccountId(
+    queryAccountId?: string | null,
+    bodyAccountId?: string | null,
+  ): { ok: true; accountId?: string } | { ok: false; error: string } {
+    const q = queryAccountId?.trim() || undefined;
+    const b = bodyAccountId?.trim() || undefined;
+    if (q && b && q !== b) {
+      return { ok: false, error: "Query accountId và body accountId không khớp." };
+    }
+    return { ok: true, accountId: q ?? b };
+  }
+
+  private routeError(c: Context, err: unknown): Response {
+    if (err instanceof MuseAccountNotFoundError) {
+      return jsonNoStore(c, { error: err.message, code: err.code }, 404);
+    }
+    if (err instanceof MuseStoreError) {
+      return jsonNoStore(c, { error: err.message }, err.status);
+    }
+    return jsonNoStore(c, { error: this.sanitizeMsg(err instanceof Error ? err.message : String(err)) }, 500);
+  }
+
   registerApiRoutes(app: Hono): void {
     app.get("/api/muse/status", (c) => {
-      const lease = this.activeLease;
-      const isLive = Boolean(lease && Date.now() <= lease.expiresAt && !lease.signal.aborted);
-      return jsonNoStore(c, {
-        endpointUrl: this.resolveEndpointUrl(c),
-        tokenFingerprint: fingerprintToken(this.token),
-        toolNames: this.subagentManager
-          ? [...MUSE_READ_ONLY_TOOL_NAMES, ...MUSE_SUBAGENT_TOOL_NAMES]
-          : [...MUSE_READ_ONLY_TOOL_NAMES],
-        authConfigured: Boolean(this.authConfig.cookie),
-        proxyConfigured: Boolean(this.authConfig.proxyUrl),
-        proxyHost: parseProxyHost(this.authConfig.proxyUrl),
-        workerConnected: this.transport.isConnected(),
-        quota: this.quotaCache?.data ?? null,
-        lease: isLive && lease
-          ? {
-              active: true,
-              sessionId: lease.sessionId,
-              projectPath: lease.projectPath,
-              projectName: lease.projectName,
-              writable: lease.writable,
-              expiresAt: lease.expiresAt,
-              inFlightMcpCalls: lease.inFlightMcpCalls,
-            }
-          : { active: false },
-      });
+      try {
+        const accountId = c.req.query("accountId")?.trim() || undefined;
+        return jsonNoStore(c, this.buildStatusPayload(c, accountId));
+      } catch (err) {
+        return this.routeError(c, err);
+      }
     });
 
     app.get("/api/muse/quota", async (c) => {
       const refresh = c.req.query("refresh");
       const force = refresh === "1" || refresh === "true";
-      const res = await this.getQuota(force);
+      const all = c.req.query("all") === "1" || c.req.query("all") === "true";
+      const accountId = c.req.query("accountId")?.trim() || undefined;
+      if (all) {
+        const quotas = await this.getAllQuotas(force);
+        const targetId = accountId ?? this.store.getDefaultAccountId();
+        const primary = targetId ? quotas[targetId] : null;
+        return jsonNoStore(c, {
+          ok: primary ? primary.ok : Object.values(quotas).some((q) => q.ok),
+          accountId: targetId ?? null,
+          quota: primary?.quota ?? null,
+          cached: primary?.cached ?? false,
+          error: primary?.error ?? null,
+          quotas,
+        });
+      }
+      if (accountId && !this.store.hasAccount(accountId)) {
+        return jsonNoStore(
+          c,
+          { ok: false, accountId, quota: null, cached: false, error: `Không tìm thấy tài khoản Muse "${accountId}".`, code: "MUSE_ACCOUNT_NOT_FOUND" },
+          404,
+        );
+      }
+      const res = await this.getQuota(force, accountId);
       return jsonNoStore(c, res);
     });
 
@@ -1822,62 +2525,220 @@ export class MuseService {
       return jsonNoStore(c, { token, tokenFingerprint: fingerprintToken(token) });
     });
 
+    app.post("/api/muse/accounts", async (c) => {
+      const raw = await c.req.json().catch(() => null);
+      const parsed = CreateMuseAccountBodySchema.safeParse(raw);
+      if (!parsed.success) {
+        return jsonNoStore(c, { error: "Invalid account payload", details: parsed.error.flatten() }, 400);
+      }
+      try {
+        const proxyUrl = parsed.data.proxyUrl !== undefined ? validateProxyUrl(parsed.data.proxyUrl) : "";
+        const acc = this.store.createAccount({
+          label: parsed.data.label,
+          cookie: parsed.data.cookie,
+          proxyUrl,
+          makeDefault: parsed.data.makeDefault,
+        });
+        this.getOrCreateRuntime(acc.id);
+        this.bumpSecretVersion();
+        const status = this.buildStatusPayload(c, acc.id);
+        const account = status.accounts.find((a) => a.id === acc.id) ?? null;
+        return jsonNoStore(c, { ok: true, account, status }, 201);
+      } catch (err) {
+        return this.routeError(c, err);
+      }
+    });
+
+    app.patch("/api/muse/accounts/:id", async (c) => {
+      const id = c.req.param("id")?.trim() ?? "";
+      const raw = await c.req.json().catch(() => null);
+      const parsed = UpdateMuseAccountBodySchema.safeParse(raw);
+      if (!parsed.success) {
+        return jsonNoStore(c, { error: "Invalid account update payload", details: parsed.error.flatten() }, 400);
+      }
+      try {
+        const existing = this.store.resolveAccountForRequest(id);
+        if (!existing) throw new MuseAccountNotFoundError(id);
+        const proxyUrl =
+          parsed.data.proxyUrl !== undefined ? validateProxyUrl(parsed.data.proxyUrl) : undefined;
+        const mutatesTransport =
+          parsed.data.cookie !== undefined || parsed.data.proxyUrl !== undefined;
+
+        const updated = mutatesTransport
+          ? await this.runAccountMutation(existing.id, "updating", () =>
+              this.store.updateAccount(existing.id, {
+                label: parsed.data.label,
+                cookie: parsed.data.cookie,
+                proxyUrl,
+              }),
+            )
+          : this.store.updateAccount(existing.id, { label: parsed.data.label });
+
+        if (updated.cookieChanged) {
+          this.lifecycleHooks.onInvalidateAccountSessions?.(existing.id);
+        }
+        const status = this.buildStatusPayload(c, existing.id);
+        const account = status.accounts.find((a) => a.id === existing.id) ?? null;
+        return jsonNoStore(c, { ok: true, account, status });
+      } catch (err) {
+        return this.routeError(c, err);
+      }
+    });
+
+    app.post("/api/muse/accounts/default", async (c) => {
+      const raw = await c.req.json().catch(() => null);
+      const parsed = SetDefaultMuseAccountBodySchema.safeParse(raw);
+      if (!parsed.success) {
+        return jsonNoStore(c, { error: "Invalid accountId payload" }, 400);
+      }
+      try {
+        const acc = this.store.setDefaultAccount(parsed.data.accountId);
+        return jsonNoStore(c, { ok: true, status: this.buildStatusPayload(c, acc.id) });
+      } catch (err) {
+        return this.routeError(c, err);
+      }
+    });
+
+    app.delete("/api/muse/accounts/:id", async (c) => {
+      const id = c.req.param("id")?.trim() ?? "";
+      try {
+        const existing = this.store.resolveAccountForRequest(id);
+        if (!existing) throw new MuseAccountNotFoundError(id);
+        await this.runAccountMutation(existing.id, "deleting", () => {
+          this.store.deleteAccount(existing.id);
+        });
+        this.lifecycleHooks.onInvalidateAccountSessions?.(existing.id);
+        return jsonNoStore(c, { ok: true, status: this.buildStatusPayload(c) });
+      } catch (err) {
+        return this.routeError(c, err);
+      }
+    });
+
     app.post("/api/muse/config", async (c) => {
-      const body = (await c.req.json().catch(() => null)) as { cookie?: unknown; proxyUrl?: unknown } | null;
+      const body = (await c.req.json().catch(() => null)) as {
+        accountId?: unknown;
+        label?: unknown;
+        cookie?: unknown;
+        proxyUrl?: unknown;
+      } | null;
       if (!body || typeof body !== "object") {
         return jsonNoStore(c, { error: "Invalid JSON body" }, 400);
       }
-      const patch: { cookie?: string; proxyUrl?: string } = {};
-      if (typeof body.cookie === "string" && body.cookie.trim()) {
-        patch.cookie = body.cookie.trim();
+      const resolvedId = this.resolveQueryAndBodyAccountId(
+        c.req.query("accountId"),
+        typeof body.accountId === "string" ? body.accountId : null,
+      );
+      if (!resolvedId.ok) {
+        return jsonNoStore(c, { error: resolvedId.error }, 400);
       }
-      if (typeof body.proxyUrl === "string") {
-        const trimmed = body.proxyUrl.trim();
-        if (trimmed) {
-          try {
-            const parsed = new URL(trimmed);
-            if (!["http:", "https:", "socks5:", "socks5h:"].includes(parsed.protocol)) {
-              return jsonNoStore(c, { error: "Proxy URL phải dùng http://, https://, socks5:// hoặc socks5h://" }, 400);
-            }
-          } catch {
-            return jsonNoStore(c, { error: "Proxy URL không hợp lệ." }, 400);
-          }
+      try {
+        const cookie =
+          typeof body.cookie === "string" && body.cookie.trim() ? body.cookie.trim() : undefined;
+        if (cookie && /[\r\n\0]/.test(cookie)) {
+          return jsonNoStore(c, { error: "Cookie không hợp lệ." }, 400);
         }
-        patch.proxyUrl = trimmed;
+        const proxyUrl =
+          typeof body.proxyUrl === "string" ? validateProxyUrl(body.proxyUrl) : undefined;
+        const label =
+          typeof body.label === "string" && body.label.trim() ? body.label.trim().slice(0, 80) : undefined;
+
+        const targetAcc = this.store.resolveAccountForRequest(resolvedId.accountId);
+        if (!targetAcc) {
+          if (!cookie) {
+            return jsonNoStore(c, { error: "Cookie Muse không được để trống." }, 400);
+          }
+          const created = this.store.createAccount({ label, cookie, proxyUrl: proxyUrl ?? "" });
+          this.getOrCreateRuntime(created.id);
+          this.bumpSecretVersion();
+          const auth = this.store.getAuthConfig(created.id);
+          return jsonNoStore(c, {
+            ok: true,
+            accountId: created.id,
+            authConfigured: Boolean(auth?.cookie),
+            proxyConfigured: Boolean(auth?.proxyUrl),
+            proxyHost: parseProxyHost(auth?.proxyUrl),
+          });
+        }
+
+        const updated = await this.runAccountMutation(targetAcc.id, "updating", () =>
+          this.store.updateAccount(targetAcc.id, { label, cookie, proxyUrl }),
+        );
+        if (updated.cookieChanged) {
+          this.lifecycleHooks.onInvalidateAccountSessions?.(targetAcc.id);
+        }
+        const auth = this.store.getAuthConfig(targetAcc.id);
+        return jsonNoStore(c, {
+          ok: true,
+          accountId: targetAcc.id,
+          authConfigured: Boolean(auth?.cookie),
+          proxyConfigured: Boolean(auth?.proxyUrl),
+          proxyHost: parseProxyHost(auth?.proxyUrl),
+        });
+      } catch (err) {
+        return this.routeError(c, err);
       }
-      this.saveAuthConfig(patch);
-      await this.transport.reload();
-      return jsonNoStore(c, {
-        ok: true,
-        authConfigured: Boolean(this.authConfig.cookie),
-        proxyConfigured: Boolean(this.authConfig.proxyUrl),
-        proxyHost: parseProxyHost(this.authConfig.proxyUrl),
-      });
     });
 
     app.post("/api/muse/test", async (c) => {
-      const res = await this.transport.test();
-      return jsonNoStore(c, {
-        ok: res.ok,
-        vmIdPrefix: res.vmIdPrefix ?? null,
-        latencyMs: res.latencyMs,
-        error: res.error ? this.sanitizeMsg(res.error) : null,
-      });
+      const rawBody = (await c.req.json().catch(() => null)) as { accountId?: unknown } | null;
+      const merged = this.resolveQueryAndBodyAccountId(
+        c.req.query("accountId"),
+        rawBody && typeof rawBody.accountId === "string" ? rawBody.accountId : null,
+      );
+      if (!merged.ok) {
+        return jsonNoStore(c, { error: merged.error }, 400);
+      }
+      try {
+        const targetAcc = this.store.resolveAccountForRequest(merged.accountId);
+        if (!targetAcc) {
+          return jsonNoStore(c, { ok: false, accountId: null, vmIdPrefix: null, latencyMs: 0, error: "Chưa cấu hình tài khoản Muse." }, 400);
+        }
+        const op = this.enterOperation(targetAcc.id);
+        try {
+          const transport = this.ensureTransport(op.runtime);
+          const res = await transport.test();
+          if (res.ok && op.runtime.generation === op.gen && op.runtime.state === "ready") {
+            op.runtime.vmIdPrefix = res.vmIdPrefix ?? null;
+          }
+          return jsonNoStore(c, {
+            ok: res.ok,
+            accountId: targetAcc.id,
+            vmIdPrefix: res.vmIdPrefix ?? null,
+            latencyMs: res.latencyMs,
+            error: res.error ? this.sanitizeMsg(res.error) : null,
+          });
+        } finally {
+          op.release();
+        }
+      } catch (err) {
+        return this.routeError(c, err);
+      }
     });
 
-    app.post("/api/muse/lease/revoke", (c) => {
-      this.revokeLease();
-      return jsonNoStore(c, { ok: true });
+    app.post("/api/muse/lease/revoke", async (c) => {
+      const raw = await c.req.json().catch(() => null);
+      const parsed = RevokeMuseLeaseBodySchema.safeParse(raw);
+      if (!parsed.success) {
+        return jsonNoStore(
+          c,
+          { error: "Cần truyền turnId, accountId/sessionId hoặc { all: true }." },
+          400,
+        );
+      }
+      const revokedCount = this.revokeLeases(parsed.data);
+      return jsonNoStore(c, { ok: true, revokedCount });
     });
 
     app.get("/api/muse/:session/approvals", (c) => {
       const session = c.req.param("session");
       const first = this.approvalQueue.find((e) => e.sessionId === session)?.item ?? null;
-      const mcpBusy = Boolean(
-        this.activeLease &&
-          this.activeLease.sessionId === session &&
-          this.activeLease.inFlightMcpCalls > 0,
-      );
+      let mcpBusy = false;
+      for (const lease of this.activeLeases.values()) {
+        if (lease.sessionId === session && lease.inFlightMcpCalls > 0 && !lease.signal.aborted) {
+          mcpBusy = true;
+          break;
+        }
+      }
       return jsonNoStore(c, {
         approval: first
           ? {
@@ -1938,6 +2799,8 @@ export class MuseService {
       combined.addEventListener("abort", onAbort, { once: true });
       this.approvalQueue.push({
         sessionId: lease.sessionId,
+        turnId: lease.turnId,
+        accountId: lease.accountId,
         item: { id, ...req, resolve: done, cleanup },
       });
     });
@@ -1948,22 +2811,48 @@ export class MuseService {
     while (
       Date.now() < deadline &&
       !lease.signal.aborted &&
-      (lease.inFlightMcpCalls > 0 || this.approvalQueue.some((e) => e.sessionId === lease.sessionId))
+      (lease.inFlightMcpCalls > 0 || this.approvalQueue.some((e) => e.turnId === lease.turnId))
     ) {
       await new Promise((r) => setTimeout(r, 50));
     }
   }
 
-  isConfigured(): boolean {
-    return Boolean(this.authConfig.cookie);
+  isConfigured(requestedAccountId?: string | null): boolean {
+    if (requestedAccountId !== undefined && requestedAccountId !== null && requestedAccountId.trim() !== "") {
+      if (!this.store.hasAccount(requestedAccountId)) return false;
+      return Boolean(this.store.getAuthConfig(requestedAccountId)?.cookie);
+    }
+    const defId = this.store.getDefaultAccountId();
+    if (defId) {
+      return Boolean(this.store.getAuthConfig(defId)?.cookie);
+    }
+    return this.store.listAccounts().some((a) => Boolean(this.store.getAuthConfig(a.id)?.cookie));
   }
 
-  isBusy(): boolean {
-    return this.occupied || this.slotSemaphore.stats().active > 0;
+  isBusy(requestedAccountId?: string | null): boolean {
+    if (requestedAccountId !== undefined && requestedAccountId !== null && requestedAccountId.trim() !== "") {
+      const rt = this.runtimes.get(requestedAccountId.trim());
+      if (!rt) return false;
+      return rt.semaphore.stats().active > 0 || this.hasActiveLeaseForAccount(rt.accountId);
+    }
+    for (const rt of this.runtimes.values()) {
+      if (rt.semaphore.stats().active > 0 || this.hasActiveLeaseForAccount(rt.accountId)) {
+        return true;
+      }
+    }
+    return false;
   }
 
-  slotStats() {
-    return this.slotSemaphore.stats();
+  slotStats(requestedAccountId?: string | null) {
+    if (requestedAccountId !== undefined && requestedAccountId !== null && requestedAccountId.trim() !== "") {
+      const rt = this.runtimes.get(requestedAccountId.trim());
+      return rt ? rt.semaphore.stats() : { active: 0, queued: 0, max: 1 };
+    }
+    const defId = this.store.getDefaultAccountId();
+    if (defId && this.runtimes.has(defId)) {
+      return this.runtimes.get(defId)!.semaphore.stats();
+    }
+    return { active: 0, queued: 0, max: 1 };
   }
 
   private async prepareInboundAttachments(params: {
@@ -2143,6 +3032,15 @@ export class MuseService {
   }
 
   async runTurn(input: MuseRunInput): Promise<{ threadId: string | null }> {
+    const targetAcc = this.store.resolveAccountForRequest(input.accountId);
+    if (!targetAcc) {
+      throw new Error("Chưa cấu hình tài khoản Muse. Mở Settings → Providers → Muse để thêm cookie.");
+    }
+    const auth = this.store.getAuthConfig(targetAcc.id);
+    if (!auth?.cookie) {
+      throw new Error(`Tài khoản Muse "${targetAcc.label}" chưa cấu hình cookie.`);
+    }
+
     const rawPrompt =
       typeof input.prompt === "string" && input.prompt.trim().length > 0
         ? input.prompt
@@ -2160,6 +3058,22 @@ export class MuseService {
             : redacted;
         })()
       : assertPromptNoSecrets(rawPrompt, this.redactContext);
+
+    let sanitizedHandover = "";
+    if (input.handoverContext?.trim()) {
+      const redactedHandover = redactMuseText(input.handoverContext.trim(), this.redactContext).text;
+      sanitizedHandover =
+        redactedHandover.length > MAX_HANDOVER_CONTEXT_CHARS
+          ? `${redactedHandover.slice(0, MAX_HANDOVER_CONTEXT_CHARS)}\n...[handover truncated]`
+          : redactedHandover;
+      const exactSecrets = this.redactContext?.getExactSecrets() ?? [];
+      for (const entry of exactSecrets) {
+        if (entry.value && entry.value.length >= 6 && sanitizedHandover.includes(entry.value)) {
+          throw new Error("Handover context vẫn còn dữ liệu nhạy cảm sau khi lọc secret. Đã huỷ để bảo mật.");
+        }
+      }
+    }
+
     const scope = resolveNodeScopedPath(input.base, "", true);
     if (!scope.ok || !scope.nodePath || scope.nodePath === ".") {
       throw new Error("Muse cần thư mục project riêng.");
@@ -2169,162 +3083,178 @@ export class MuseService {
     }
     input.signal.throwIfAborted();
 
-    const releaseSlot = await this.slotSemaphore.acquire(input.signal);
+    const op = this.enterOperation(targetAcc.id);
     try {
-      const controller = new AbortController();
-      const leaseSignal = AbortSignal.any([
-        input.signal,
-        controller.signal,
-        AbortSignal.timeout(LEASE_DURATION_MS),
-      ]);
-      leaseSignal.throwIfAborted();
-
-      const projectName =
-        input.projectName?.trim() || path.posix.basename(scope.nodePath.replace(/\\/g, "/")) || scope.nodePath;
-      const leaseToken = crypto.randomBytes(16).toString("hex");
-
-      const lease: MuseLease = {
-        sessionId: input.sessionId,
-        turnId: input.turnId,
-        leaseToken,
-        nodeId: input.node,
-        projectPath: scope.nodePath,
-        projectName,
-        writable: input.writable,
-        isSubagent: Boolean(input.isSubagent),
-        sf: input.sf ?? this.sfFallback!,
-        emit: input.emit,
-        controller,
-        signal: leaseSignal,
-        expiresAt: Date.now() + LEASE_DURATION_MS,
-        inFlightMcpCalls: 0,
-        readFilesByPath: new Map(),
-        readFilesByRev: new Map(),
-      };
-
-      const redactor = new StreamingRedactor(this.redactContext);
-      const stagedMediaMarkdown: string[] = [];
-      const pendingWidgets: TurnWidget[] = [];
-      const seenWidgetIds = new Set<string>();
-      let resolvedThreadId: string | null = input.externalSessionId ?? null;
-      let inbound: { attachments: MuseInboundAttachment[]; cleanup: () => void } = {
-        attachments: [],
-        cleanup: () => {},
-      };
-
+      const releaseSlot = await op.runtime.semaphore.acquire(input.signal);
       try {
-        this.occupied = true;
-        this.activeLease = lease;
-        input.onSlotAcquired?.();
-        inbound = await this.prepareInboundAttachments({
+        const controller = new AbortController();
+        const leaseSignal = AbortSignal.any([
+          input.signal,
+          controller.signal,
+          AbortSignal.timeout(LEASE_DURATION_MS),
+        ]);
+        leaseSignal.throwIfAborted();
+
+        const transport = this.ensureTransport(op.runtime);
+        const projectName =
+          input.projectName?.trim() || path.posix.basename(scope.nodePath.replace(/\\/g, "/")) || scope.nodePath;
+        const leaseToken = crypto.randomBytes(16).toString("hex");
+        const tokenHash = sha256Hex(leaseToken);
+
+        const lease: MuseLease = {
+          accountId: targetAcc.id,
+          accountLabel: targetAcc.label,
           sessionId: input.sessionId,
           turnId: input.turnId,
+          tokenHash,
+          rawLeaseToken: leaseToken,
+          stageDir: transport.getStageDir?.() ?? null,
           nodeId: input.node,
           projectPath: scope.nodePath,
-          attachedContext: input.attachedContext,
-          sf: lease.sf,
+          projectName,
+          writable: input.writable,
+          isSubagent: Boolean(input.isSubagent),
+          sf: input.sf ?? this.sfFallback!,
+          emit: input.emit,
+          controller,
           signal: leaseSignal,
-        });
-        const canOrchestrateSubagents = !input.isSubagent && Boolean(this.subagentManager);
-        const modeTag = input.writable ? "" : " · mode: read-only · role: planner";
-        const modeInstruction = input.writable
-          ? "Khi cần xem/tìm/sửa code trong workspace hiện tại, gọi tool của connector k-studio kèm đúng leaseToken trên. Nếu chỉ trò chuyện bình thường thì trả lời thẳng. Trả lời ngắn gọn bằng tiếng Việt."
-          : canOrchestrateSubagents
-            ? "Vai trò của bạn trong K Studio là Planner / Orchestrator / Reviewer CHỈ ĐỌC (không có quyền tự ghi/sửa/xoá file hay chạy lệnh shell). Dùng 8 tool đọc của connector k-studio (node_tree, node_list, node_glob, node_grep, node_read, node_git_status, node_git_diff, node_git_log) kèm đúng leaseToken trên để kiểm chứng repo. Khi cần sửa code, chạy build hoặc test, gọi list_subagent_models (đã sắp theo thứ tự provider của người dùng, mỗi provider có thể có pinnedModel / model có pinned: true) rồi gọi spawn_subagent (mặc định permissionMode='acceptEdits', KHÔNG chọn adapterId='muse'). Chọn model theo thứ tự ưu tiên: (1) nếu người dùng đã chỉ định target qua /subagent hoặc nêu rõ model/provider thì truyền đúng adapterId/accountId/model/thinkingLevel đó; (2) nếu không, ƯU TIÊN dùng pinnedModel (model có pinned: true) của provider khả dụng đầu tiên có ghim model trong list_subagent_models (truyền đúng adapterId, model và accountId nếu có); (3) nếu chưa provider nào ghim model thì mới chọn model mặc định phù hợp. Sau khi spawn_subagent (tự động duyệt và chạy ngay), KẾT THÚC LƯỢT ngay (chạy bất đồng bộ) — K Studio sẽ tự đánh thức bạn kèm [SUBAGENT NOTIFICATION] khi subagent xong để bạn review lại bằng node_git_diff / node_read / read_subagent và dùng send_to_subagent nếu cần sửa tiếp hoặc close_subagent khi hoàn tất. KHÔNG gọi node_edit/node_write/node_mkdir/node_delete. KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt."
-            : "Vai trò của bạn trong K Studio là Planner / Reviewer CHỈ ĐỌC (read-only, không có quyền ghi/sửa/xoá file hay chạy lệnh shell). Chỉ dùng 8 tool đọc của connector k-studio (node_tree, node_list, node_glob, node_grep, node_read, node_git_status, node_git_diff, node_git_log) kèm đúng leaseToken trên để kiểm chứng thực tế trên repo, rồi đưa kế hoạch triển khai chi tiết (file/symbol, thay đổi đề xuất, bước verify, rủi ro) để agent khác thực thi. KHÔNG gọi node_edit/node_write/node_mkdir/node_delete. KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt.";
-        const musePrompt = [
-          `[K Studio · project: ${projectName} · connector: k-studio · leaseToken: ${leaseToken}${modeTag}]`,
-          modeInstruction,
-          "",
-          promptText,
-        ].join("\n");
+          expiresAt: Date.now() + LEASE_DURATION_MS,
+          inFlightMcpCalls: 0,
+          readFilesByPath: new Map(),
+          readFilesByRev: new Map(),
+        };
 
-        const res = await this.transport.runTurn(
-          {
-            threadId: input.externalSessionId ?? null,
-            title: projectName,
-            prompt: musePrompt,
-            attachments: inbound.attachments.length > 0 ? inbound.attachments : undefined,
+        const redactor = new StreamingRedactor(this.redactContext);
+        const stagedMediaMarkdown: string[] = [];
+        const pendingWidgets: TurnWidget[] = [];
+        const seenWidgetIds = new Set<string>();
+        let resolvedThreadId: string | null = input.externalSessionId ?? null;
+        let inbound: { attachments: MuseInboundAttachment[]; cleanup: () => void } = {
+          attachments: [],
+          cleanup: () => {},
+        };
+
+        try {
+          this.activeLeases.set(tokenHash, lease);
+          this.bumpSecretVersion();
+          input.onSlotAcquired?.();
+          inbound = await this.prepareInboundAttachments({
+            sessionId: input.sessionId,
+            turnId: input.turnId,
+            nodeId: input.node,
+            projectPath: scope.nodePath,
+            attachedContext: input.attachedContext,
+            sf: lease.sf,
             signal: leaseSignal,
-          },
-          {
-            onThread: (tid) => {
-              resolvedThreadId = tid;
-            },
-            onWidget: (raw) => {
-              if (leaseSignal.aborted || pendingWidgets.length >= MAX_WIDGETS_PER_TURN) return;
-              const widget = sanitizeMuseWidget(raw, this.redactContext);
-              if (!widget || seenWidgetIds.has(widget.id)) return;
-              seenWidgetIds.add(widget.id);
-              pendingWidgets.push(widget);
-            },
-            onDelta: (rawDelta) => {
-              if (leaseSignal.aborted || !rawDelta) return;
-              const safeDelta = redactor.push(rawDelta);
-              if (safeDelta) {
-                input.emit({
-                  sessionId: input.sessionId,
-                  turnId: input.turnId,
-                  type: "text_delta",
-                  delta: safeDelta,
-                  blockId: input.turnId,
-                });
-              }
-            },
-            onMedia: (item) => {
-              if (leaseSignal.aborted) {
-                const safePath = this.isAllowedStagePath(item.tempPath);
-                if (safePath) this.cleanupStagedFile(safePath);
-                return;
-              }
-              const md = this.ingestStagedMedia(input.sessionId, item);
-              if (md) stagedMediaMarkdown.push(md);
-            },
-          },
-        );
-
-        if (res.threadId) resolvedThreadId = res.threadId;
-
-        const tail = redactor.finish();
-        if (tail && !leaseSignal.aborted) {
-          input.emit({
-            sessionId: input.sessionId,
-            turnId: input.turnId,
-            type: "text_delta",
-            delta: tail,
-            blockId: input.turnId,
           });
-        }
-        if (stagedMediaMarkdown.length > 0 && !leaseSignal.aborted) {
-          input.emit({
-            sessionId: input.sessionId,
-            turnId: input.turnId,
-            type: "text_delta",
-            delta: `\n\n${stagedMediaMarkdown.join("\n\n")}`,
-            blockId: input.turnId,
-          });
-        }
+          const canOrchestrateSubagents = !input.isSubagent && Boolean(this.subagentManager);
+          const modeTag = input.writable ? "" : " · mode: read-only · role: planner";
+          const modeInstruction = input.writable
+            ? "Khi cần xem/tìm/sửa code trong workspace hiện tại, gọi tool của connector k-studio kèm đúng leaseToken trên. Nếu chỉ trò chuyện bình thường thì trả lời thẳng. Trả lời ngắn gọn bằng tiếng Việt."
+            : canOrchestrateSubagents
+              ? "Vai trò của bạn trong K Studio là Planner / Orchestrator / Reviewer CHỈ ĐỌC (không có quyền tự ghi/sửa/xoá file hay chạy lệnh shell). Dùng 8 tool đọc của connector k-studio (node_tree, node_list, node_glob, node_grep, node_read, node_git_status, node_git_diff, node_git_log) kèm đúng leaseToken trên để kiểm chứng repo. Khi cần sửa code, chạy build hoặc test, gọi list_subagent_models (đã sắp theo thứ tự provider của người dùng, mỗi provider có thể có pinnedModel / model có pinned: true) rồi gọi spawn_subagent (mặc định permissionMode='acceptEdits', KHÔNG chọn adapterId='muse'). Chọn model theo thứ tự ưu tiên: (1) nếu người dùng đã chỉ định target qua /subagent hoặc nêu rõ model/provider thì truyền đúng adapterId/accountId/model/thinkingLevel đó; (2) nếu không, ƯU TIÊN dùng pinnedModel (model có pinned: true) của provider khả dụng đầu tiên có ghim model trong list_subagent_models (truyền đúng adapterId, model và accountId nếu có); (3) nếu chưa provider nào ghim model thì mới chọn model mặc định phù hợp. Sau khi spawn_subagent (tự động duyệt và chạy ngay), KẾT THÚC LƯỢT ngay (chạy bất đồng bộ) — K Studio sẽ tự đánh thức bạn kèm [SUBAGENT NOTIFICATION] khi subagent xong để bạn review lại bằng node_git_diff / node_read / read_subagent và dùng send_to_subagent nếu cần sửa tiếp hoặc close_subagent khi hoàn tất. KHÔNG gọi node_edit/node_write/node_mkdir/node_delete. KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt."
+              : "Vai trò của bạn trong K Studio là Planner / Reviewer CHỈ ĐỌC (read-only, không có quyền ghi/sửa/xoá file hay chạy lệnh shell). Chỉ dùng 8 tool đọc của connector k-studio (node_tree, node_list, node_glob, node_grep, node_read, node_git_status, node_git_diff, node_git_log) kèm đúng leaseToken trên để kiểm chứng thực tế trên repo, rồi đưa kế hoạch triển khai chi tiết (file/symbol, thay đổi đề xuất, bước verify, rủi ro) để agent khác thực thi. KHÔNG gọi node_edit/node_write/node_mkdir/node_delete. KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt.";
+          const musePrompt = [
+            `[K Studio · project: ${projectName} · connector: k-studio · leaseToken: ${leaseToken}${modeTag}]`,
+            modeInstruction,
+            "",
+            ...(sanitizedHandover ? [sanitizedHandover, "", "[NEW USER MESSAGE]"] : []),
+            promptText,
+          ].join("\n");
 
-        for (const widget of pendingWidgets) {
-          if (leaseSignal.aborted) break;
-          input.emit({ sessionId: input.sessionId, turnId: input.turnId, type: "turn_widget", widget });
-        }
+          const res = await transport.runTurn(
+            {
+              threadId: input.externalSessionId ?? null,
+              title: projectName,
+              prompt: musePrompt,
+              attachments: inbound.attachments.length > 0 ? inbound.attachments : undefined,
+              signal: leaseSignal,
+            },
+            {
+              onThread: (tid) => {
+                resolvedThreadId = tid;
+              },
+              onWidget: (raw) => {
+                if (leaseSignal.aborted || pendingWidgets.length >= MAX_WIDGETS_PER_TURN) return;
+                const widget = sanitizeMuseWidget(raw, this.redactContext);
+                if (!widget || seenWidgetIds.has(widget.id)) return;
+                seenWidgetIds.add(widget.id);
+                pendingWidgets.push(widget);
+              },
+              onDelta: (rawDelta) => {
+                if (leaseSignal.aborted || !rawDelta) return;
+                const safeDelta = redactor.push(rawDelta);
+                if (safeDelta) {
+                  input.emit({
+                    sessionId: input.sessionId,
+                    turnId: input.turnId,
+                    type: "text_delta",
+                    delta: safeDelta,
+                    blockId: input.turnId,
+                  });
+                }
+              },
+              onMedia: (item) => {
+                if (!lease.stageDir) {
+                  lease.stageDir = transport.getStageDir?.() ?? null;
+                }
+                if (leaseSignal.aborted) {
+                  const safePath = this.isAllowedStagePath(item.tempPath, lease.stageDir);
+                  if (safePath) this.cleanupStagedFile(safePath, Boolean(lease.stageDir));
+                  return;
+                }
+                const md = this.ingestStagedMedia(input.sessionId, item, lease.stageDir);
+                if (md) stagedMediaMarkdown.push(md);
+              },
+            },
+          );
 
-        // Wait briefly if any MCP call or approval is still finishing (H9)
-        await this.waitForDrain(lease);
-        return { threadId: resolvedThreadId };
+          if (res.threadId) resolvedThreadId = res.threadId;
+
+          const tail = redactor.finish();
+          if (tail && !leaseSignal.aborted) {
+            input.emit({
+              sessionId: input.sessionId,
+              turnId: input.turnId,
+              type: "text_delta",
+              delta: tail,
+              blockId: input.turnId,
+            });
+          }
+          if (stagedMediaMarkdown.length > 0 && !leaseSignal.aborted) {
+            input.emit({
+              sessionId: input.sessionId,
+              turnId: input.turnId,
+              type: "text_delta",
+              delta: `\n\n${stagedMediaMarkdown.join("\n\n")}`,
+              blockId: input.turnId,
+            });
+          }
+
+          for (const widget of pendingWidgets) {
+            if (leaseSignal.aborted) break;
+            input.emit({ sessionId: input.sessionId, turnId: input.turnId, type: "turn_widget", widget });
+          }
+
+          // Wait briefly if any MCP call or approval is still finishing (H9)
+          await this.waitForDrain(lease);
+          return { threadId: resolvedThreadId };
+        } finally {
+          inbound.cleanup();
+          // H10: Always abort lease controller on normal completion too
+          if (!lease.controller.signal.aborted) {
+            lease.controller.abort(new Error("Muse turn ended"));
+          }
+          this.clearApprovals({ turnId: lease.turnId });
+          if (this.activeLeases.delete(tokenHash)) {
+            this.bumpSecretVersion();
+          }
+        }
       } finally {
-        inbound.cleanup();
-        // H10: Always abort lease controller on normal completion too
-        if (!lease.controller.signal.aborted) {
-          lease.controller.abort(new Error("Muse turn ended"));
-        }
-        this.clearApprovals(input.sessionId);
-        if (this.activeLease === lease) this.activeLease = null;
-        this.occupied = false;
+        releaseSlot();
       }
     } finally {
-      releaseSlot();
+      op.release();
     }
   }
 
@@ -2393,32 +3323,33 @@ export class MuseService {
     if (rpcMethod === "initialize") {
       const requested = typeof body.params?.protocolVersion === "string" ? body.params.protocolVersion : "";
       const protoVer = SUPPORTED_MCP_VERSIONS.has(requested) ? requested : "2025-06-18";
-      const sessionHeader = this.activeLease && !this.activeLease.signal.aborted ? this.activeLease.turnId : "idle";
       return c.json(
         jsonRpcResult(id, {
           protocolVersion: protoVer,
           capabilities: { tools: { listChanged: false } },
-          serverInfo: { name: "k_studio_muse", version: "1.1.0" },
+          serverInfo: { name: "k_studio_muse", version: "1.2.0" },
         }),
         200,
-        { "mcp-session-id": sessionHeader },
+        { "mcp-session-id": randomUUID() },
       );
     }
     if (rpcMethod === "tools/list") {
-      const tools = this.activeLease?.isSubagent
-        ? READ_ONLY_TOOL_DEFINITIONS
-        : this.activeLease?.writable
-          ? this.subagentManager
-            ? [...ALL_TOOL_DEFINITIONS, ...SUBAGENT_TOOL_DEFINITIONS]
-            : ALL_TOOL_DEFINITIONS
-          : this.subagentManager
-            ? PLANNER_TOOL_DEFINITIONS
-            : READ_ONLY_TOOL_DEFINITIONS;
+      const liveLeases = [...this.activeLeases.values()].filter(
+        (l) => Date.now() <= l.expiresAt && !l.signal.aborted,
+      );
+      const singleWritable =
+        liveLeases.length === 1 && liveLeases[0]!.writable ? liveLeases[0]! : null;
+      const tools = singleWritable
+        ? this.subagentManager && !singleWritable.isSubagent
+          ? [...ALL_TOOL_DEFINITIONS, ...SUBAGENT_TOOL_DEFINITIONS]
+          : ALL_TOOL_DEFINITIONS
+        : this.subagentManager
+          ? PLANNER_TOOL_DEFINITIONS
+          : READ_ONLY_TOOL_DEFINITIONS;
       return c.json(jsonRpcResult(id, { tools }));
     }
     if (rpcMethod === "tools/call") {
-      const lease = this.activeLease;
-      if (!lease || Date.now() > lease.expiresAt || lease.signal.aborted) {
+      if (this.activeLeases.size === 0) {
         this.loggerBus?.warn("http", "muse.mcp.denied_idle", "Rejected Muse MCP tools/call with no active lease.");
         return c.json(
           jsonRpcResult(id, mcpToolErr("No active K Studio Muse turn/lease. Start a turn with Muse in K Studio.")),
@@ -2430,7 +3361,19 @@ export class MuseService {
           ? (body.params.arguments as Record<string, unknown>)
           : {};
       const providedLeaseToken = typeof rawArgsObj.leaseToken === "string" ? rawArgsObj.leaseToken.trim() : "";
-      if (!safeTokenEquals(providedLeaseToken, lease.leaseToken)) {
+      const lease = providedLeaseToken
+        ? this.activeLeases.get(sha256Hex(providedLeaseToken)) ?? null
+        : null;
+      if (!lease || Date.now() > lease.expiresAt || lease.signal.aborted) {
+        const hasLiveLease = [...this.activeLeases.values()].some(
+          (l) => Date.now() <= l.expiresAt && !l.signal.aborted,
+        );
+        if (!hasLiveLease && !lease) {
+          this.loggerBus?.warn("http", "muse.mcp.denied_idle", "Rejected Muse MCP tools/call with no active lease.");
+          return c.json(
+            jsonRpcResult(id, mcpToolErr("No active K Studio Muse turn/lease. Start a turn with Muse in K Studio.")),
+          );
+        }
         this.loggerBus?.warn("http", "muse.mcp.denied_lease_token", "Rejected Muse MCP tools/call with invalid leaseToken.");
         return c.json(
           jsonRpcResult(id, mcpToolErr("Invalid or expired leaseToken for this Muse turn.")),
@@ -3070,6 +4013,7 @@ export class MuseService {
           reqSignal,
         );
         if (!approved) return errOut("User denied edit");
+        if (lease.signal.aborted) return errOut("Muse lease aborted.");
 
         const writeRes = await lease.sf.fsRequest(
           lease.nodeId,
@@ -3146,6 +4090,7 @@ export class MuseService {
           reqSignal,
         );
         if (!approved) return errOut("User denied write");
+        if (lease.signal.aborted) return errOut("Muse lease aborted.");
 
         // Re-verify right before write to prevent TOCTOU overwrite
         const recheck = await lease.sf.fsRequest(lease.nodeId, { op: "read", path: scoped.nodePath }, FS_TIMEOUT_MS, combinedSignal);
@@ -3201,6 +4146,7 @@ export class MuseService {
           reqSignal,
         );
         if (!approved) return errOut("User denied mkdir");
+        if (lease.signal.aborted) return errOut("Muse lease aborted.");
         const r = await lease.sf.fsRequest(lease.nodeId, { op: "mkdir", path: scoped.nodePath }, FS_TIMEOUT_MS, combinedSignal);
         if (!r.ok) return errOut(r.error || "mkdir failed.");
         return mcpToolOk({ ok: true, path: scoped.displayPath });
@@ -3254,6 +4200,7 @@ export class MuseService {
           reqSignal,
         );
         if (!approved) return errOut("User denied delete");
+        if (lease.signal.aborted) return errOut("Muse lease aborted.");
 
         // Re-verify target right before delete
         if (targetKind === "empty_dir") {
@@ -3303,10 +4250,14 @@ export class MuseService {
         const adapterLower = parsed.data.adapterId?.trim().toLowerCase();
         if (adapterLower && ["muse", "muse-web", "muse_web", "muse.ai"].includes(adapterLower)) {
           return errOut(
-            "Muse Planner không thể spawn subagent Muse khác (tránh deadlock 1-slot). Hãy chọn codex, codex-openai, claude-code hoặc agy-acp.",
+            "Muse Planner không thể spawn subagent Muse khác. Hãy chọn codex, codex-openai, claude-code hoặc agy-acp.",
           );
         }
+        if (lease.signal.aborted) return errOut("Muse lease aborted.");
         const requestedPerm: PermissionMode = parsed.data.permissionMode ?? "acceptEdits";
+        const safeRole = this.sanitizeMsg(parsed.data.role);
+        const safePrompt = this.sanitizeMsg(parsed.data.prompt);
+        const safeTitle = parsed.data.title ? this.sanitizeMsg(parsed.data.title) : undefined;
         try {
           const res = await this.subagentManager.spawnSubagent(
             {
@@ -3316,9 +4267,9 @@ export class MuseService {
               allowElevatedFromMusePlanner: true,
             },
             {
-              role: parsed.data.role,
-              prompt: parsed.data.prompt,
-              title: parsed.data.title,
+              role: safeRole,
+              prompt: safePrompt,
+              title: safeTitle,
               adapterId: parsed.data.adapterId,
               model: parsed.data.model,
               accountId: parsed.data.accountId,
@@ -3337,6 +4288,8 @@ export class MuseService {
         if (!this.subagentManager) return errOut("Subagent orchestration is not available.");
         const parsed = SendToSubagentArgs.safeParse(rawArgs);
         if (!parsed.success) return errOut("Invalid args for send_to_subagent");
+        if (lease.signal.aborted) return errOut("Muse lease aborted.");
+        const safeMessage = this.sanitizeMsg(parsed.data.message);
         try {
           const res = await this.subagentManager.sendToSubagent(
             {
@@ -3346,7 +4299,7 @@ export class MuseService {
             },
             {
               subagentId: parsed.data.subagentId,
-              message: parsed.data.message,
+              message: safeMessage,
               mode: parsed.data.mode,
             },
           );

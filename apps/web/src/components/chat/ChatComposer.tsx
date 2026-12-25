@@ -167,6 +167,8 @@ export interface ChatComposerProps {
   onRefreshOpenAiCompatStatus?: (force?: boolean) => void;
   openAiCompatQuotaLoading?: boolean;
   onRefreshOpenAiCompatQuota?: (force?: boolean, profileId?: string) => void;
+  museStatus?: MuseStatusPayload | null;
+  onRefreshMuseStatus?: () => void;
   nightDiscountActive: boolean;
   isRunning: boolean;
   isSubmitting: boolean;
@@ -462,6 +464,8 @@ export const ChatComposer = memo(function ChatComposer({
   onRefreshOpenAiCompatStatus,
   openAiCompatQuotaLoading = false,
   onRefreshOpenAiCompatQuota,
+  museStatus: museStatusProp = null,
+  onRefreshMuseStatus,
   nightDiscountActive,
   isRunning,
   isSubmitting,
@@ -519,6 +523,7 @@ export const ChatComposer = memo(function ChatComposer({
   const [subagentOpenAiCompatProfileId, setSubagentOpenAiCompatProfileId] = useState<
     string | undefined
   >(undefined);
+  const [subagentMuseAccountId, setSubagentMuseAccountId] = useState<string | undefined>(undefined);
   const [orchestratorConfigOpen, setOrchestratorConfigOpen] = useState(false);
   const [claudeSearch, setClaudeSearch] = useState("");
   const [openAiCompatSearch, setOpenAiCompatSearch] = useState("");
@@ -565,6 +570,7 @@ export const ChatComposer = memo(function ChatComposer({
     setSubagentAgyAccountId(undefined);
     setSubagentClaudeProfileId(undefined);
     setSubagentOpenAiCompatProfileId(undefined);
+    setSubagentMuseAccountId(undefined);
   }, [session.id]);
 
   useEffect(() => {
@@ -670,43 +676,99 @@ export const ChatComposer = memo(function ChatComposer({
   const isTokenPlan = !isMuse && !isAgyAcp && !isCodexOpenAi && !isClaudeCode;
   const isOpenAiCompat = isTokenPlan;
   const [museSetupOpen, setMuseSetupOpen] = useState(false);
-  const [museStatus, setMuseStatus] = useState<MuseStatusPayload | null>(null);
+  const [museStatus, setMuseStatus] = useState<MuseStatusPayload | null>(museStatusProp);
   const [museStatusLoading, setMuseStatusLoading] = useState(false);
-  const [museQuota, setMuseQuota] = useState<MuseQuotaSnapshot | null>(null);
-  const [museQuotaLoading, setMuseQuotaLoading] = useState(false);
-  const [museQuotaError, setMuseQuotaError] = useState<string | null>(null);
-  const refreshMuseQuota = (force = false) => {
-    setMuseQuotaLoading(true);
-    setMuseQuotaError(null);
+  const [museQuotaById, setMuseQuotaById] = useState<Record<string, MuseQuotaSnapshot | null>>({});
+  const [museQuotaLoadingById, setMuseQuotaLoadingById] = useState<Record<string, boolean>>({});
+  const [museQuotaErrorById, setMuseQuotaErrorById] = useState<Record<string, string | null>>({});
+  const museQuotaReqSeqRef = useRef<Record<string, number>>({});
+
+  useEffect(() => {
+    if (!museStatusProp) return;
+    setMuseStatus(museStatusProp);
+    setMuseQuotaById((prev) => {
+      const next = { ...prev };
+      for (const acc of museStatusProp.accounts ?? []) {
+        if (acc.quota) next[acc.id] = acc.quota;
+      }
+      return next;
+    });
+  }, [museStatusProp]);
+
+  const applyLocalMuseStatus = (next: MuseStatusPayload) => {
+    setMuseStatus(next);
+    setMuseQuotaById((prev) => {
+      const merged: Record<string, MuseQuotaSnapshot | null> = {};
+      for (const acc of next.accounts ?? []) {
+        merged[acc.id] = acc.quota ?? prev[acc.id] ?? null;
+      }
+      return merged;
+    });
+  };
+
+  const refreshMuseQuota = (force = false, targetAccountId?: string) => {
+    const resolvedId =
+      targetAccountId ??
+      museStatus?.defaultAccountId ??
+      museStatus?.accountId ??
+      museStatus?.accounts?.[0]?.id;
+    if (!resolvedId) return;
+    const seq = (museQuotaReqSeqRef.current[resolvedId] ?? 0) + 1;
+    museQuotaReqSeqRef.current[resolvedId] = seq;
+    setMuseQuotaLoadingById((prev) => ({ ...prev, [resolvedId]: true }));
+    setMuseQuotaErrorById((prev) => ({ ...prev, [resolvedId]: null }));
     api
-      .museQuota(force)
+      .museQuota(force, { accountId: resolvedId })
       .then((res) => {
-        if (res.quota) setMuseQuota(res.quota);
-        if (!res.ok) setMuseQuotaError(res.error || "Không tải được hạn mức Muse.");
+        if (museQuotaReqSeqRef.current[resolvedId] !== seq) return;
+        if (res.quota) {
+          setMuseQuotaById((prev) => ({ ...prev, [resolvedId]: res.quota }));
+        }
+        setMuseQuotaErrorById((prev) => ({
+          ...prev,
+          [resolvedId]: res.ok ? null : res.error || "Không tải được hạn mức Muse.",
+        }));
       })
       .catch((err) => {
-        setMuseQuotaError(err instanceof Error ? err.message : "Không tải được hạn mức Muse.");
+        if (museQuotaReqSeqRef.current[resolvedId] !== seq) return;
+        setMuseQuotaErrorById((prev) => ({
+          ...prev,
+          [resolvedId]: err instanceof Error ? err.message : "Không tải được hạn mức Muse.",
+        }));
       })
-      .finally(() => setMuseQuotaLoading(false));
+      .finally(() => {
+        if (museQuotaReqSeqRef.current[resolvedId] === seq) {
+          setMuseQuotaLoadingById((prev) => ({ ...prev, [resolvedId]: false }));
+        }
+      });
   };
-  const refreshMuseStatus = () => {
+
+  const refreshMuseStatus = (fetchQuotaForAccountId?: string) => {
     setMuseStatusLoading(true);
     api
       .museStatus()
       .then((res) => {
-        setMuseStatus(res);
-        if (res.quota) setMuseQuota(res.quota);
+        applyLocalMuseStatus(res);
+        const quotaTarget =
+          fetchQuotaForAccountId ??
+          res.defaultAccountId ??
+          res.accountId ??
+          res.accounts?.[0]?.id;
+        if (quotaTarget && res.accounts.some((a) => a.id === quotaTarget && a.authConfigured)) {
+          refreshMuseQuota(false, quotaTarget);
+        }
       })
       .catch(() => {
         // keep prior status
       })
       .finally(() => setMuseStatusLoading(false));
   };
+
   useEffect(() => {
     if (isModelModalOpen && modelTab === "muse") {
       refreshMuseStatus();
-      refreshMuseQuota(false);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isModelModalOpen, modelTab]);
   const lastTurn =
     session.turns.length > 0 ? session.turns[session.turns.length - 1] : undefined;
@@ -734,6 +796,24 @@ export const ChatComposer = memo(function ChatComposer({
 
   const codexAccounts: CodexOpenAiAccountSummary[] = codexOpenAiStatus?.accounts ?? [];
   const agyAccounts: AgyAccountSummary[] = agyNodeStatus?.accounts ?? [];
+  const museAccounts = museStatus?.accounts ?? [];
+  const sessionMuseAccountId =
+    (isMuse && accountId && museAccounts.some((a) => a.id === accountId)
+      ? accountId
+      : undefined) ??
+    museStatus?.defaultAccountId ??
+    museStatus?.accountId ??
+    museAccounts[0]?.id;
+  const activeMuseAccountId =
+    isSubagentPicker &&
+    subagentMuseAccountId &&
+    museAccounts.some((a) => a.id === subagentMuseAccountId)
+      ? subagentMuseAccountId
+      : sessionMuseAccountId;
+  const sessionMuseAccount =
+    museAccounts.find((a) => a.id === sessionMuseAccountId) ?? museAccounts[0] ?? null;
+  const activeMuseAccount =
+    museAccounts.find((a) => a.id === activeMuseAccountId) ?? museAccounts[0] ?? null;
   const sessionCodexAccountId =
     (isCodexOpenAi && accountId && codexAccounts.some((a) => a.id === accountId)
       ? accountId
@@ -1822,7 +1902,23 @@ export const ChatComposer = memo(function ChatComposer({
       );
       return;
     }
-    if (adapterId === "muse" && isRunning) return onNotify("Muse xử lý từng lượt một, chờ lượt hiện tại xong rồi gửi tiếp.", "error");
+    if (isMuse && isRunning) return onNotify("Muse xử lý từng lượt một, chờ lượt hiện tại xong rồi gửi tiếp.", "error");
+    if (isMuse && museAccounts.length > 0 && sessionMuseAccount && !sessionMuseAccount.authConfigured) {
+      onNotify(
+        `Tài khoản Muse "${sessionMuseAccount.label}" chưa cấu hình cookie. Mở cấu hình Muse để nạp cookie trước.`,
+        "error",
+      );
+      return;
+    }
+    if (isMuse && accountId && museAccounts.length > 0 && !museAccounts.some((a) => a.id === accountId)) {
+      onNotify(
+        `Tài khoản Muse "${accountId}" không còn tồn tại. Đã làm mới danh sách — hãy chọn lại tài khoản.`,
+        "error",
+      );
+      refreshMuseStatus();
+      onRefreshMuseStatus?.();
+      return;
+    }
     const promptToSend =
       subagentTarget && hasSubagentSlashToken(trimmed)
         ? `${trimmed}\n\n${formatSubagentTargetDirective(subagentTarget)}`
@@ -1834,15 +1930,17 @@ export const ChatComposer = memo(function ChatComposer({
     editorRef.current?.resetHistory("");
     onSend(promptToSend, {
       adapterId,
-      accountId: isAgyAcp
-        ? sessionAgyAccountId
-        : isCodexOpenAi
-          ? sessionCodexAccountId
-          : isClaudeCode
-            ? sessionClaudeProfileId
-            : isOpenAiCompat
-              ? sessionOpenAiCompatProfileId
-              : undefined,
+      accountId: isMuse
+        ? sessionMuseAccountId
+        : isAgyAcp
+          ? sessionAgyAccountId
+          : isCodexOpenAi
+            ? sessionCodexAccountId
+            : isClaudeCode
+              ? sessionClaudeProfileId
+              : isOpenAiCompat
+                ? sessionOpenAiCompatProfileId
+                : undefined,
       model,
       thinkingLevel:
         isAgyAcp || isCodexOpenAi || isClaudeCode || isOpenAiCompat
@@ -2012,6 +2110,9 @@ export const ChatComposer = memo(function ChatComposer({
     );
     setSubagentOpenAiCompatProfileId(
       explicitTarget?.adapterId === "codex" ? explicitTarget.accountId : sessionOpenAiCompatProfileId,
+    );
+    setSubagentMuseAccountId(
+      explicitTarget?.adapterId === "muse" ? explicitTarget.accountId : sessionMuseAccountId,
     );
     dismissEditorKeyboard();
     setOpenMenu("subagent-model");
@@ -2969,25 +3070,32 @@ export const ChatComposer = memo(function ChatComposer({
                   )}
                 >
                   {((isClaudeCode && sessionClaudeProfile) ||
-                    (isOpenAiCompat && sessionOpenAiCompatProfile)) && (
+                    (isOpenAiCompat && sessionOpenAiCompatProfile) ||
+                    (isMuse && sessionMuseAccount && museAccounts.length > 1)) && (
                     <span
                       className={cn(
                         "pointer-events-none absolute -top-2 right-2 z-10 px-1.5 py-[1px] rounded-full text-[9px] leading-[12px] font-semibold shadow-sm ring-1 ring-black/40 max-w-[92px] truncate",
-                        isClaudeCode && sessionClaudeProfile
-                          ? getClaudeProviderSolidBadgeStyle(sessionClaudeProfile.providerId)
-                          : getOpenAiCompatProviderSolidBadgeStyle(
-                              sessionOpenAiCompatProfile!.providerId,
-                            ),
+                        isMuse
+                          ? "bg-coastal-500 text-white"
+                          : isClaudeCode && sessionClaudeProfile
+                            ? getClaudeProviderSolidBadgeStyle(sessionClaudeProfile.providerId)
+                            : getOpenAiCompatProviderSolidBadgeStyle(
+                                sessionOpenAiCompatProfile!.providerId,
+                              ),
                       )}
                       title={
-                        isClaudeCode && sessionClaudeProfile
-                          ? `${sessionClaudeProfile.label} (${sessionClaudeProfile.providerLabel})`
-                          : `${sessionOpenAiCompatProfile!.label} (${sessionOpenAiCompatProfile!.providerLabel})`
+                        isMuse && sessionMuseAccount
+                          ? `Muse: ${sessionMuseAccount.label} (${sessionMuseAccount.id})`
+                          : isClaudeCode && sessionClaudeProfile
+                            ? `${sessionClaudeProfile.label} (${sessionClaudeProfile.providerLabel})`
+                            : `${sessionOpenAiCompatProfile!.label} (${sessionOpenAiCompatProfile!.providerLabel})`
                       }
                     >
-                      {isClaudeCode && sessionClaudeProfile
-                        ? sessionClaudeProfile.label
-                        : sessionOpenAiCompatProfile!.label}
+                      {isMuse && sessionMuseAccount
+                        ? sessionMuseAccount.label
+                        : isClaudeCode && sessionClaudeProfile
+                          ? sessionClaudeProfile.label
+                          : sessionOpenAiCompatProfile!.label}
                     </span>
                   )}
                   <ProviderLogo
@@ -3047,8 +3155,13 @@ export const ChatComposer = memo(function ChatComposer({
                 {adapterId === "muse" && isRunning && <MusePanel key={session.id} sessionId={session.id}/>}
                 <MuseSetupModal
                   open={museSetupOpen}
-                  onClose={() => setMuseSetupOpen(false)}
+                  onClose={() => {
+                    setMuseSetupOpen(false);
+                    refreshMuseStatus();
+                    onRefreshMuseStatus?.();
+                  }}
                   onNotify={onNotify}
+                  onStatusChange={applyLocalMuseStatus}
                 />
                 <ModalShell
                   open={isModelModalOpen}
@@ -3132,13 +3245,19 @@ export const ChatComposer = memo(function ChatComposer({
                         (modelTab === "codex" &&
                           threadOwnerAdapter === "codex" &&
                           activeOpenAiCompatProfileId &&
-                          (threadOwnerAccount ?? "default") !== activeOpenAiCompatProfileId)) && (
+                          (threadOwnerAccount ?? "default") !== activeOpenAiCompatProfileId) ||
+                        (modelTab === "muse" &&
+                          threadOwnerAdapter === "muse" &&
+                          activeMuseAccountId &&
+                          (threadOwnerAccount ?? "default") !== activeMuseAccountId)) && (
                         <div className="mb-1.5 px-2.5 py-1.5 rounded-lg bg-agy-secondary-surface/55 border border-agy-secondary/25 text-[10.5px] text-coastal-200/95 leading-snug shrink-0">
                           {modelTab === "claude-code"
                             ? "Đổi profile Anthropic Compat sẽ tự động chuyển tiếp ngữ cảnh các turn trước sang luồng mới."
                             : modelTab === "codex"
                               ? "Đổi profile OpenAI Compat sẽ tự động chuyển tiếp ngữ cảnh các turn trước sang luồng mới."
-                              : "Đổi tài khoản Codex sẽ tự động chuyển tiếp ngữ cảnh các turn trước sang luồng mới."}
+                              : modelTab === "muse"
+                                ? "Đổi tài khoản Muse sẽ tự động chuyển tiếp ngữ cảnh các turn trước sang luồng mới."
+                                : "Đổi tài khoản Codex sẽ tự động chuyển tiếp ngữ cảnh các turn trước sang luồng mới."}
                         </div>
                       )
                     ))}
@@ -4178,6 +4297,23 @@ export const ChatComposer = memo(function ChatComposer({
                         const museSelected = isSubagentPicker
                           ? subagentTarget?.mode === "explicit" && subagentTarget.adapterId === "muse"
                           : isMuse;
+                        const selectedAccId = activeMuseAccountId;
+                        const selectedAcc = activeMuseAccount;
+                        const selectedQuota = selectedAccId
+                          ? (museQuotaById[selectedAccId] ?? selectedAcc?.quota ?? null)
+                          : null;
+                        const selectedQuotaLoading = Boolean(
+                          selectedAccId && museQuotaLoadingById[selectedAccId],
+                        );
+                        const selectedQuotaError = selectedAccId
+                          ? (museQuotaErrorById[selectedAccId] ?? selectedAcc?.quotaError ?? null)
+                          : null;
+                        const anyMuseConfigured =
+                          museAccounts.some((a) => a.authConfigured) ||
+                          Boolean(museStatus?.authConfigured);
+                        const anyMuseOnline =
+                          museAccounts.some((a) => a.workerConnected) ||
+                          Boolean(museStatus?.workerConnected);
                         return (
                           <>
                             <div className="flex items-center justify-between gap-1.5 px-2 pt-1 pb-1 shrink-0">
@@ -4187,14 +4323,14 @@ export const ChatComposer = memo(function ChatComposer({
                                 <span
                                   className={cn(
                                     "px-1.5 py-px rounded-full text-[9px] font-semibold normal-case shrink-0",
-                                    museStatus?.workerConnected || museStatus?.authConfigured
+                                    anyMuseOnline || anyMuseConfigured
                                       ? "bg-emerald-400 text-zinc-950"
                                       : "bg-amber-400 text-zinc-950",
                                   )}
                                 >
-                                  {museStatus?.workerConnected
+                                  {anyMuseOnline
                                     ? "WS Online"
-                                    : museStatus?.authConfigured
+                                    : anyMuseConfigured
                                       ? "Sẵn sàng"
                                       : "Chưa cấu hình"}
                                 </span>
@@ -4203,17 +4339,17 @@ export const ChatComposer = memo(function ChatComposer({
                                 type="button"
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  refreshMuseStatus();
-                                  refreshMuseQuota(true);
+                                  refreshMuseStatus(selectedAccId);
+                                  if (selectedAccId) refreshMuseQuota(true, selectedAccId);
                                 }}
-                                disabled={museStatusLoading || museQuotaLoading}
+                                disabled={museStatusLoading || selectedQuotaLoading}
                                 title="Kiểm tra lại trạng thái & hạn mức Muse"
                                 className="p-0.5 rounded text-zinc-500 hover:text-zinc-200 disabled:opacity-50"
                               >
                                 <RefreshCw
                                   className={cn(
                                     "w-3 h-3",
-                                    (museStatusLoading || museQuotaLoading) && "animate-spin",
+                                    (museStatusLoading || selectedQuotaLoading) && "animate-spin",
                                   )}
                                 />
                               </button>
@@ -4243,6 +4379,8 @@ export const ChatComposer = memo(function ChatComposer({
                                       setSubagentTarget({
                                         mode: "explicit",
                                         adapterId: "muse",
+                                        ...(selectedAccId ? { accountId: selectedAccId } : {}),
+                                        ...(selectedAcc?.label ? { accountLabel: selectedAcc.label } : {}),
                                         model: "Muse Web",
                                         modelLabel: "Muse Web",
                                       });
@@ -4251,12 +4389,12 @@ export const ChatComposer = memo(function ChatComposer({
                                     }
                                     setAdapterId("muse");
                                     setModel("Muse Web");
-                                    setAccountId(undefined);
+                                    setAccountId(selectedAccId);
                                     setThinkingLevel(undefined);
                                     commitPrefsUpdate({
                                       adapterId: "muse",
                                       model: "Muse Web",
-                                      accountId: null,
+                                      accountId: selectedAccId ?? null,
                                       thinkingLevel: null,
                                     });
                                     setOpenMenu(null);
@@ -4271,20 +4409,119 @@ export const ChatComposer = memo(function ChatComposer({
                                   <span className="truncate font-medium">Muse Web</span>
                                   <span className="inline-flex items-center gap-2 shrink-0">
                                     <span className="text-[10.5px] font-mono text-zinc-500">
-                                      {isSubagentPicker ? "Read-only · 1 slot" : "Noise-XX WS · MCP"}
+                                      {isSubagentPicker ? "Read-only · 1 slot/acc" : "Noise-XX WS · MCP"}
                                     </span>
                                     {museSelected && <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
                                   </span>
                                 </Button>
                               </div>
 
+                              {/* Multi-account selector */}
+                              <div className="mt-2 pt-2 border-t border-white/[0.08] px-1 space-y-1.5">
+                                <div className="flex items-center justify-between gap-1.5 px-1">
+                                  <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                                    Accounts ({museAccounts.length})
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setMuseSetupOpen(true);
+                                    }}
+                                    className="text-[10.5px] font-medium text-coastal-300 hover:text-coastal-200"
+                                  >
+                                    + Thêm
+                                  </button>
+                                </div>
+
+                                {museAccounts.length === 0 ? (
+                                  <div className="rounded-lg border border-dashed border-white/[0.08] px-2.5 py-2 text-[10.5px] text-zinc-500">
+                                    Chưa có tài khoản. Bấm &ldquo;+ Thêm&rdquo; để nạp Cookie.
+                                  </div>
+                                ) : (
+                                  <div className="space-y-1">
+                                    {museAccounts.map((acc) => {
+                                      const isSelectedAcc = acc.id === selectedAccId;
+                                      return (
+                                        <button
+                                          key={acc.id}
+                                          type="button"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            if (isSubagentPicker) {
+                                              setSubagentMuseAccountId(acc.id);
+                                              if (subagentTarget?.mode === "explicit" && subagentTarget.adapterId === "muse") {
+                                                setSubagentTarget({
+                                                  ...subagentTarget,
+                                                  accountId: acc.id,
+                                                  accountLabel: acc.label,
+                                                });
+                                              }
+                                            } else {
+                                              setAccountId(acc.id);
+                                              if (canSelectMuse) {
+                                                setAdapterId("muse");
+                                                setModel("Muse Web");
+                                                setThinkingLevel(undefined);
+                                                commitPrefsUpdate({
+                                                  adapterId: "muse",
+                                                  model: "Muse Web",
+                                                  accountId: acc.id,
+                                                  thinkingLevel: null,
+                                                });
+                                              }
+                                            }
+                                            if (acc.authConfigured && !museQuotaById[acc.id]) {
+                                              refreshMuseQuota(false, acc.id);
+                                            }
+                                          }}
+                                          className={cn(
+                                            "w-full flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-[11px] transition-colors",
+                                            isSelectedAcc
+                                              ? "bg-white/[0.08] text-zinc-100 ring-1 ring-white/[0.10]"
+                                              : "text-zinc-300 hover:bg-white/[0.04]",
+                                          )}
+                                        >
+                                          <div className="min-w-0 flex items-center gap-1.5">
+                                            <span className="truncate font-medium">{acc.label}</span>
+                                            {acc.isDefault && (
+                                              <span className="shrink-0 rounded-full bg-amber-400 px-1.5 py-px text-[8.5px] font-semibold text-zinc-950">
+                                                Mặc định
+                                              </span>
+                                            )}
+                                            {acc.workerConnected && (
+                                              <span className="shrink-0 rounded-full bg-coastal-500 px-1.5 py-px text-[8.5px] font-semibold text-white">
+                                                WS
+                                              </span>
+                                            )}
+                                          </div>
+                                          <span className="shrink-0 flex items-center gap-1.5">
+                                            {!acc.authConfigured && (
+                                              <span className="rounded-full bg-amber-400 px-1.5 py-px text-[8.5px] font-semibold text-zinc-950">
+                                                Thiếu Cookie
+                                              </span>
+                                            )}
+                                            {isSelectedAcc && (
+                                              <Check className="w-3 h-3 text-amber-400 shrink-0" />
+                                            )}
+                                          </span>
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+                              </div>
+
                               <MuseQuotaBox
                                 compact
-                                quota={museQuota}
-                                loading={museQuotaLoading}
-                                error={museQuotaError}
-                                authConfigured={Boolean(museStatus?.authConfigured)}
-                                onRefresh={() => refreshMuseQuota(true)}
+                                label={museAccounts.length > 1 ? selectedAcc?.label : undefined}
+                                quota={selectedQuota}
+                                loading={selectedQuotaLoading}
+                                error={selectedQuotaError}
+                                authConfigured={Boolean(
+                                  selectedAcc?.authConfigured ?? museStatus?.authConfigured,
+                                )}
+                                onRefresh={() => refreshMuseQuota(true, selectedAccId)}
                               />
 
                               <div className="mt-2 pt-2.5 border-t border-white/[0.06] px-2 space-y-1.5 text-[11px]">
@@ -4292,30 +4529,34 @@ export const ChatComposer = memo(function ChatComposer({
                                   <span className="text-zinc-500">Cookie</span>
                                   <span
                                     className={
-                                      museStatus?.authConfigured
+                                      (selectedAcc?.authConfigured ?? museStatus?.authConfigured)
                                         ? "text-emerald-400 font-medium"
                                         : "text-amber-300 font-medium"
                                     }
                                   >
-                                    {museStatus?.authConfigured ? "Đã nạp" : "Chưa nạp"}
+                                    {(selectedAcc?.authConfigured ?? museStatus?.authConfigured)
+                                      ? "Đã nạp"
+                                      : "Chưa nạp"}
                                   </span>
                                 </div>
                                 <div className="flex items-center justify-between gap-2">
                                   <span className="text-zinc-500">Proxy</span>
                                   <span className="font-mono text-zinc-300 truncate max-w-[65%]">
-                                    {museStatus?.proxyHost ?? "Trực tiếp"}
+                                    {selectedAcc?.proxyHost ?? museStatus?.proxyHost ?? "Trực tiếp"}
                                   </span>
                                 </div>
                                 <div className="flex items-center justify-between gap-2">
                                   <span className="text-zinc-500">Worker WS</span>
                                   <span
                                     className={
-                                      museStatus?.workerConnected
+                                      (selectedAcc?.workerConnected ?? museStatus?.workerConnected)
                                         ? "text-emerald-400 font-medium"
                                         : "text-zinc-300 font-medium"
                                     }
                                   >
-                                    {museStatus?.workerConnected ? "Online" : "Idle"}
+                                    {(selectedAcc?.workerConnected ?? museStatus?.workerConnected)
+                                      ? "Online"
+                                      : "Idle"}
                                   </span>
                                 </div>
                                 <div className="flex items-center justify-between gap-2">
@@ -4326,8 +4567,8 @@ export const ChatComposer = memo(function ChatComposer({
                                 </div>
                                 <p className="pt-1 text-[10.5px] leading-snug text-zinc-500">
                                   {isSubagentPicker
-                                    ? "Subagent Muse chạy chế độ Planner chỉ đọc (read-only), tối đa 1 lượt đồng thời trong project."
-                                    : "Chế độ Planner chỉ đọc (read-only) · giao việc cho subagent luôn cần duyệt tay."}
+                                    ? "Subagent Muse chạy chế độ Planner chỉ đọc (read-only), tối đa 1 lượt đồng thời / tài khoản."
+                                    : "Chế độ Planner chỉ đọc (read-only) · tối đa 1 lượt đồng thời / tài khoản · giao việc cho subagent luôn cần duyệt tay."}
                                 </p>
                               </div>
                             </div>

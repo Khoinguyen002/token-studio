@@ -287,6 +287,7 @@ const sessionManager = new AgentSessionManager(
     store: logStore,
     bus: loggerBus,
     proxy: llmProxy,
+    redactContext,
     getNativeProxy,
   },
   async (apiKey) => {
@@ -456,6 +457,7 @@ const subagentManager = new SubagentManager({
   sessionHost: {
     isSessionActive: (id) => sessionManager.isSessionActive(id),
     isSessionDeleting: (id) => sessionManager.isSessionDeleting(id),
+    getActiveTurnSnapshot: (id) => sessionManager.getActiveTurnSnapshot(id),
     getSessionWithLiveState: (id, opts) => sessionManager.getSessionWithLiveState(id, opts),
     runTurn: (p, opts) => sessionManager.runTurn(p, opts),
     abortTurn: (id) => sessionManager.abortTurn(id),
@@ -517,6 +519,13 @@ sessionManager.setTaskServices({
   codexOpenAiService,
   claudeCodeService,
   openAiCompatService,
+  museService,
+});
+
+museService.setLifecycleHooks({
+  hasActiveTurnForAccount: (accountId) => sessionManager.hasActiveTurnForMuseAccount(accountId),
+  onInvalidateAccountSessions: (accountId) =>
+    repo.invalidateExternalSessionsForAccount("muse", accountId),
 });
 
 claudeCodeService.setLifecycleHooks({
@@ -569,6 +578,7 @@ const deps: ServerDeps = {
   codexOpenAiService,
   claudeCodeService,
   openAiCompatService,
+  museService,
   infisicalSecrets,
   registry,
   logStore,
@@ -726,6 +736,7 @@ const shutdown = async () => {
   llmProxy.disposeAll();
   codexOpenAiService.disposeAll();
   await sessionManager.abortAllAndShutdown(3000);
+  await museService.closeAll();
   await taskManager.shutdownAll(1500);
   wsHandler.closeAll();
   await new Promise<void>((resolve) => {

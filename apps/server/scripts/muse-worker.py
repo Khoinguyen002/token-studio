@@ -55,6 +55,12 @@ _LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
 _WIDGET_PLACEHOLDER_RE = re.compile(r"[ \t]*\[\[?hatch_widget:[^\]\s]+\]\]?")
 _SANDBOX_RE = re.compile(r"sandbox://[^\s)\]'\"<>]+")
 _STAGE_PREFIX = "muse-media-"
+_PROXY_ENV_KEYS = ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")
+_NO_PROXY_VALUE = "localhost,127.0.0.1"
+
+
+class ThreadNotFoundError(RuntimeError):
+    """Raised before sending a prompt when the remote Muse thread returns 404."""
 
 
 def _action_cache_path():
@@ -63,8 +69,25 @@ def _action_cache_path():
 
 
 def _cleanup_stale_media_dirs(max_age_sec=900):
-    root = tempfile.gettempdir()
     cutoff = time.time() - max_age_sec
+    explicit_stage = os.environ.get("MUSE_STAGE_DIR", "").strip()
+    if explicit_stage:
+        try:
+            if not os.path.isdir(explicit_stage) or os.path.islink(explicit_stage):
+                return
+            for name in os.listdir(explicit_stage):
+                p = os.path.join(explicit_stage, name)
+                try:
+                    if os.path.islink(p):
+                        os.unlink(p)
+                    elif os.path.isfile(p) and os.path.getmtime(p) < cutoff:
+                        os.unlink(p)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        return
+    root = tempfile.gettempdir()
     try:
         for name in os.listdir(root):
             if not name.startswith(_STAGE_PREFIX):
@@ -488,19 +511,76 @@ def _post_subscription_action(cookie, action_id):
             pass
 
 _stdout_lock = threading.Lock()
-_secret_values = set()
+_secrets_lock = threading.Lock()
+_auth_secrets = set()
+_gateway_secrets = set()
+_active_proxy_url = ""
+_orig_connect_websocket = gw.connect_websocket
+
+
+def _set_auth_secrets(values):
+    cleaned = {v for v in values if isinstance(v, str) and len(v) >= 6}
+    with _secrets_lock:
+        _auth_secrets.clear()
+        _auth_secrets.update(cleaned)
+
+
+def _register_gateway_secret(val):
+    if isinstance(val, str) and len(val) >= 6:
+        with _secrets_lock:
+            _gateway_secrets.add(val)
+
+
+def _clear_gateway_secrets():
+    with _secrets_lock:
+        _gateway_secrets.clear()
 
 
 def _register_secret(val):
-    if isinstance(val, str) and len(val) >= 6:
-        _secret_values.add(val)
+    _register_gateway_secret(val)
 
 
 def _redact(msg):
     s = str(msg)
-    for sec in sorted(_secret_values, key=len, reverse=True):
+    with _secrets_lock:
+        snapshot = sorted(_auth_secrets | _gateway_secrets, key=len, reverse=True)
+    for sec in snapshot:
         s = s.replace(sec, "[REDACTED]")
     return s
+
+
+def _apply_proxy_env(proxy_url):
+    global _active_proxy_url
+    clean = (proxy_url or "").strip()
+    _active_proxy_url = clean
+    if clean:
+        for k in _PROXY_ENV_KEYS:
+            os.environ[k] = clean
+    else:
+        for k in _PROXY_ENV_KEYS:
+            os.environ.pop(k, None)
+    os.environ["NO_PROXY"] = _NO_PROXY_VALUE
+    os.environ["no_proxy"] = _NO_PROXY_VALUE
+
+
+def _patched_connect_websocket(url, timeout, curl_options=None):
+    proxy_url = _active_proxy_url
+    if not proxy_url:
+        return _orig_connect_websocket(url, timeout, curl_options=curl_options)
+    ws = gw.WebSocket()
+    kwargs = {
+        "impersonate": "chrome",
+        "timeout": timeout,
+        "verify": True,
+        "proxy": proxy_url,
+    }
+    if curl_options:
+        kwargs["curl_options"] = curl_options
+    ws.connect(url, **kwargs)
+    return ws
+
+
+gw.connect_websocket = _patched_connect_websocket
 
 
 def _format_exc(exc):
@@ -560,36 +640,33 @@ def _normalize_cookie(raw):
 
 
 def load_auth_config():
-    if not os.path.exists(AUTH_FILE):
+    auth_file = os.environ.get("MUSE_AUTH_FILE", AUTH_FILE)
+    if not os.path.exists(auth_file):
         raise RuntimeError("Muse auth file not found. Configure cookie in Muse Setup.")
-    with open(AUTH_FILE, "r", encoding="utf-8") as fh:
+    with open(auth_file, "r", encoding="utf-8") as fh:
         data = json.load(fh)
     cookie = _normalize_cookie(data.get("cookie", ""))
     if not cookie:
         raise RuntimeError("Muse cookie is empty. Configure hatch_sess in Muse Setup.")
     proxy_url = (data.get("proxyUrl") or "").strip()
     node_id = (data.get("nodeId") or "").strip() or secrets.token_hex(8)
-    _secret_values.clear()
-    _register_secret(cookie)
+    auth_secs = {cookie}
     if "=" in cookie:
         for part in cookie.split(";"):
             part = part.strip()
             if "=" in part:
-                _register_secret(part.split("=", 1)[1].strip())
+                auth_secs.add(part.split("=", 1)[1].strip())
     if proxy_url:
-        _register_secret(proxy_url)
+        auth_secs.add(proxy_url)
         try:
             parsed = urllib.parse.urlsplit(proxy_url)
             if parsed.password:
-                _register_secret(parsed.password)
-                _register_secret(urllib.parse.unquote(parsed.password))
+                auth_secs.add(parsed.password)
+                auth_secs.add(urllib.parse.unquote(parsed.password))
         except ValueError:
             pass
-        os.environ["HTTP_PROXY"] = proxy_url
-        os.environ["HTTPS_PROXY"] = proxy_url
-    else:
-        os.environ.pop("HTTP_PROXY", None)
-        os.environ.pop("HTTPS_PROXY", None)
+    _set_auth_secrets(auth_secs)
+    _apply_proxy_env(proxy_url)
     return {"cookie": cookie, "proxyUrl": proxy_url, "nodeId": node_id}
 
 
@@ -622,14 +699,14 @@ def _bootstrap_auth(cookies, vm_id=None):
             try:
                 info = r.json()
             except ValueError:
-                raise gw.AuthError(f"api/session returned non-JSON ({r.text[:80]!r})")
+                raise gw.AuthError("api/session returned non-JSON response")
             if "vm_id" not in info:
-                raise gw.GatewayError(-1, f"VM unavailable ({info!r}); retry shortly")
+                raise gw.GatewayError(-1, "VM unavailable; retry shortly")
             vm_id = info["vm_id"]
 
         r = _do_req("POST", "https://muse.ai/api/auth/check", headers=_patched_hatch_headers(cookies), data=b"")
         if r.status_code != 200:
-            raise gw.AuthError(f"auth/check -> {r.status_code} {r.text[:120]} (cookies expired? re-export)")
+            raise gw.AuthError(f"auth/check -> {r.status_code} (cookies expired? re-export)")
         try:
             access_token = r.json()["access_token"]
         except (ValueError, KeyError, TypeError):
@@ -644,7 +721,7 @@ def _bootstrap_auth(cookies, vm_id=None):
             json={"vmAddress": f"wss://{vm_id}.metaaivm.com/", "vmName": vm_id},
         )
         if r.status_code != 200:
-            raise gw.AuthError(f"hatch/token -> {r.status_code} {r.text[:160]}")
+            raise gw.AuthError(f"hatch/token -> {r.status_code}")
         try:
             hatch_token = r.json()["token"]
         except (ValueError, KeyError, TypeError):
@@ -1248,6 +1325,7 @@ class WorkerController:
                 except Exception:
                     pass
                 self._gw = None
+            _clear_gateway_secrets()
 
     def ensure_gateway(self, force_reconnect=False):
         with self._conn_lock:
@@ -1304,7 +1382,7 @@ class WorkerController:
         self._cfg = None
         emit({"type": "reloaded", "deferred": False})
 
-    def handle_test(self):
+    def handle_test(self, req_id=None):
         t0 = time.monotonic()
         test_gw = None
         adopted = False
@@ -1323,6 +1401,7 @@ class WorkerController:
                         adopted = True
             emit({
                 "type": "test_result",
+                "reqId": req_id,
                 "ok": True,
                 "vmIdPrefix": vm_prefix,
                 "latencyMs": latency_ms,
@@ -1332,6 +1411,7 @@ class WorkerController:
             latency_ms = int((time.monotonic() - t0) * 1000)
             emit({
                 "type": "test_result",
+                "reqId": req_id,
                 "ok": False,
                 "vmIdPrefix": None,
                 "latencyMs": latency_ms,
@@ -1498,11 +1578,10 @@ class WorkerController:
                         kind = sf.WhichOneof("kind")
                         if kind == "response":
                             resp_status = sf.response.status
-                            if resp_status == 404 and thread_id and attempt == 0:
-                                thread_id = None
-                                raise RuntimeError("thread_not_found")
+                            if resp_status == 404 and thread_id:
+                                raise ThreadNotFoundError("Muse thread not found")
                             if resp_status and resp_status >= 400:
-                                raise gw.GatewayError(resp_status, bytes(sf.response.body).decode("utf-8", "replace")[:200])
+                                raise gw.GatewayError(resp_status, f"gateway HTTP {resp_status}")
                             if resp_status and 200 <= resp_status < 300 and sub_ok_at is None:
                                 sub_ok_at = time.monotonic()
                             if sf.response.body:
@@ -1775,8 +1854,13 @@ class WorkerController:
                     pass
 
                 if resources_by_path and not cancel_ev.is_set():
-                    stage_dir = os.path.join(tempfile.gettempdir(), f"{_STAGE_PREFIX}{req_id}")
-                    os.makedirs(stage_dir, mode=0o700, exist_ok=True)
+                    explicit_stage = os.environ.get("MUSE_STAGE_DIR", "").strip()
+                    if explicit_stage:
+                        stage_dir = explicit_stage
+                        os.makedirs(stage_dir, mode=0o700, exist_ok=True)
+                    else:
+                        stage_dir = os.path.join(tempfile.gettempdir(), f"{_STAGE_PREFIX}{req_id}")
+                        os.makedirs(stage_dir, mode=0o700, exist_ok=True)
                     for idx_r, res in enumerate(list(resources_by_path.values())[:MAX_MEDIA_PER_TURN]):
                         if cancel_ev.is_set():
                             break
@@ -1794,7 +1878,8 @@ class WorkerController:
                                 guessed_ext = mimetypes.guess_extension(mime_val.split(";", 1)[0].strip()) or ""
                                 if guessed_ext:
                                     safe_name += guessed_ext
-                            temp_path = os.path.join(stage_dir, f"{idx_r}_{uuid.uuid4().hex[:8]}_{safe_name}")
+                            name_prefix = f"{req_id}_" if explicit_stage else ""
+                            temp_path = os.path.join(stage_dir, f"{name_prefix}{idx_r}_{uuid.uuid4().hex[:8]}_{safe_name}")
                             with open(temp_path, "wb") as f:
                                 f.write(data)
                             os.chmod(temp_path, 0o600)
@@ -1827,13 +1912,13 @@ class WorkerController:
                 if cancel_ev.is_set():
                     emit({"type": "error", "reqId": req_id, "error": "Muse turn cancelled"})
                     return
+                if isinstance(exc, ThreadNotFoundError) and not sent_prompt:
+                    emit({"type": "error", "reqId": req_id, "code": "THREAD_NOT_FOUND", "error": "Muse thread not found"})
+                    return
                 if not sent_prompt and isinstance(exc, (ValueError, OSError)):
                     raise
                 last_err = exc
                 msg = str(exc)
-                if "thread_not_found" in msg and attempt == 0 and not sent_prompt and not cancel_ev.is_set():
-                    thread_id = None
-                    continue
                 if attempt == 0 and not sent_prompt and not cancel_ev.is_set() and not isinstance(exc, gw.AuthError):
                     self.close_gateway()
                     continue
@@ -1866,7 +1951,7 @@ def main():
         elif cmd == "reload":
             ctrl.handle_reload()
         elif cmd == "test":
-            threading.Thread(target=ctrl.handle_test, daemon=True).start()
+            threading.Thread(target=ctrl.handle_test, args=(msg.get("reqId"),), daemon=True).start()
         elif cmd == "quota":
             threading.Thread(target=ctrl.handle_quota, args=(msg.get("reqId"),), daemon=True).start()
         elif cmd == "turn":

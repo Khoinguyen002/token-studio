@@ -36,6 +36,10 @@ import type {
   McpRunOn,
   McpScope,
   McpToolSummary,
+  MuseAccountSummary,
+  MuseLeaseSummary,
+  MuseQuotaSnapshot,
+  MuseStatus,
   NodeConfigOverride,
   NodePowerAction,
   NodePowerResult,
@@ -300,22 +304,29 @@ export interface EgressProxyProbeResponse {
   error?: string;
 }
 
-export interface MuseQuotaSnapshot {
-  tierId: string | null;
-  tierName: string | null;
-  isPaid: boolean;
-  percentUsed: number;
-  quotaStatus: string | null;
-  resetsAt: number | null;
-  usageLabel: string | null;
-  usageValueLabel: string | null;
-  topupLabel: string | null;
-  topupValueLabel: string | null;
-  topupBalance: number | null;
-  topupTotal: number | null;
-  topupPercentUsed: number | null;
-  renewsAt: number | null;
-  fetchedAt: number;
+export type {
+  MuseAccountSummary,
+  MuseLeaseSummary,
+  MuseQuotaSnapshot,
+  MuseStatus,
+};
+
+export interface MuseQuotaAllResult {
+  ok: boolean;
+  accountId: string | null;
+  quota: MuseQuotaSnapshot | null;
+  cached: boolean;
+  error: string | null;
+  quotas?: Record<
+    string,
+    {
+      ok: boolean;
+      accountId?: string | null;
+      quota: MuseQuotaSnapshot | null;
+      cached: boolean;
+      error: string | null;
+    }
+  >;
 }
 
 export const api = {
@@ -336,33 +347,20 @@ export const api = {
       "/api/muse/" + encodeURIComponent(session) + "/approvals/" + encodeURIComponent(id),
       { method: "POST", body: JSON.stringify({ approved }) },
     ),
-  museStatus: () =>
-    requestJson<{
-      endpointUrl: string;
-      tokenFingerprint: string;
-      toolNames: string[];
-      authConfigured: boolean;
-      proxyConfigured: boolean;
-      proxyHost: string | null;
-      workerConnected: boolean;
-      quota?: MuseQuotaSnapshot | null;
-      lease: {
-        active: boolean;
-        sessionId?: string;
-        projectPath?: string;
-        projectName?: string;
-        writable?: boolean;
-        expiresAt?: number;
-        inFlightMcpCalls?: number;
-      };
-    }>("/api/muse/status"),
-  museQuota: (refresh = false) =>
-    requestJson<{
-      ok: boolean;
-      quota: MuseQuotaSnapshot | null;
-      cached: boolean;
-      error: string | null;
-    }>(refresh ? "/api/muse/quota?refresh=1" : "/api/muse/quota"),
+  museStatus: (accountId?: string) =>
+    requestJson<MuseStatus>(
+      accountId
+        ? "/api/muse/status?accountId=" + encodeURIComponent(accountId)
+        : "/api/muse/status",
+    ),
+  museQuota: (refresh = false, opts?: { accountId?: string; all?: boolean }) => {
+    const qs = new URLSearchParams();
+    if (refresh) qs.set("refresh", "1");
+    if (opts?.all) qs.set("all", "1");
+    if (opts?.accountId) qs.set("accountId", opts.accountId);
+    const query = qs.toString();
+    return requestJson<MuseQuotaAllResult>(query ? `/api/muse/quota?${query}` : "/api/muse/quota");
+  },
   museRevealToken: () =>
     requestJson<{ token: string; tokenFingerprint: string }>("/api/muse/token/reveal", {
       method: "POST",
@@ -371,22 +369,65 @@ export const api = {
     requestJson<{ token: string; tokenFingerprint: string }>("/api/muse/token/rotate", {
       method: "POST",
     }),
-  museSaveConfig: (body: { cookie?: string; proxyUrl?: string }) =>
+  museCreateAccount: (body: {
+    label?: string;
+    cookie: string;
+    proxyUrl?: string;
+    makeDefault?: boolean;
+  }) =>
+    requestJson<{ ok: boolean; account: MuseAccountSummary | null; status: MuseStatus }>(
+      "/api/muse/accounts",
+      { method: "POST", body: JSON.stringify(body) },
+    ),
+  museUpdateAccount: (
+    accountId: string,
+    body: { label?: string | null; cookie?: string; proxyUrl?: string },
+  ) =>
+    requestJson<{ ok: boolean; account: MuseAccountSummary | null; status: MuseStatus }>(
+      "/api/muse/accounts/" + encodeURIComponent(accountId),
+      { method: "PATCH", body: JSON.stringify(body) },
+    ),
+  museSetDefaultAccount: (accountId: string) =>
+    requestJson<{ ok: boolean; status: MuseStatus }>("/api/muse/accounts/default", {
+      method: "POST",
+      body: JSON.stringify({ accountId }),
+    }),
+  museDeleteAccount: (accountId: string) =>
+    requestJson<{ ok: boolean; status: MuseStatus }>(
+      "/api/muse/accounts/" + encodeURIComponent(accountId),
+      { method: "DELETE" },
+    ),
+  museSaveConfig: (body: {
+    accountId?: string;
+    label?: string;
+    cookie?: string;
+    proxyUrl?: string;
+  }) =>
     requestJson<{
       ok: boolean;
+      accountId?: string;
       authConfigured: boolean;
       proxyConfigured: boolean;
       proxyHost: string | null;
     }>("/api/muse/config", { method: "POST", body: JSON.stringify(body) }),
-  museTestConnection: () =>
+  museTestConnection: (accountId?: string) =>
     requestJson<{
       ok: boolean;
+      accountId?: string | null;
       vmIdPrefix?: string | null;
       latencyMs?: number;
       error?: string | null;
-    }>("/api/muse/test", { method: "POST" }),
-  museRevokeLease: () =>
-    requestJson<{ ok: boolean }>("/api/muse/lease/revoke", { method: "POST" }),
+    }>("/api/muse/test", {
+      method: "POST",
+      body: JSON.stringify(accountId ? { accountId } : {}),
+    }),
+  museRevokeLease: (
+    body: { turnId: string } | { all: true } | { accountId?: string; sessionId?: string },
+  ) =>
+    requestJson<{ ok: boolean; revokedCount?: number }>("/api/muse/lease/revoke", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   // Meta & Settings
   health: () => requestJson<HealthResponse>("/api/health"),
   adapters: () => requestJson<{ adapters: AdapterStatus[] }>("/api/adapters"),

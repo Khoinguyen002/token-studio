@@ -133,9 +133,19 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
             ? deps.claudeCodeService?.getDefaultProfileId()
             : adapterId === "codex"
               ? deps.openAiCompatService?.getDefaultProfileId()
-              : undefined) ??
+              : adapterId === "muse"
+                ? deps.museService?.getDefaultAccountId()
+                : undefined) ??
       null;
 
+    if (
+      adapterId === "muse" &&
+      opts.accountId &&
+      deps.museService &&
+      !deps.museService.hasAccount(opts.accountId)
+    ) {
+      throw new Error(`MUSE_ACCOUNT_NOT_FOUND: Muse account "${opts.accountId}" does not exist.`);
+    }
     if (
       adapterId === "claude-code" &&
       opts.accountId &&
@@ -681,6 +691,15 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
               : "token-plan";
       const nextAdapterId = d.adapterId ?? current.adapterId;
       if (
+        nextAdapterId === "muse" &&
+        d.accountId !== undefined &&
+        d.accountId !== null &&
+        deps.museService &&
+        !deps.museService.hasAccount(d.accountId)
+      ) {
+        return c.json({ error: `MUSE_ACCOUNT_NOT_FOUND: Muse account "${d.accountId}" does not exist.` }, 400);
+      }
+      if (
         nextAdapterId === "claude-code" &&
         d.accountId !== undefined &&
         d.accountId !== null &&
@@ -715,6 +734,11 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
         nextAdapterId === "codex" &&
         d.accountId !== undefined &&
         (d.accountId ?? undefined) !== current.accountId;
+      const switchingMuseAccount =
+        !switchingFamily &&
+        nextAdapterId === "muse" &&
+        d.accountId !== undefined &&
+        (d.accountId ?? undefined) !== current.accountId;
       // Provider/account switches are allowed while a turn is running: the active
       // turn keeps its own adapter/model snapshot (stored on the turn row), so the
       // new selection only applies to the next turn. Only block during compaction.
@@ -722,7 +746,8 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
         (switchingFamily ||
           switchingCodexAccount ||
           switchingClaudeAccount ||
-          switchingOpenAiCompatAccount) &&
+          switchingOpenAiCompatAccount ||
+          switchingMuseAccount) &&
         sessionManager.isSessionCompacting?.(sessionId)
       ) {
         return c.json(
@@ -733,7 +758,9 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
                 ? "Cannot switch Anthropic Compat profile while compaction is running."
                 : switchingOpenAiCompatAccount
                   ? "Cannot switch OpenAI Compat profile while compaction is running."
-                  : "Cannot switch AI provider while compaction is running.",
+                  : switchingMuseAccount
+                    ? "Cannot switch Muse account while compaction is running."
+                    : "Cannot switch AI provider while compaction is running.",
           },
           409,
         );

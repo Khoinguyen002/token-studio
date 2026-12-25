@@ -14,6 +14,7 @@ import {
   type ClaudeCodeStatus,
   type CodexOpenAiStatus,
   type FileNode,
+  type MuseStatus,
   type OpenAiCompatStatus,
   type PermissionMode,
   type ProjectRecord,
@@ -175,6 +176,8 @@ interface ChatCanvasProps {
   onRefreshOpenAiCompatStatus?: (force?: boolean) => void;
   openAiCompatQuotaLoading?: boolean;
   onRefreshOpenAiCompatQuota?: (force?: boolean, profileId?: string) => void;
+  museStatus?: MuseStatus | null;
+  onRefreshMuseStatus?: () => void;
   nightDiscountActive: boolean;
   runningMap: Record<string, ActiveSessionRuntimeSummary>;
   draft: string;
@@ -399,6 +402,8 @@ export function ChatCanvas({
   onRefreshOpenAiCompatStatus,
   openAiCompatQuotaLoading = false,
   onRefreshOpenAiCompatQuota,
+  museStatus = null,
+  onRefreshMuseStatus,
   nightDiscountActive,
   runningMap,
   draft,
@@ -1350,7 +1355,11 @@ export function ChatCanvas({
   const externalOwnerAccount = session.externalSessionAccountId ?? lastTurn?.accountId;
   const effectiveExternalOwnerAccount =
     externalOwnerAccount ??
-    (session.adapterId === "claude-code" || session.adapterId === "codex" ? "default" : undefined);
+    (session.adapterId === "claude-code" ||
+    session.adapterId === "codex" ||
+    session.adapterId === "muse"
+      ? "default"
+      : undefined);
   const effectiveSelectedAccount =
     session.adapterId === "claude-code"
       ? (session.accountId ?? claudeCodeStatus?.defaultProfileId ?? claudeCodeStatus?.profileId)
@@ -1358,11 +1367,14 @@ export function ChatCanvas({
         ? (session.accountId ??
           openAiCompatStatus?.defaultProfileId ??
           openAiCompatStatus?.profileId)
-        : session.accountId;
+        : session.adapterId === "muse"
+          ? (session.accountId ?? museStatus?.defaultAccountId ?? museStatus?.accountId)
+          : session.accountId;
   const isAccountScopedProvider =
     session.adapterId === "codex-openai" ||
     session.adapterId === "claude-code" ||
-    session.adapterId === "codex";
+    session.adapterId === "codex" ||
+    session.adapterId === "muse";
   const hasMatchingExternalSession = Boolean(
     session.externalSessionId &&
       (!externalOwnerAdapter || normalizeDefaultAdapter(externalOwnerAdapter) === sessionFamily) &&
@@ -2854,6 +2866,8 @@ export function ChatCanvas({
         onRefreshOpenAiCompatStatus={onRefreshOpenAiCompatStatus}
         openAiCompatQuotaLoading={openAiCompatQuotaLoading}
         onRefreshOpenAiCompatQuota={onRefreshOpenAiCompatQuota}
+        museStatus={museStatus}
+        onRefreshMuseStatus={onRefreshMuseStatus}
         nightDiscountActive={nightDiscountActive}
         isRunning={isRunning}
         isSubmitting={isSubmitting}

@@ -1125,13 +1125,20 @@ export function RuntimeSettingsTab({
       id: "muse",
       label: "Muse",
       logo: museLogo,
-      ready: Boolean(museStatus?.authConfigured),
+      ready: Boolean(
+        museStatus?.accounts?.some((a) => a.authConfigured) ?? museStatus?.authConfigured,
+      ),
       subtext: museStatus
-        ? museStatus.authConfigured
-          ? museStatus.workerConnected
-            ? "WS Online"
-            : "Đã nạp Cookie"
-          : "Chưa cấu hình"
+        ? (() => {
+            const count = museStatus.accounts?.length ?? (museStatus.authConfigured ? 1 : 0);
+            if (count === 0) return "Chưa cấu hình";
+            const anyReady =
+              museStatus.accounts?.some((a) => a.authConfigured) ?? museStatus.authConfigured;
+            if (!anyReady) return `${count} tài khoản · Chưa có Cookie`;
+            const anyOnline =
+              museStatus.accounts?.some((a) => a.workerConnected) ?? museStatus.workerConnected;
+            return anyOnline ? `${count} tài khoản · WS Online` : `${count} tài khoản`;
+          })()
         : "Noise-XX · MCP",
     },
   ];

@@ -15,3 +15,4 @@ export * from "./claude-code.js";
 export * from "./openai-compat.js";
 export * from "./tts.js";
 export * from "./widgets.js";
+export * from "./muse.js";

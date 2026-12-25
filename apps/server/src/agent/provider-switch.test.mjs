@@ -1365,3 +1365,187 @@ test("user-queued messages follow the session's current selection (auto-drain + 
     await env.cleanup();
   }
 });
+
+test("multi-account Muse: A -> B handover redacts secrets before truncate, explicit missing ID returns MUSE_ACCOUNT_NOT_FOUND, THREAD_NOT_FOUND retries once", async () => {
+  const { MuseService, MuseThreadNotFoundError } = await import("../../dist/agent/muse.js");
+  const env = createTestHarness();
+  const cfgDir = fs.mkdtempSync(path.join(os.tmpdir(), "ts-muse-switch-"));
+  const secretVal = "sk-muse-switch-secret-9876543210abcdef";
+  const museCalls = [];
+  let failThreadOnce = false;
+
+  const museService = new MuseService({
+    configDir: cfgDir,
+    redactContext: {
+      getExactSecrets: () => [{ label: "MUSE_SECRET", value: secretVal }],
+      getCustomPatterns: () => [],
+    },
+    transportFactory: (accountId) => ({
+      isConnected: () => true,
+      async reload() {},
+      async test() { return { ok: true, vmIdPrefix: "aa", latencyMs: 1, error: null }; },
+      async runTurn(req) {
+        museCalls.push({
+          accountId,
+          prompt: req.prompt,
+          externalSessionId: req.threadId,
+        });
+        if (failThreadOnce && req.threadId) {
+          failThreadOnce = false;
+          throw new MuseThreadNotFoundError("gone");
+        }
+        return { threadId: `thread-${accountId}-${museCalls.length}`, text: "ok" };
+      },
+      close() {},
+    }),
+  });
+
+  const accA = museService.getDefaultAccountId() ?? (() => {
+    throw new Error("expected default helper unused");
+  });
+  void accA;
+  // Create two accounts via HTTP API
+  const hApp = new Hono();
+  museService.registerApiRoutes(hApp);
+  const rA = await hApp.request("/api/muse/accounts", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ label: "A", cookie: "hatch_sess=muse_acc_A_cookie_1111111111" }),
+  });
+  const idA = (await rA.json()).account.id;
+  const rB = await hApp.request("/api/muse/accounts", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ label: "B", cookie: "hatch_sess=muse_acc_B_cookie_2222222222" }),
+  });
+  const idB = (await rB.json()).account.id;
+
+  const project = env.repo.createProject({ path: "demo", name: "Demo", nodeId: "test-node" });
+  const museSession = env.repo.createSession({
+    kind: "project",
+    projectId: project.id,
+    workDir: path.join(env.root, "work"),
+    isScratch: true,
+    nodeId: "test-node",
+    title: "Muse Switch",
+    adapterId: "muse",
+    accountId: idA,
+    model: "Muse Web",
+    permissionMode: "plan",
+  });
+  env.sessionManager.setTaskServices({
+    museService,
+    sfClient: { async fsRequest() { return { id: "1", ok: true }; } },
+  });
+  // Recreate with redactContext wired into SessionObservability
+  const sm = new AgentSessionManager(
+    {
+      semaphore: new ConcurrencySemaphore(4),
+      get: () => { throw new Error("unused"); },
+      listIds: () => [],
+    },
+    env.repo,
+    {
+      store: { listLlmRequests: () => [], getLatestLlmRequestId: () => undefined },
+      bus: { log: () => {}, info: () => {}, warn: () => {}, error: () => {} },
+      proxy: {},
+      redactContext: {
+        getExactSecrets: () => [{ label: "MUSE_SECRET", value: secretVal }],
+        getCustomPatterns: () => [],
+      },
+    },
+  );
+  sm.setTaskServices({
+    museService,
+    sfClient: { async fsRequest() { return { id: "1", ok: true }; } },
+  });
+
+  try {
+    // 1. First turn on acc A succeeds, then simulate a prior tool trace containing the secret
+    await sm.runTurn({
+      sessionId: museSession.id,
+      prompt: "first turn on A",
+      adapterId: "muse",
+      accountId: idA,
+      model: "Muse Web",
+      permissionMode: "plan",
+    });
+    assert.equal(env.repo.getSession(museSession.id).externalSessionAccountId, idA);
+    // Inject a stored turn containing a secret inside text & attachment name (exceeding cap to verify redact-before-truncate)
+    env.repo.createTurn({
+      id: "t-secret-prior",
+      sessionId: museSession.id,
+      trigger: "user",
+      syncSessionPrefs: false,
+      prompt: "read logs",
+      attachedContext: [{ path: `/tmp/${secretVal}.txt`, name: `${secretVal}.txt`, mimeType: "text/plain", kind: "upload" }],
+      adapterId: "muse",
+      accountId: idA,
+      model: "Muse Web",
+      permissionMode: "plan",
+      status: "completed",
+      startedAt: Date.now(),
+    });
+    env.repo.finishTurn("t-secret-prior", {
+      thinking: "",
+      text: `x`.repeat(100) + secretVal + `y`.repeat(100),
+      tools: [{ name: "node_read", input: { path: "app.log" }, output: secretVal, isError: false }],
+      blocks: [],
+      permissions: [],
+      status: "completed",
+      finishedAt: Date.now(),
+      durationMs: 10,
+    });
+
+    // 2. Switch to acc B -> proactive sanitized handover without secret
+    await sm.runTurn({
+      sessionId: museSession.id,
+      prompt: "second turn on B",
+      adapterId: "muse",
+      accountId: idB,
+      model: "Muse Web",
+      permissionMode: "plan",
+    });
+    assert.equal(museCalls.length, 2);
+    assert.equal(museCalls[1].externalSessionId ?? null, null);
+    assert.match(museCalls[1].prompt, /CONVERSATION CONTEXT HANDOVER/i);
+    assert.doesNotMatch(museCalls[1].prompt, new RegExp(secretVal));
+    assert.equal(env.repo.getSession(museSession.id).externalSessionAccountId, idB);
+
+    // 3. Explicit missing account ID fails with MUSE_ACCOUNT_NOT_FOUND
+    const errs = [];
+    sm.subscribe((ev) => {
+      if (ev.type === "turn_error" || ev.type === "turn_done" || ev.type === "error") errs.push(ev);
+    });
+    await sm.runTurn({
+      sessionId: museSession.id,
+      prompt: "should fail",
+      adapterId: "muse",
+      accountId: "acc_deleted_missing",
+      model: "Muse Web",
+      permissionMode: "plan",
+    });
+    assert.ok(errs.some((e) => JSON.stringify(e).includes("MUSE_ACCOUNT_NOT_FOUND")));
+    assert.equal(museCalls.length, 2);
+
+    // 4. THREAD_NOT_FOUND triggers single handover retry on fresh thread
+    failThreadOnce = true;
+    await sm.runTurn({
+      sessionId: museSession.id,
+      prompt: "resume after vanished thread",
+      adapterId: "muse",
+      accountId: idB,
+      model: "Muse Web",
+      permissionMode: "plan",
+    });
+    assert.equal(museCalls.length, 4);
+    assert.ok(museCalls[2].externalSessionId);
+    assert.equal(museCalls[3].externalSessionId ?? null, null);
+    assert.match(museCalls[3].prompt, /EXPIRED THREAD/i);
+  } finally {
+    await sm.abortAllAndShutdown();
+    await museService.closeAll();
+    fs.rmSync(cfgDir, { recursive: true, force: true });
+    await env.cleanup();
+  }
+});

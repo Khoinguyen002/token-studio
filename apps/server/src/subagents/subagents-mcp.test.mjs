@@ -1829,3 +1829,149 @@ test("SubagentManager orders providers by providerOrder, promotes pinned models,
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("multi-account Muse subagents: exposes accounts[], rejects Muse->Muse across accounts via active turn snapshot, uses per-account deadlock bucket", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "studio-sub-muse-multi-"));
+  const cfgDir = path.join(root, "cfg");
+  fs.mkdirSync(cfgDir, { recursive: true });
+  const db = openStudioDatabase(path.join(root, "studio.db"));
+  const repo = new StudioRepository(db);
+  const registry = new ProviderConcurrencyPool({
+    codex: 1,
+    "codex-openai": 1,
+    "agy-acp": 1,
+    "claude-code": 1,
+  });
+  const museService = new MuseService({
+    configDir: cfgDir,
+    transportFactory: () => ({
+      isConnected: () => true,
+      async reload() {},
+      async test() { return { ok: true, vmIdPrefix: "aa", latencyMs: 1, error: null }; },
+      async runTurn() { return { threadId: "t-mm", text: "ok" }; },
+      close() {},
+    }),
+  });
+  const app = new Hono();
+  museService.registerApiRoutes(app);
+  const idA = (await (await app.request("/api/muse/accounts", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ label: "Muse A", cookie: "hatch_sess=sub_multi_cookie_A_111111" }),
+  })).json()).account.id;
+  const idB = (await (await app.request("/api/muse/accounts", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ label: "Muse B", cookie: "hatch_sess=sub_multi_cookie_B_222222" }),
+  })).json()).account.id;
+
+  const taskManager = new BackgroundTaskManager({ tasksRoot: path.join(root, "tasks"), sfClient: {} });
+  const scheduleManager = new ScheduleManager({ repo, wakeup: () => {} });
+  const wakeupDispatcher = new WakeupDispatcher({ repo, isBusy: () => false, scheduleTurn: () => {} });
+  const activeIds = new Set();
+  const activeSnapshots = new Map();
+  const spawned = [];
+  const subagentManager = new SubagentManager({
+    repo,
+    sessionHost: {
+      isSessionActive: (id) => activeIds.has(id),
+      getActiveTurnSnapshot: (id) => activeSnapshots.get(id) ?? null,
+      getSessionWithLiveState: (id) => {
+        const s = repo.getSessionWithTurns(id);
+        if (!s) return null;
+        return activeIds.has(id) ? { ...s, activeStatus: "running" } : s;
+      },
+      runTurn: async (p) => { spawned.push(p); },
+      abortTurn: () => true,
+      abortAndWait: async () => {},
+      enqueueMessage: () => {},
+      sendQueuedNow: async () => ({ ok: true, state: "sent", abortedActive: false, waitingTools: [] }),
+      getRuntimeDefaultsSafe: () => ({ apiKey: "k" }),
+      broadcast: () => {},
+    },
+    wakeupDispatcher,
+    registry,
+    museService,
+    taskManager,
+    scheduleManager,
+    modelCatalog: { getModels: async () => ({ models: [] }) },
+    config: { tokenPlanApiKey: "k", defaultModel: "glm-5.3" },
+  });
+
+  try {
+    const project = repo.createProject({ path: "demo", name: "Demo", nodeId: "node-1" });
+    const parent = repo.createSession({
+      kind: "project",
+      projectId: project.id,
+      workDir: root,
+      isScratch: true,
+      nodeId: "node-1",
+      title: "Parent",
+      adapterId: "codex-openai",
+      model: "gpt-5.4",
+      permissionMode: "acceptEdits",
+    });
+
+    // 1. listValidModels exposes Muse accounts[]
+    const catalogs = await subagentManager.listValidModels({ provider: "muse", parentSessionId: parent.id });
+    assert.equal(catalogs[0]?.adapterId, "muse");
+    assert.equal(catalogs[0]?.accounts?.length, 2);
+
+    // 2. Active turn snapshot on Muse A blocks spawning Muse B even if DB adapterId is codex-openai
+    activeSnapshots.set(parent.id, { adapterId: "muse", accountId: idA });
+    await assert.rejects(
+      subagentManager.spawnSubagent(
+        { sessionId: parent.id, turnId: "t-ban", permissionMode: "plan" },
+        { role: "SubB", prompt: "check", adapterId: "muse", accountId: idB },
+      ),
+      /deadlock/i,
+    );
+    activeSnapshots.delete(parent.id);
+
+    // 3. Non-Muse parent can spawn Muse subagent on acc A and wait on acc B without false deadlock
+    const subA = await subagentManager.spawnSubagent(
+      { sessionId: parent.id, turnId: "t-ok-a", permissionMode: "acceptEdits" },
+      { role: "SubA", prompt: "check A", adapterId: "muse", accountId: idA },
+    );
+    const subB = await subagentManager.spawnSubagent(
+      { sessionId: parent.id, turnId: "t-ok-b", permissionMode: "acceptEdits" },
+      { role: "SubB", prompt: "check B", adapterId: "muse", accountId: idB },
+    );
+    assert.equal(subA.accountId, idA);
+    assert.equal(subB.accountId, idB);
+
+    // Muse parent on acc A waiting on Muse sub on acc B does NOT hit same-account deadlock bucket
+    activeSnapshots.set(parent.id, { adapterId: "muse", accountId: idA });
+    activeIds.add(subB.subagentId);
+    const waitCrossPromise = subagentManager.waitSubagents(
+      { sessionId: parent.id },
+      { subagentIds: [subB.subagentId], timeoutSeconds: 1 },
+    );
+    setTimeout(() => {
+      activeIds.delete(subB.subagentId);
+      subagentManager.onSubagentTurnFinished(repo.getSession(subB.subagentId), {
+        seq: 1,
+        adapterId: "muse",
+        model: "Muse Web",
+        status: "completed",
+        text: "done",
+        durationMs: 30,
+      });
+    }, 30);
+    const waitCrossAcc = await waitCrossPromise;
+    assert.notEqual(waitCrossAcc.status, "would_deadlock");
+    activeIds.add(subA.subagentId);
+    const waitSameAcc = await subagentManager.waitSubagents(
+      { sessionId: parent.id },
+      { subagentIds: [subA.subagentId], timeoutSeconds: 1 },
+    );
+    assert.equal(waitSameAcc.status, "would_deadlock");
+  } finally {
+    await museService.closeAll();
+    wakeupDispatcher.disposeAll();
+    scheduleManager.shutdownAll();
+    await taskManager.shutdownAll(500);
+    closeStudioDatabase(db);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

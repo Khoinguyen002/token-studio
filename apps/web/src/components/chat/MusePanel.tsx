@@ -4,15 +4,24 @@ import {
   Copy,
   Eye,
   EyeOff,
+  Pencil,
   PlugZap,
+  Plus,
   RefreshCw,
   Save,
   ShieldAlert,
+  Star,
+  Trash2,
   X,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { api, type MuseQuotaSnapshot } from "../../lib/api";
+import {
+  api,
+  type MuseAccountSummary,
+  type MuseQuotaSnapshot,
+  type MuseStatus,
+} from "../../lib/api";
 import { ModalShell } from "../ModalShell";
 import type { NotifyFn } from "../ToastViewport";
 import { Button } from "../ui/Button";
@@ -22,7 +31,7 @@ type BridgeApproval = NonNullable<
   Awaited<ReturnType<typeof api.museApprovals>>["approval"]
 >;
 
-export type MuseStatusPayload = Awaited<ReturnType<typeof api.museStatus>>;
+export type MuseStatusPayload = MuseStatus;
 
 function formatMuseReset(unixSec?: number | null): string | null {
   if (typeof unixSec !== "number" || !Number.isFinite(unixSec) || unixSec <= 0) return null;
@@ -51,6 +60,7 @@ export function MuseQuotaBox({
   authConfigured = true,
   onRefresh,
   compact = false,
+  label,
 }: {
   quota: MuseQuotaSnapshot | null;
   loading: boolean;
@@ -58,27 +68,26 @@ export function MuseQuotaBox({
   authConfigured?: boolean;
   onRefresh: () => void;
   compact?: boolean;
+  label?: string;
 }) {
   const remainingPct = quota ? museRemainingPct(quota.percentUsed) : null;
   const resetLabel = formatMuseReset(quota?.resetsAt);
   const hasTopup = Boolean(quota && typeof quota.topupTotal === "number" && quota.topupTotal > 0);
   const topupRemPct =
-    quota && hasTopup
-      ? museRemainingPct(quota.topupPercentUsed ?? 0)
-      : null;
+    quota && hasTopup ? museRemainingPct(quota.topupPercentUsed ?? 0) : null;
 
   return (
     <div
       className={
         compact
           ? "mt-2 pt-2.5 border-t border-white/[0.06] px-2 space-y-2"
-          : "space-y-2.5 rounded-xl border border-white/[0.08] bg-agy-surface p-3"
+          : "space-y-2 rounded-lg border border-white/[0.06] bg-agy-code/70 p-2.5"
       }
     >
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-1.5 min-w-0">
           <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400 truncate">
-            Hạn mức Muse
+            {label ? `Hạn mức · ${label}` : "Hạn mức Muse"}
           </span>
           {quota?.tierName && (
             <span
@@ -340,7 +349,11 @@ export function MusePanel({ sessionId }: { sessionId: string }) {
                   )}
                   <div className="space-y-1">
                     <div className="font-sans text-[10px] font-semibold uppercase tracking-wide text-zinc-400">
-                      {approval.kind === "subagent" ? "Nội dung giao việc" : approval.kind === "edit" || approval.kind === "write" ? "Đề xuất" : "Chi tiết"}
+                      {approval.kind === "subagent"
+                        ? "Nội dung giao việc"
+                        : approval.kind === "edit" || approval.kind === "write"
+                          ? "Đề xuất"
+                          : "Chi tiết"}
                     </div>
                     <pre className="whitespace-pre-wrap break-all text-emerald-300">{approval.text}</pre>
                   </div>
@@ -362,7 +375,11 @@ export function MusePanel({ sessionId }: { sessionId: string }) {
                   disabled={deciding}
                   onClick={() => void decide(true)}
                 >
-                  {approval.kind === "delete" ? "Xác nhận xoá" : approval.kind === "subagent" ? "Duyệt giao việc" : "Duyệt thao tác"}
+                  {approval.kind === "delete"
+                    ? "Xác nhận xoá"
+                    : approval.kind === "subagent"
+                      ? "Duyệt giao việc"
+                      : "Duyệt thao tác"}
                 </Button>
               </div>
             </section>
@@ -372,6 +389,8 @@ export function MusePanel({ sessionId }: { sessionId: string }) {
     </>
   );
 }
+
+type FormMode = { kind: "closed" } | { kind: "add" } | { kind: "edit"; accountId: string };
 
 export function MuseSettingsCard({
   onNotify,
@@ -387,15 +406,27 @@ export function MuseSettingsCard({
   const [status, setStatus] = useState<MuseStatusPayload | null>(null);
   const [loading, setLoading] = useState(false);
   const [revealedToken, setRevealedToken] = useState<string | null>(null);
+
+  const [formMode, setFormMode] = useState<FormMode>({ kind: "closed" });
+  const [labelInput, setLabelInput] = useState("");
   const [cookieInput, setCookieInput] = useState("");
   const [proxyInput, setProxyInput] = useState("");
   const [proxyDirty, setProxyDirty] = useState(false);
-  const [busyAction, setBusyAction] = useState<"save" | "test" | "reveal" | "rotate" | "revoke" | null>(null);
+  const [makeDefaultInput, setMakeDefaultInput] = useState(false);
+
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<"url" | "token" | "prompt" | null>(null);
-  const [testResult, setTestResult] = useState<{ ok: boolean; text: string } | null>(null);
-  const [quota, setQuota] = useState<MuseQuotaSnapshot | null>(null);
-  const [quotaLoading, setQuotaLoading] = useState(false);
-  const [quotaError, setQuotaError] = useState<string | null>(null);
+  const [testResultsById, setTestResultsById] = useState<
+    Record<string, { ok: boolean; text: string }>
+  >({});
+
+  const [quotaById, setQuotaById] = useState<Record<string, MuseQuotaSnapshot | null>>({});
+  const [quotaLoadingById, setQuotaLoadingById] = useState<Record<string, boolean>>({});
+  const [quotaErrorById, setQuotaErrorById] = useState<Record<string, string | null>>({});
+  const quotaReqSeqRef = useRef<Record<string, number>>({});
+  const accountsGenRef = useRef(0);
+
   const onStatusChangeRef = useRef(onStatusChange);
   onStatusChangeRef.current = onStatusChange;
 
@@ -403,30 +434,184 @@ export function MuseSettingsCard({
     if (status) onStatusChangeRef.current?.(status);
   }, [status]);
 
-  const loadQuota = async (force = false) => {
-    setQuotaLoading(true);
-    setQuotaError(null);
-    try {
-      const res = await api.museQuota(force);
-      if (res.quota) setQuota(res.quota);
-      if (!res.ok) {
-        setQuotaError(res.error || "Không tải được hạn mức Muse.");
+  const resetForm = (next: FormMode, existing?: MuseAccountSummary) => {
+    setFormMode(next);
+    setLabelInput(existing?.label ?? "");
+    setCookieInput("");
+    setProxyInput("");
+    setProxyDirty(false);
+    setMakeDefaultInput(false);
+    setConfirmDeleteId(null);
+  };
+
+  const applyStatusSnapshot = (next: MuseStatusPayload, bumpGen = false) => {
+    if (bumpGen) accountsGenRef.current += 1;
+    setStatus(next);
+    const aliveIds = new Set(next.accounts.map((a) => a.id));
+    setQuotaById((prev) => {
+      const merged: Record<string, MuseQuotaSnapshot | null> = {};
+      for (const acc of next.accounts) {
+        merged[acc.id] = acc.quota ?? prev[acc.id] ?? null;
       }
+      return merged;
+    });
+    setQuotaErrorById((prev) => {
+      const merged: Record<string, string | null> = {};
+      for (const acc of next.accounts) {
+        if (prev[acc.id] !== undefined) merged[acc.id] = prev[acc.id] ?? null;
+        else if (acc.quotaError) merged[acc.id] = acc.quotaError;
+      }
+      return merged;
+    });
+    setTestResultsById((prev) => {
+      const out: Record<string, { ok: boolean; text: string }> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (aliveIds.has(k)) out[k] = v;
+      }
+      return out;
+    });
+  };
+
+  const loadAccountQuota = async (accountId: string, force = false) => {
+    const seq = (quotaReqSeqRef.current[accountId] ?? 0) + 1;
+    quotaReqSeqRef.current[accountId] = seq;
+    const gen = accountsGenRef.current;
+
+    setQuotaLoadingById((prev) => ({ ...prev, [accountId]: true }));
+    setQuotaErrorById((prev) => ({ ...prev, [accountId]: null }));
+    try {
+      const res = await api.museQuota(force, { accountId });
+      if (quotaReqSeqRef.current[accountId] !== seq || accountsGenRef.current !== gen) return;
+      if (res.quota) {
+        setQuotaById((prev) => ({ ...prev, [accountId]: res.quota }));
+      }
+      setQuotaErrorById((prev) => ({
+        ...prev,
+        [accountId]: res.ok ? null : res.error || "Không tải được hạn mức Muse.",
+      }));
     } catch (err) {
-      setQuotaError(err instanceof Error ? err.message : "Không tải được hạn mức Muse.");
+      if (quotaReqSeqRef.current[accountId] !== seq || accountsGenRef.current !== gen) return;
+      setQuotaErrorById((prev) => ({
+        ...prev,
+        [accountId]: err instanceof Error ? err.message : "Không tải được hạn mức Muse.",
+      }));
     } finally {
-      setQuotaLoading(false);
+      if (quotaReqSeqRef.current[accountId] === seq && accountsGenRef.current === gen) {
+        setQuotaLoadingById((prev) => ({ ...prev, [accountId]: false }));
+      }
     }
   };
 
-  const loadStatus = async (fetchQuotaIfConfigured = false) => {
+  const loadAllQuotas = async (force = false) => {
+    const gen = accountsGenRef.current;
+    const configured = (status?.accounts ?? []).filter((a) => a.authConfigured);
+    if (configured.length === 0) return;
+    setQuotaLoadingById((prev) => {
+      const next = { ...prev };
+      for (const a of configured) next[a.id] = true;
+      return next;
+    });
+    const seqSnapshot: Record<string, number> = {};
+    for (const a of configured) {
+      const seq = (quotaReqSeqRef.current[a.id] ?? 0) + 1;
+      quotaReqSeqRef.current[a.id] = seq;
+      seqSnapshot[a.id] = seq;
+    }
+    try {
+      const res = await api.museQuota(force, { all: true });
+      if (accountsGenRef.current !== gen) return;
+      if (res.quotas) {
+        setQuotaById((prev) => {
+          const next = { ...prev };
+          for (const [id, q] of Object.entries(res.quotas!)) {
+            if (quotaReqSeqRef.current[id] !== seqSnapshot[id]) continue;
+            if (q.quota) next[id] = q.quota;
+          }
+          return next;
+        });
+        setQuotaErrorById((prev) => {
+          const next = { ...prev };
+          for (const [id, q] of Object.entries(res.quotas!)) {
+            if (quotaReqSeqRef.current[id] !== seqSnapshot[id]) continue;
+            next[id] = q.ok ? null : q.error || "Không tải được hạn mức Muse.";
+          }
+          return next;
+        });
+      }
+    } catch (err) {
+      if (accountsGenRef.current !== gen) return;
+      const msg = err instanceof Error ? err.message : "Không tải được hạn mức Muse.";
+      setQuotaErrorById((prev) => {
+        const next = { ...prev };
+        for (const a of configured) {
+          if (quotaReqSeqRef.current[a.id] !== seqSnapshot[a.id]) continue;
+          next[a.id] = msg;
+        }
+        return next;
+      });
+    } finally {
+      setQuotaLoadingById((prev) => {
+        const next = { ...prev };
+        for (const a of configured) {
+          if (quotaReqSeqRef.current[a.id] === seqSnapshot[a.id]) next[a.id] = false;
+        }
+        return next;
+      });
+    }
+  };
+
+  const loadStatus = async (fetchQuotas = false) => {
     setLoading(true);
     try {
       const next = await api.museStatus();
-      setStatus(next);
-      if (next.quota) setQuota(next.quota);
-      if (fetchQuotaIfConfigured && next.authConfigured) {
-        void loadQuota(false);
+      applyStatusSnapshot(next, false);
+      if (fetchQuotas && next.accounts.some((a) => a.authConfigured)) {
+        const gen = accountsGenRef.current;
+        const seqSnapshot: Record<string, number> = {};
+        const configured = next.accounts.filter((a) => a.authConfigured);
+        setQuotaLoadingById((prev) => {
+          const map = { ...prev };
+          for (const a of configured) map[a.id] = true;
+          return map;
+        });
+        for (const a of configured) {
+          const seq = (quotaReqSeqRef.current[a.id] ?? 0) + 1;
+          quotaReqSeqRef.current[a.id] = seq;
+          seqSnapshot[a.id] = seq;
+        }
+        api
+          .museQuota(false, { all: true })
+          .then((res) => {
+            if (accountsGenRef.current !== gen || !res.quotas) return;
+            setQuotaById((prev) => {
+              const map = { ...prev };
+              for (const [id, q] of Object.entries(res.quotas!)) {
+                if (quotaReqSeqRef.current[id] !== seqSnapshot[id]) continue;
+                if (q.quota) map[id] = q.quota;
+              }
+              return map;
+            });
+            setQuotaErrorById((prev) => {
+              const map = { ...prev };
+              for (const [id, q] of Object.entries(res.quotas!)) {
+                if (quotaReqSeqRef.current[id] !== seqSnapshot[id]) continue;
+                map[id] = q.ok ? null : q.error || "Không tải được hạn mức Muse.";
+              }
+              return map;
+            });
+          })
+          .catch(() => {
+            // keep individual error state empty on background fetch
+          })
+          .finally(() => {
+            setQuotaLoadingById((prev) => {
+              const map = { ...prev };
+              for (const a of configured) {
+                if (quotaReqSeqRef.current[a.id] === seqSnapshot[a.id]) map[a.id] = false;
+              }
+              return map;
+            });
+          });
       }
     } catch (err) {
       onNotify(
@@ -441,12 +626,11 @@ export function MuseSettingsCard({
   useEffect(() => {
     if (!active) return;
     setRevealedToken(null);
-    setCookieInput("");
-    setProxyInput("");
-    setProxyDirty(false);
-    setTestResult(null);
-    setQuotaError(null);
+    resetForm({ kind: "closed" });
+    setTestResultsById({});
+    setQuotaErrorById({});
     void loadStatus(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active]);
 
   const copyText = async (key: "url" | "token" | "prompt", value: string, label: string) => {
@@ -460,54 +644,132 @@ export function MuseSettingsCard({
     }
   };
 
-  const handleSaveConfig = async () => {
-    const body: { cookie?: string; proxyUrl?: string } = {};
-    if (cookieInput.trim()) body.cookie = cookieInput.trim();
-    if (proxyDirty) body.proxyUrl = proxyInput.trim();
-    if (!body.cookie && !proxyDirty) {
-      onNotify("Nhập cookie mới hoặc Proxy URL cần đổi trước khi lưu.", "info");
+  const handleSubmitForm = async () => {
+    if (formMode.kind === "closed") return;
+    if (formMode.kind === "add") {
+      const cookie = cookieInput.trim();
+      if (!cookie) {
+        onNotify("Cần nhập Cookie (hatch_sess hoặc chuỗi cookie) khi thêm tài khoản.", "error");
+        return;
+      }
+      setBusyKey("form-save");
+      try {
+        const res = await api.museCreateAccount({
+          ...(labelInput.trim() ? { label: labelInput.trim() } : {}),
+          cookie,
+          ...(proxyInput.trim() ? { proxyUrl: proxyInput.trim() } : {}),
+          ...(makeDefaultInput ? { makeDefault: true } : {}),
+        });
+        applyStatusSnapshot(res.status, true);
+        resetForm({ kind: "closed" });
+        onNotify(`Đã thêm tài khoản Muse "${res.account?.label ?? ""}".`, "success");
+        if (res.account?.id && res.account.authConfigured) {
+          void loadAccountQuota(res.account.id, true);
+        }
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : "Không thêm được tài khoản Muse.", "error");
+      } finally {
+        setBusyKey(null);
+      }
       return;
     }
-    setBusyAction("save");
+
+    const targetId = formMode.accountId;
+    const body: { label?: string | null; cookie?: string; proxyUrl?: string } = {};
+    const existing = status?.accounts.find((a) => a.id === targetId);
+    const nextLabel = labelInput.trim();
+    if (existing && nextLabel && nextLabel !== existing.label) {
+      body.label = nextLabel;
+    }
+    if (cookieInput.trim()) body.cookie = cookieInput.trim();
+    if (proxyDirty) body.proxyUrl = proxyInput.trim();
+
+    if (body.label === undefined && !body.cookie && !proxyDirty) {
+      onNotify("Chưa có thay đổi nào để lưu.", "info");
+      return;
+    }
+
+    setBusyKey(`edit:${targetId}`);
     try {
-      await api.museSaveConfig(body);
-      setCookieInput("");
-      setProxyInput("");
-      setProxyDirty(false);
-      onNotify("Đã lưu cấu hình Muse (mode 0600) và reload worker.", "success");
-      setQuota(null);
-      await loadStatus(false);
-      if (body.cookie || status?.authConfigured) {
-        void loadQuota(true);
+      const res = await api.museUpdateAccount(targetId, body);
+      applyStatusSnapshot(res.status, true);
+      resetForm({ kind: "closed" });
+      if (body.cookie) {
+        setQuotaById((prev) => ({ ...prev, [targetId]: null }));
+        setQuotaErrorById((prev) => ({ ...prev, [targetId]: null }));
+        onNotify(
+          "Đã cập nhật cookie (mode 0600). Các thread Muse cũ của tài khoản này sẽ tự handover ở lượt sau.",
+          "success",
+        );
+        void loadAccountQuota(targetId, true);
+      } else {
+        onNotify("Đã cập nhật tài khoản Muse.", "success");
       }
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : "Không lưu được cấu hình.", "error");
+      onNotify(err instanceof Error ? err.message : "Không lưu được thay đổi.", "error");
     } finally {
-      setBusyAction(null);
+      setBusyKey(null);
     }
   };
 
-  const handleTest = async () => {
-    setBusyAction("test");
-    setTestResult(null);
+  const handleSetDefault = async (accountId: string) => {
+    setBusyKey(`default:${accountId}`);
     try {
-      const res = await api.museTestConnection();
+      const res = await api.museSetDefaultAccount(accountId);
+      applyStatusSnapshot(res.status, false);
+      onNotify("Đã đặt tài khoản Muse mặc định.", "success");
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Không đặt được mặc định.", "error");
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleDelete = async (accountId: string) => {
+    setBusyKey(`delete:${accountId}`);
+    try {
+      const res = await api.museDeleteAccount(accountId);
+      applyStatusSnapshot(res.status, true);
+      if (formMode.kind === "edit" && formMode.accountId === accountId) {
+        resetForm({ kind: "closed" });
+      }
+      setConfirmDeleteId(null);
+      onNotify("Đã xoá tài khoản Muse và vô hiệu thread liên quan.", "success");
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Không xoá được tài khoản Muse.", "error");
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleTest = async (accountId: string) => {
+    setBusyKey(`test:${accountId}`);
+    setTestResultsById((prev) => {
+      const next = { ...prev };
+      delete next[accountId];
+      return next;
+    });
+    const gen = accountsGenRef.current;
+    try {
+      const res = await api.museTestConnection(accountId);
+      if (accountsGenRef.current !== gen) return;
       if (res.ok) {
         const msg = `Kết nối thành công · VM ${res.vmIdPrefix ?? "?"} · ${res.latencyMs ?? 0}ms`;
-        setTestResult({ ok: true, text: msg });
+        setTestResultsById((prev) => ({ ...prev, [accountId]: { ok: true, text: msg } }));
         onNotify(msg, "success");
       } else {
         const msg = res.error || "Kết nối thất bại.";
-        setTestResult({ ok: false, text: msg });
+        setTestResultsById((prev) => ({ ...prev, [accountId]: { ok: false, text: msg } }));
         onNotify(msg, "error");
       }
-      await loadStatus();
+      await loadStatus(false);
     } catch (err) {
+      if (accountsGenRef.current !== gen) return;
       const msg = err instanceof Error ? err.message : "Không test được kết nối.";
-      setTestResult({ ok: false, text: msg });
+      setTestResultsById((prev) => ({ ...prev, [accountId]: { ok: false, text: msg } }));
       onNotify(msg, "error");
     } finally {
-      setBusyAction(null);
+      setBusyKey(null);
     }
   };
 
@@ -520,7 +782,7 @@ export function MuseSettingsCard({
       }
       return;
     }
-    setBusyAction("reveal");
+    setBusyKey("reveal");
     try {
       const res = await api.museRevealToken();
       if (doCopy) {
@@ -531,46 +793,55 @@ export function MuseSettingsCard({
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "Không lấy được token.", "error");
     } finally {
-      setBusyAction(null);
+      setBusyKey(null);
     }
   };
 
   const handleRotateToken = async () => {
     if (
       !confirm(
-        "Xoay Bearer token mới? Token cũ sẽ bị vô hiệu ngay lập tức và bạn cần cập nhật lại trong Secure Vault của Muse.",
+        "Xoay Bearer token dùng chung? Token cũ sẽ bị vô hiệu ngay, MỌI lease đang chạy của tất cả tài khoản Muse sẽ bị thu hồi, và bạn cần cập nhật lại trong Secure Vault của Muse.",
       )
     ) {
       return;
     }
-    setBusyAction("rotate");
+    setBusyKey("rotate");
     try {
       const res = await api.museRotateToken();
       setRevealedToken(res.token);
-      setStatus((prev) => (prev ? { ...prev, tokenFingerprint: res.tokenFingerprint } : prev));
-      onNotify("Đã tạo Bearer token mới cho Muse MCP.", "success");
+      await loadStatus(false);
+      onNotify("Đã xoay Bearer token mới và thu hồi các lease cũ.", "success");
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "Không xoay được token.", "error");
     } finally {
-      setBusyAction(null);
+      setBusyKey(null);
     }
   };
 
-  const handleRevokeLease = async () => {
-    setBusyAction("revoke");
+  const handleRevokeLease = async (body: { turnId: string } | { all: true }, key: string) => {
+    setBusyKey(key);
     try {
-      await api.museRevokeLease();
-      onNotify("Đã thu hồi Lease Muse đang chạy.", "success");
-      await loadStatus();
+      await api.museRevokeLease(body);
+      onNotify(
+        "all" in body ? "Đã thu hồi toàn bộ Lease Muse." : "Đã thu hồi Lease Muse.",
+        "success",
+      );
+      await loadStatus(false);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "Không thu hồi được lease.", "error");
     } finally {
-      setBusyAction(null);
+      setBusyKey(null);
     }
   };
 
+  const accounts = status?.accounts ?? [];
+  const leases = status?.leases ?? [];
+  const configuredCount = accounts.filter((a) => a.authConfigured).length;
+  const onlineCount = accounts.filter((a) => a.workerConnected).length;
   const endpointUrl = status?.endpointUrl ?? "https://agent.dounus.id.vn/muse-mcp";
   const setupPrompt = buildConnectorSetupPrompt(endpointUrl);
+  const editingAccount =
+    formMode.kind === "edit" ? accounts.find((a) => a.id === formMode.accountId) : undefined;
 
   return (
     <div className="space-y-4">
@@ -581,123 +852,357 @@ export function MuseSettingsCard({
             <span className="text-xs font-semibold text-zinc-100">Muse</span>
             <span
               className={
-                status?.authConfigured
+                configuredCount > 0
                   ? "rounded-full bg-emerald-400 px-2 py-0.5 text-[10px] font-semibold text-zinc-950"
                   : "rounded-full bg-amber-400 px-2 py-0.5 text-[10px] font-semibold text-zinc-950"
               }
             >
-              {status?.authConfigured ? "Đã nạp Cookie" : "Chưa có Cookie"}
+              {accounts.length > 0 ? `${accounts.length} tài khoản` : "Chưa có tài khoản"}
             </span>
             <span
               className={
-                status?.workerConnected
+                onlineCount > 0
                   ? "rounded-full bg-coastal-500 px-2 py-0.5 text-[10px] font-semibold text-white"
                   : "rounded-full bg-zinc-700 px-2 py-0.5 text-[10px] font-semibold text-zinc-100"
               }
             >
-              {status?.workerConnected ? "WS Online" : "WS Idle"}
+              {onlineCount > 0 ? `${onlineCount} WS Online` : "WS Idle"}
             </span>
           </div>
-          <Button
-            size="icon-sm"
-            variant="ghost"
-            disabled={loading}
-            onClick={() => void loadStatus()}
-            title="Làm mới trạng thái Muse"
-            aria-label="Làm mới trạng thái Muse"
-          >
-            <RefreshCw className={loading ? "w-3.5 h-3.5 animate-spin" : "w-3.5 h-3.5"} />
-          </Button>
+          <div className="flex items-center gap-1">
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              disabled={loading || configuredCount === 0}
+              onClick={() => void loadAllQuotas(true)}
+              title="Làm mới hạn mức tất cả tài khoản"
+              aria-label="Làm mới hạn mức tất cả tài khoản"
+            >
+              <RefreshCw
+                className={
+                  Object.values(quotaLoadingById).some(Boolean)
+                    ? "w-3.5 h-3.5 animate-spin"
+                    : "w-3.5 h-3.5"
+                }
+              />
+            </Button>
+          </div>
         </div>
       )}
 
-      <MuseQuotaBox
-        quota={quota}
-        loading={quotaLoading}
-        error={quotaError}
-        authConfigured={Boolean(status?.authConfigured)}
-        onRefresh={() => void loadQuota(true)}
-      />
-
-      {/* Section 1: Noise-XX WS Worker */}
+      {/* Section 1: Multi-Account Noise-XX WS Workers */}
       <section className="space-y-3 rounded-xl border border-white/[0.08] bg-agy-surface p-3">
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-xs font-semibold text-zinc-100">
-            1. Kết nối Noise-XX WS (không cần Extension)
-          </span>
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div>
+            <div className="text-xs font-semibold text-zinc-100">
+              1. Tài khoản Muse (Noise-XX WS)
+            </div>
+            <p className="text-[10.5px] text-zinc-500">
+              Mỗi tài khoản chạy 1 worker & 1 slot song song riêng, có thể gắn Proxy riêng.
+            </p>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={loading}
+              onClick={() => void loadStatus(true)}
+              title="Làm mới danh sách & hạn mức"
+            >
+              <RefreshCw className={loading ? "w-3.5 h-3.5 animate-spin" : "w-3.5 h-3.5"} />
+              Làm mới
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={busyKey !== null}
+              onClick={() => resetForm({ kind: "add" })}
+            >
+              <Plus className="w-3.5 h-3.5" />
+              Thêm tài khoản
+            </Button>
+          </div>
         </div>
 
-        <div className="space-y-1">
-          <label className="text-[11px] font-medium text-zinc-300">
-            Cookie (<code className="font-mono text-zinc-200">hatch_sess</code> hoặc chuỗi cookie đầy đủ)
-          </label>
-          <textarea
-            rows={2}
-            value={cookieInput}
-            onChange={(e) => setCookieInput(e.target.value)}
-            placeholder={
-              status?.authConfigured
-                ? "Đã lưu cookie trên VPS (để trống nếu không đổi)"
-                : "Dán hatch_sess=... vào đây"
-            }
-            className="w-full rounded-xl border border-white/[0.08] bg-agy-code px-3 py-2 font-mono text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40"
-          />
-        </div>
+        {/* Inline Add / Edit Form */}
+        {formMode.kind !== "closed" && (
+          <div className="space-y-2.5 rounded-xl border border-coastal-500/35 bg-agy-code p-3">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-zinc-100">
+                {formMode.kind === "add"
+                  ? "Thêm tài khoản Muse mới"
+                  : `Sửa tài khoản: ${editingAccount?.label ?? formMode.accountId}`}
+              </span>
+              <button
+                type="button"
+                onClick={() => resetForm({ kind: "closed" })}
+                className="p-0.5 rounded text-zinc-500 hover:text-zinc-200"
+                aria-label="Đóng form"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
 
-        <div className="space-y-1">
-          <label className="text-[11px] font-medium text-zinc-300">
-            Proxy URL {status?.proxyHost ? `(hiện tại: ${status.proxyHost})` : "(chưa đặt)"}
-          </label>
-          <input
-            type="password"
-            value={proxyInput}
-            onChange={(e) => {
-              setProxyInput(e.target.value);
-              setProxyDirty(true);
-            }}
-            placeholder="http://user:pass@host:port (để trống để xoá nếu đã sửa)"
-            className="w-full rounded-xl border border-white/[0.08] bg-agy-code px-3 py-2 font-mono text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40"
-          />
-        </div>
+            <div className="space-y-1">
+              <label className="text-[11px] font-medium text-zinc-300">Tên hiển thị</label>
+              <input
+                type="text"
+                value={labelInput}
+                onChange={(e) => setLabelInput(e.target.value)}
+                placeholder="VD: Muse Chính, Muse Acc 2"
+                maxLength={80}
+                className="w-full rounded-lg border border-white/[0.08] bg-agy-surface px-2.5 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40"
+              />
+            </div>
 
-        <div className="flex items-center gap-2 flex-wrap">
-          <Button
-            variant="primary"
-            size="sm"
-            disabled={busyAction !== null || loading}
-            onClick={() => void handleSaveConfig()}
-          >
-            <Save className="w-3.5 h-3.5" />
-            Lưu cấu hình
-          </Button>
-          <Button
-            variant="coastal"
-            size="sm"
-            disabled={busyAction !== null || loading}
-            onClick={() => void handleTest()}
-          >
-            <PlugZap className={busyAction === "test" ? "w-3.5 h-3.5 animate-pulse" : "w-3.5 h-3.5"} />
-            Test kết nối
-          </Button>
-        </div>
+            <div className="space-y-1">
+              <label className="text-[11px] font-medium text-zinc-300">
+                Cookie (<code className="font-mono text-zinc-200">hatch_sess</code> hoặc chuỗi cookie đầy đủ)
+              </label>
+              <textarea
+                rows={2}
+                value={cookieInput}
+                onChange={(e) => setCookieInput(e.target.value)}
+                placeholder={
+                  formMode.kind === "edit"
+                    ? "Để trống nếu giữ nguyên cookie hiện tại"
+                    : "Dán hatch_sess=... vào đây"
+                }
+                className="w-full rounded-lg border border-white/[0.08] bg-agy-surface px-2.5 py-1.5 font-mono text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40"
+              />
+              {formMode.kind === "edit" && cookieInput.trim().length > 0 && (
+                <p className="text-[10.5px] text-amber-300">
+                  Đổi cookie sẽ vô hiệu thread Muse cũ của tài khoản này và tự handover ngữ cảnh ở lượt tiếp theo.
+                </p>
+              )}
+            </div>
 
-        {testResult && (
-          <div
-            className={
-              testResult.ok
-                ? "text-[11px] text-emerald-400"
-                : "text-[11px] text-rose-300"
-            }
-          >
-            {testResult.text}
+            <div className="space-y-1">
+              <label className="text-[11px] font-medium text-zinc-300">
+                Proxy URL{" "}
+                {formMode.kind === "edit" && editingAccount?.proxyHost
+                  ? `(hiện tại: ${editingAccount.proxyHost})`
+                  : "(tuỳ chọn)"}
+              </label>
+              <input
+                type="password"
+                value={proxyInput}
+                onChange={(e) => {
+                  setProxyInput(e.target.value);
+                  setProxyDirty(true);
+                }}
+                placeholder={
+                  formMode.kind === "edit"
+                    ? "Không nhập nếu giữ nguyên proxy (gõ rồi xoá rỗng để gỡ proxy)"
+                    : "http://user:pass@host:port"
+                }
+                className="w-full rounded-lg border border-white/[0.08] bg-agy-surface px-2.5 py-1.5 font-mono text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40"
+              />
+              {formMode.kind === "edit" && proxyDirty && !proxyInput.trim() && (
+                <p className="text-[10.5px] text-amber-300">
+                  Sẽ xoá cấu hình proxy khỏi tài khoản này khi lưu.
+                </p>
+              )}
+            </div>
+
+            {formMode.kind === "add" && (
+              <label className="flex items-center gap-2 text-[11px] text-zinc-300 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={makeDefaultInput}
+                  onChange={(e) => setMakeDefaultInput(e.target.checked)}
+                  className="rounded border-white/20 bg-agy-surface"
+                />
+                Đặt làm tài khoản Muse mặc định
+              </label>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={busyKey !== null}
+                onClick={() => resetForm({ kind: "closed" })}
+              >
+                Huỷ
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={busyKey !== null}
+                onClick={() => void handleSubmitForm()}
+              >
+                <Save className="w-3.5 h-3.5" />
+                {formMode.kind === "add" ? "Lưu tài khoản mới" : "Lưu thay đổi"}
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {/* Account Cards */}
+        {accounts.length === 0 ? (
+          <div className="rounded-lg border border-dashed border-white/[0.10] bg-agy-code/50 px-3 py-4 text-center text-[11px] text-zinc-400">
+            Chưa có tài khoản Muse nào. Bấm <strong className="text-zinc-200">Thêm tài khoản</strong> để nạp cookie.
+          </div>
+        ) : (
+          <div className="space-y-2.5">
+            {accounts.map((acc) => {
+              const testRes = testResultsById[acc.id];
+              const isBusy =
+                busyKey === `test:${acc.id}` ||
+                busyKey === `edit:${acc.id}` ||
+                busyKey === `default:${acc.id}` ||
+                busyKey === `delete:${acc.id}`;
+              return (
+                <div
+                  key={acc.id}
+                  className="space-y-2 rounded-xl border border-white/[0.08] bg-agy-code/40 p-2.5"
+                >
+                  <div className="flex items-start justify-between gap-2 flex-wrap">
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="text-xs font-semibold text-zinc-100 truncate">
+                          {acc.label}
+                        </span>
+                        <span className="font-mono text-[10px] text-zinc-500">{acc.id}</span>
+                        {acc.isDefault && (
+                          <span className="rounded-full bg-amber-400 px-2 py-0.5 text-[9.5px] font-semibold text-zinc-950">
+                            Mặc định
+                          </span>
+                        )}
+                        <span
+                          className={
+                            acc.authConfigured
+                              ? "rounded-full bg-emerald-400 px-2 py-0.5 text-[9.5px] font-semibold text-zinc-950"
+                              : "rounded-full bg-amber-400 px-2 py-0.5 text-[9.5px] font-semibold text-zinc-950"
+                          }
+                        >
+                          {acc.authConfigured ? "Đã nạp Cookie" : "Thiếu Cookie"}
+                        </span>
+                        {acc.workerConnected && (
+                          <span className="rounded-full bg-coastal-500 px-2 py-0.5 text-[9.5px] font-semibold text-white">
+                            WS Online
+                          </span>
+                        )}
+                        {acc.busy && (
+                          <span className="rounded-full bg-zinc-700 px-2 py-0.5 text-[9.5px] font-semibold text-zinc-100">
+                            Đang chạy
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[10.5px] text-zinc-500 flex items-center gap-2 flex-wrap">
+                        <span>Proxy: {acc.proxyHost ? acc.proxyHost : "Trực tiếp"}</span>
+                        {acc.vmIdPrefix && <span>· VM {acc.vmIdPrefix}</span>}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1 flex-wrap">
+                      <Button
+                        variant="coastal"
+                        size="sm"
+                        disabled={busyKey !== null || !acc.authConfigured}
+                        onClick={() => void handleTest(acc.id)}
+                        title="Kiểm tra kết nối Noise-XX WS"
+                      >
+                        <PlugZap
+                          className={
+                            busyKey === `test:${acc.id}`
+                              ? "w-3.5 h-3.5 animate-pulse"
+                              : "w-3.5 h-3.5"
+                          }
+                        />
+                        Test
+                      </Button>
+                      {!acc.isDefault && (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          disabled={busyKey !== null}
+                          onClick={() => void handleSetDefault(acc.id)}
+                          title="Đặt làm mặc định"
+                        >
+                          <Star className="w-3.5 h-3.5" />
+                        </Button>
+                      )}
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        disabled={busyKey !== null}
+                        onClick={() => resetForm({ kind: "edit", accountId: acc.id }, acc)}
+                        title="Sửa tài khoản"
+                        aria-label={`Sửa ${acc.label}`}
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </Button>
+                      {confirmDeleteId === acc.id ? (
+                        <div className="flex items-center gap-1">
+                          <Button
+                            variant="danger"
+                            size="sm"
+                            disabled={busyKey !== null || isBusy}
+                            onClick={() => void handleDelete(acc.id)}
+                          >
+                            Xoá luôn
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            disabled={busyKey !== null}
+                            onClick={() => setConfirmDeleteId(null)}
+                          >
+                            Huỷ
+                          </Button>
+                        </div>
+                      ) : (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          disabled={busyKey !== null}
+                          onClick={() => setConfirmDeleteId(acc.id)}
+                          title="Xoá tài khoản"
+                          aria-label={`Xoá ${acc.label}`}
+                        >
+                          <Trash2 className="w-3.5 h-3.5 text-rose-300" />
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+
+                  {testRes && (
+                    <div
+                      className={
+                        testRes.ok ? "text-[11px] text-emerald-400" : "text-[11px] text-rose-300"
+                      }
+                    >
+                      {testRes.text}
+                    </div>
+                  )}
+
+                  <MuseQuotaBox
+                    quota={quotaById[acc.id] ?? acc.quota ?? null}
+                    loading={Boolean(quotaLoadingById[acc.id])}
+                    error={quotaErrorById[acc.id] ?? acc.quotaError ?? null}
+                    authConfigured={acc.authConfigured}
+                    onRefresh={() => void loadAccountQuota(acc.id, true)}
+                    label={accounts.length > 1 ? acc.label : undefined}
+                  />
+                </div>
+              );
+            })}
           </div>
         )}
       </section>
 
-      {/* Section 2: Remote MCP Connector */}
+      {/* Section 2: Shared Remote MCP Connector */}
       <section className="space-y-3 rounded-xl border border-white/[0.08] bg-agy-surface p-3">
-        <div className="text-xs font-semibold text-zinc-100">
-          2. Remote MCP Connector (<code className="font-mono text-coastal-300">k-studio</code>)
+        <div>
+          <div className="text-xs font-semibold text-zinc-100">
+            2. Remote MCP Connector dùng chung (<code className="font-mono text-coastal-300">k-studio</code>)
+          </div>
+          <p className="text-[10.5px] text-zinc-500">
+            Tất cả tài khoản Muse dùng chung 1 Bearer token. Cách ly từng lượt bằng{" "}
+            <code className="font-mono text-zinc-400">leaseToken</code> ngẫu nhiên (lưu dạng SHA-256).
+          </p>
         </div>
 
         <div className="space-y-1">
@@ -708,7 +1213,11 @@ export function MuseSettingsCard({
               size="sm"
               onClick={() => void copyText("url", endpointUrl, "Endpoint URL")}
             >
-              {copiedKey === "url" ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+              {copiedKey === "url" ? (
+                <Check className="w-3.5 h-3.5 text-emerald-400" />
+              ) : (
+                <Copy className="w-3.5 h-3.5" />
+              )}
               Copy URL
             </Button>
           </div>
@@ -719,33 +1228,45 @@ export function MuseSettingsCard({
 
         <div className="space-y-1">
           <div className="flex items-center justify-between gap-2 flex-wrap">
-            <label className="text-[11px] font-medium text-zinc-300">Bearer Token (nhập vào Secure Vault)</label>
+            <label className="text-[11px] font-medium text-zinc-300">
+              Bearer Token (nhập vào Secure Vault của từng tài khoản Muse)
+            </label>
             <div className="flex items-center gap-1">
               <Button
                 variant="ghost"
                 size="sm"
-                disabled={busyAction !== null || loading}
+                disabled={busyKey !== null || loading}
                 onClick={() => void handleRevealOrCopy(false)}
               >
-                {revealedToken ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                {revealedToken ? (
+                  <EyeOff className="w-3.5 h-3.5" />
+                ) : (
+                  <Eye className="w-3.5 h-3.5" />
+                )}
                 {revealedToken ? "Ẩn" : "Hiện"}
               </Button>
               <Button
                 variant="ghost"
                 size="sm"
-                disabled={busyAction !== null || loading}
+                disabled={busyKey !== null || loading}
                 onClick={() => void handleRevealOrCopy(true)}
               >
-                {copiedKey === "token" ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                {copiedKey === "token" ? (
+                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5" />
+                )}
                 Copy
               </Button>
               <Button
                 variant="danger"
                 size="sm"
-                disabled={busyAction !== null || loading}
+                disabled={busyKey !== null || loading}
                 onClick={() => void handleRotateToken()}
               >
-                <RefreshCw className={busyAction === "rotate" ? "w-3.5 h-3.5 animate-spin" : "w-3.5 h-3.5"} />
+                <RefreshCw
+                  className={busyKey === "rotate" ? "w-3.5 h-3.5 animate-spin" : "w-3.5 h-3.5"}
+                />
                 Xoay
               </Button>
             </div>
@@ -757,13 +1278,19 @@ export function MuseSettingsCard({
 
         <div className="space-y-1">
           <div className="flex items-center justify-between">
-            <label className="text-[11px] font-medium text-zinc-300">Prompt tạo Custom Connector (không chứa token)</label>
+            <label className="text-[11px] font-medium text-zinc-300">
+              Prompt tạo Custom Connector (không chứa token)
+            </label>
             <Button
               variant="coastal"
               size="sm"
               onClick={() => void copyText("prompt", setupPrompt, "prompt setup")}
             >
-              {copiedKey === "prompt" ? <Check className="w-3.5 h-3.5 text-emerald-300" /> : <Copy className="w-3.5 h-3.5" />}
+              {copiedKey === "prompt" ? (
+                <Check className="w-3.5 h-3.5 text-emerald-300" />
+              ) : (
+                <Copy className="w-3.5 h-3.5" />
+              )}
               Copy Prompt
             </Button>
           </div>
@@ -773,55 +1300,75 @@ export function MuseSettingsCard({
         </div>
       </section>
 
-      {/* Section 3: Lease Status */}
+      {/* Section 3: Active Leases */}
       <div className="space-y-2 rounded-xl border border-white/[0.08] bg-agy-surface p-3">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
           <div className="flex items-center gap-2">
-            <span className="text-xs font-medium text-zinc-200">Session Lease</span>
+            <span className="text-xs font-medium text-zinc-200">Session Leases</span>
             <span
               className={
-                status?.lease.active
+                leases.length > 0
                   ? "rounded-full bg-emerald-400 px-2 py-0.5 text-[10px] font-semibold text-zinc-950"
                   : "rounded-full bg-zinc-700 px-2 py-0.5 text-[10px] font-semibold text-zinc-100"
               }
             >
-              {status?.lease.active ? "Đang mở" : "Đang khoá"}
+              {leases.length > 0 ? `${leases.length} đang mở` : "Đang khoá"}
             </span>
           </div>
-          {status?.lease.active && (
+          {leases.length > 1 && (
             <Button
               variant="danger"
               size="sm"
-              disabled={busyAction !== null}
-              onClick={() => void handleRevokeLease()}
+              disabled={busyKey !== null}
+              onClick={() => void handleRevokeLease({ all: true }, "revoke:all")}
             >
               <ShieldAlert className="w-3.5 h-3.5" />
-              Thu hồi Lease ngay
+              Thu hồi tất cả
             </Button>
           )}
         </div>
-        {status?.lease.active ? (
-          <div className="space-y-0.5 text-[11px] text-zinc-400">
-            <div>
-              Project:{" "}
-              <span className="font-mono text-zinc-200">
-                {status.lease.projectName || status.lease.projectPath}
-              </span>
-              {" · "}
-              {status.lease.writable ? "Cho phép sửa (cần duyệt)" : "Chỉ đọc"}
-            </div>
-            {status.lease.expiresAt && (
-              <div>
-                Hết hạn:{" "}
-                <span className="font-mono text-zinc-300">
-                  {new Date(status.lease.expiresAt).toLocaleTimeString()}
-                </span>
+        {leases.length > 0 ? (
+          <div className="space-y-2">
+            {leases.map((lease) => (
+              <div
+                key={lease.turnId}
+                className="flex items-center justify-between gap-2 flex-wrap rounded-lg border border-white/[0.06] bg-agy-code/60 px-2.5 py-2 text-[11px]"
+              >
+                <div className="min-w-0 space-y-0.5 text-zinc-400">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="rounded-full bg-coastal-500 px-2 py-0.5 text-[9.5px] font-semibold text-white">
+                      {lease.accountLabel || lease.accountId}
+                    </span>
+                    <span className="font-mono text-zinc-200 truncate">
+                      {lease.projectName || lease.projectPath}
+                    </span>
+                    <span>· {lease.writable ? "Cho phép sửa" : "Chỉ đọc"}</span>
+                  </div>
+                  <div className="font-mono text-[10px] text-zinc-500">
+                    turn {lease.turnId.slice(0, 8)} · hết hạn{" "}
+                    {new Date(lease.expiresAt).toLocaleTimeString()}
+                    {lease.inFlightMcpCalls > 0 ? ` · ${lease.inFlightMcpCalls} call đang chạy` : ""}
+                  </div>
+                </div>
+                <Button
+                  variant="danger"
+                  size="sm"
+                  disabled={busyKey !== null}
+                  onClick={() =>
+                    void handleRevokeLease({ turnId: lease.turnId }, `revoke:${lease.turnId}`)
+                  }
+                >
+                  <ShieldAlert className="w-3.5 h-3.5" />
+                  Thu hồi
+                </Button>
               </div>
-            )}
+            ))}
           </div>
         ) : (
           <p className="text-[11px] text-zinc-500">
-            Khi không có lượt chat Muse chạy, mọi lệnh <code className="font-mono text-zinc-400">tools/call</code> đều bị khoá kèm xác thực <code className="font-mono text-zinc-400">leaseToken</code> riêng từng lượt.
+            Khi không có lượt chat Muse chạy, mọi lệnh{" "}
+            <code className="font-mono text-zinc-400">tools/call</code> đều bị khoá kèm xác thực{" "}
+            <code className="font-mono text-zinc-400">leaseToken</code> riêng từng lượt.
           </p>
         )}
       </div>
@@ -833,20 +1380,24 @@ export function MuseSetupModal({
   open,
   onClose,
   onNotify,
+  onStatusChange,
 }: {
   open: boolean;
   onClose: () => void;
   onNotify: NotifyFn;
+  onStatusChange?: (status: MuseStatusPayload) => void;
 }) {
   const [headerStatus, setHeaderStatus] = useState<MuseStatusPayload | null>(null);
+  const accCount = headerStatus?.accounts.length ?? 0;
+  const anyOnline = headerStatus?.accounts.some((a) => a.workerConnected) ?? false;
 
   return (
     <ModalShell
       open={open}
       onClose={onClose}
-      ariaLabel="Cấu hình Muse (Noise-XX WS + Remote MCP)"
+      ariaLabel="Cấu hình Muse (Multi-Account Noise-XX WS + Remote MCP)"
       mobileSize="fit"
-      panelClassName="sm:max-w-lg bg-agy-canvas border border-white/[0.10] shadow-2xl flex flex-col overflow-hidden"
+      panelClassName="sm:max-w-xl bg-agy-canvas border border-white/[0.10] shadow-2xl flex flex-col overflow-hidden"
     >
       <div className="flex items-center justify-between gap-2 border-b border-white/[0.06] px-4 py-3">
         <div className="flex items-center gap-2 min-w-0 flex-wrap">
@@ -854,21 +1405,21 @@ export function MuseSetupModal({
           <span className="text-sm font-semibold text-zinc-100">Muse</span>
           <span
             className={
-              headerStatus?.authConfigured
+              accCount > 0
                 ? "rounded-full bg-emerald-400 px-2 py-0.5 text-[10px] font-semibold text-zinc-950"
                 : "rounded-full bg-amber-400 px-2 py-0.5 text-[10px] font-semibold text-zinc-950"
             }
           >
-            {headerStatus?.authConfigured ? "Đã nạp Cookie" : "Chưa có Cookie"}
+            {accCount > 0 ? `${accCount} tài khoản` : "Chưa có tài khoản"}
           </span>
           <span
             className={
-              headerStatus?.workerConnected
+              anyOnline
                 ? "rounded-full bg-coastal-500 px-2 py-0.5 text-[10px] font-semibold text-white"
                 : "rounded-full bg-zinc-700 px-2 py-0.5 text-[10px] font-semibold text-zinc-100"
             }
           >
-            {headerStatus?.workerConnected ? "WS Online" : "WS Idle"}
+            {anyOnline ? "WS Online" : "WS Idle"}
           </span>
         </div>
         <Button size="icon-sm" onClick={onClose} aria-label="Đóng">
@@ -877,7 +1428,14 @@ export function MuseSetupModal({
       </div>
 
       <div className="max-h-[75vh] overflow-y-auto p-4">
-        <MuseSettingsCard active={open} onNotify={onNotify} onStatusChange={setHeaderStatus} />
+        <MuseSettingsCard
+          active={open}
+          onNotify={onNotify}
+          onStatusChange={(next) => {
+            setHeaderStatus(next);
+            onStatusChange?.(next);
+          }}
+        />
       </div>
     </ModalShell>
   );

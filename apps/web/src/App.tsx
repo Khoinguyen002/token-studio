@@ -11,6 +11,7 @@ import {
   type ClaudeCodeStatus,
   type CodexOpenAiStatus,
   type FleetHubInfo,
+  type MuseStatus,
   type OpenAiCompatQuota,
   type OpenAiCompatStatus,
   type ProjectRecord,
@@ -1536,6 +1537,19 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
     }
   }, [refreshCodexOpenAiStatus, refreshCodexOpenAiQuota]);
 
+  const [museStatus, setMuseStatus] = useState<MuseStatus | null>(null);
+  const refreshMuseStatus = useCallback(() => {
+    api
+      .museStatus()
+      .then((res) => setMuseStatus(res))
+      .catch(() => {
+        // leave prior status untouched
+      });
+  }, []);
+  useEffect(() => {
+    refreshMuseStatus();
+  }, [refreshMuseStatus]);
+
   const handleSelectWorkspace = useCallback(
     (nodeId: string) => {
       navigate(`/node/${encodeURIComponent(nodeId)}`);
@@ -1794,7 +1808,9 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
               ? (matchedClaudeProfile?.id ?? defaultClaudeProfileId)
               : resolved.adapterId === "codex"
                 ? (matchedOpenAiCompatProfile?.id ?? defaultOpenAiCompatProfileId)
-                : null;
+                : resolved.adapterId === "muse"
+                  ? (museStatus?.defaultAccountId ?? museStatus?.accountId ?? null)
+                  : null;
       return {
         adapterId: resolved.adapterId,
         accountId,
@@ -1813,6 +1829,8 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
       codexOpenAiStatus?.accountId,
       claudeCodeStatus,
       openAiCompatStatus,
+      museStatus?.defaultAccountId,
+      museStatus?.accountId,
     ],
   );
 
@@ -2173,6 +2191,8 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
         onRefreshOpenAiCompatQuota={(force, profileId) =>
           void refreshOpenAiCompatQuota(force ?? false, profileId)
         }
+        museStatus={museStatus}
+        onRefreshMuseStatus={refreshMuseStatus}
         nightDiscountActive={nightDiscountActive}
         runningMap={studio.runningMap}
         draft={activeDraft}
@@ -2216,7 +2236,11 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
             await studio.updateSession(activeSession.id, patch);
             return true;
           } catch (err) {
-            showToast(err instanceof Error ? err.message : "Failed to update session", "error");
+            const msg = err instanceof Error ? err.message : "Failed to update session";
+            if (msg.includes("MUSE_ACCOUNT_NOT_FOUND")) {
+              refreshMuseStatus();
+            }
+            showToast(msg, "error");
             return false;
           }
         }}
@@ -2605,7 +2629,10 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
             onOpenAiCompatStatusChange={applyOpenAiCompatStatus}
             nightDiscountActive={nightDiscountActive}
             onRefreshModels={() => refreshMeta(true)}
-            onClose={() => setSettingsOpen(false)}
+            onClose={() => {
+              setSettingsOpen(false);
+              refreshMuseStatus();
+            }}
             onToast={showToast}
             onExtensionsChanged={() => setExtensionsRevision((v) => v + 1)}
             onSaved={async () => {

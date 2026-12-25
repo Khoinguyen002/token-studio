@@ -1979,6 +1979,41 @@ export class StudioRepository {
     });
   }
 
+  /** Inspect effective target accounts for queued messages pointing at a given adapter. */
+  listQueuedTargetsForAdapter(adapterId: AdapterId): Array<{
+    sessionId: string;
+    accountId: string | null;
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT q.session_id AS session_id,
+                q.trigger AS trigger,
+                q.adapter_id AS q_adapter_id,
+                q.account_id AS q_account_id,
+                s.adapter_id AS s_adapter_id,
+                s.account_id AS s_account_id
+         FROM queued_messages q
+         JOIN sessions s ON s.id = q.session_id
+         WHERE ((q.trigger IS NULL OR q.trigger = 'user') AND s.adapter_id = ?)
+            OR (q.trigger IS NOT NULL AND q.trigger != 'user' AND q.adapter_id = ?)`,
+      )
+      .all(adapterId, adapterId) as unknown as Array<{
+      session_id: string;
+      trigger: string | null;
+      q_adapter_id: string;
+      q_account_id: string | null;
+      s_adapter_id: string;
+      s_account_id: string | null;
+    }>;
+    return rows.map((r) => {
+      const isUser = !r.trigger || r.trigger === "user";
+      return {
+        sessionId: String(r.session_id),
+        accountId: isUser ? r.s_account_id : r.q_account_id,
+      };
+    });
+  }
+
   // ---- Background Tasks ----
 
   insertBackgroundTask(input: {
