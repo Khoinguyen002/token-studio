@@ -1281,8 +1281,8 @@ export function ProviderModelsPickerSection({
     <div className="space-y-2.5">
       <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
         <div className="flex items-center gap-2 min-w-0">
-          <Sparkles className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+          <Sparkles aria-hidden="true" className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+          <div className="text-[11px] font-medium text-zinc-400">
             Models hiển thị trong Chat
           </div>
           {isAnyDirty && (
@@ -1298,8 +1298,8 @@ export function ProviderModelsPickerSection({
           onClick={() => void handleSaveVisibleModels()}
           className="gap-1.5"
         >
-          {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
-          <span>{saving ? "Đang lưu..." : "Lưu danh sách model"}</span>
+          {saving ? <Loader2 aria-hidden="true" className="w-3.5 h-3.5 animate-spin" /> : <Save aria-hidden="true" className="w-3.5 h-3.5" />}
+          <span>{saving ? "Đang lưu…" : "Lưu danh sách model"}</span>
         </Button>
       </div>
 
@@ -1452,9 +1452,9 @@ export function ProviderModelsPickerSection({
                       )}
                     >
                       {settingDefault ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <Loader2 aria-hidden="true" className="w-3.5 h-3.5 animate-spin" />
                       ) : (
-                        <Star className="w-3.5 h-3.5" />
+                        <Star aria-hidden="true" className="w-3.5 h-3.5" />
                       )}
                     </button>
                   )}
@@ -1541,9 +1541,9 @@ export function ProviderModelsPickerSection({
                       )}
                     >
                       {settingDefault ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <Loader2 aria-hidden="true" className="w-3.5 h-3.5 animate-spin" />
                       ) : (
-                        <Star className="w-3.5 h-3.5" />
+                        <Star aria-hidden="true" className="w-3.5 h-3.5" />
                       )}
                     </button>
                   )}
@@ -1597,7 +1597,7 @@ export function ProviderModelsPickerSection({
               onClick={() => setActiveSelection(() => activeItems.map((m) => m.id))}
               className="gap-1"
             >
-              <ArrowRight className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
+              <ArrowRight aria-hidden="true" className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
               <span>All</span>
             </Button>
             <Button
@@ -1607,7 +1607,7 @@ export function ProviderModelsPickerSection({
               onClick={() => setActiveSelection(() => [])}
               className="gap-1"
             >
-              <Trash2 className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
+              <Trash2 aria-hidden="true" className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
               <span>Clear</span>
             </Button>
             <Button
@@ -1619,6 +1619,7 @@ export function ProviderModelsPickerSection({
               aria-label="Đồng bộ danh sách model"
             >
               <RefreshCw
+                aria-hidden="true"
                 className={cn(
                   "w-3.5 h-3.5 sm:w-3 sm:h-3",
                   activeSyncLoading && "animate-spin",
@@ -1659,21 +1660,24 @@ export function ProviderModelsPickerSection({
             )}
           >
             <div className="px-2.5 py-2 border-b border-white/[0.06] flex items-center justify-between gap-2">
-              <span className="text-[11px] font-semibold text-zinc-300">
+              <span className="tabular-nums text-[11px] font-semibold text-zinc-300">
                 All ({availableModels.length})
               </span>
               <div className="relative flex-1 max-w-44">
-                <Search className="w-3 h-3 text-zinc-500 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <Search aria-hidden="true" className="w-3 h-3 text-zinc-500 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
+                  spellCheck={false}
+                  autoComplete="off"
+                  aria-label="Lọc model"
                   value={leftSearch}
                   onChange={(e) => setLeftSearch(e.target.value)}
-                  placeholder="Filter..."
-                  className="w-full bg-agy-surface border border-white/[0.08] rounded-lg pl-6 pr-2 py-1.5 sm:py-0.5 text-[11px] text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-amber-400/50"
+                  placeholder="Filter…"
+                  className="w-full bg-agy-surface border border-white/[0.08] rounded-lg pl-6 pr-2 py-1.5 sm:py-0.5 text-[11px] text-zinc-200 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50"
                 />
               </div>
             </div>
 
-            <div className="p-1.5 space-y-1 h-80 overflow-y-auto">
+            <div className="p-1.5 space-y-1 h-80 overflow-y-auto overscroll-contain">
               {activeItems.length === 0 ? (
                 <div className="h-full flex items-center justify-center text-[11px] text-zinc-500 px-3 text-center">
                   Chưa có model nào cho provider này — kiểm tra cấu hình/đăng nhập ở mục phía trên rồi bấm Sync.
@@ -1699,16 +1703,16 @@ export function ProviderModelsPickerSection({
                     onDoubleClick={() => addModelAt(m.id)}
                     title={m.pricingShort ? `${m.id} · ${m.pricingShort} /1M` : m.id}
                     className={cn(
-                      "group flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg border border-white/[0.06] bg-agy-surface/75 hover:bg-agy-elevated hover:border-white/[0.12] text-xs cursor-grab active:cursor-grabbing select-none",
+                      "group flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg border border-white/[0.06] bg-agy-surface/75 hover:bg-agy-elevated hover:border-white/[0.12] text-xs cursor-grab active:cursor-grabbing select-none transition-opacity duration-150",
                       draggingId === m.id && "opacity-45",
                     )}
                   >
                     <div className="flex items-start gap-1.5 min-w-0 flex-1">
-                      <GripVertical className="w-3.5 h-3.5 text-zinc-600 group-hover:text-zinc-400 shrink-0 mt-0.5" />
+                      <GripVertical aria-hidden="true" className="w-3.5 h-3.5 text-zinc-500 group-hover:text-zinc-400 shrink-0 mt-0.5" />
                       <div className="min-w-0 flex-1">
                         <div className="truncate text-zinc-200 font-medium">{m.label}</div>
                         {m.pricingShort && (
-                          <div className="truncate text-[10px] font-mono text-zinc-400">
+                          <div className="tabular-nums truncate text-[10px] font-mono text-zinc-400">
                             {m.pricingShort}
                           </div>
                         )}
@@ -1717,13 +1721,14 @@ export function ProviderModelsPickerSection({
                     <div className="flex items-center gap-1 shrink-0">
                       {renderRowBadges(m)}
                       <Button
+                        aria-label={`Thêm ${m.label} vào danh sách đã chọn`}
                         variant="bare"
                         size="icon-2xs"
                         onClick={() => addModelAt(m.id)}
                         title="Add to Selected"
                         className="text-zinc-400 hover:bg-amber-500/20 hover:text-amber-300"
                       >
-                        <Plus className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                        <Plus aria-hidden="true" className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
                       </Button>
                     </div>
                   </div>
@@ -1767,13 +1772,13 @@ export function ProviderModelsPickerSection({
             )}
           >
             <div className="px-2.5 py-2 border-b border-white/[0.06] flex items-center justify-between gap-2">
-              <span className="text-[11px] font-semibold text-amber-300">
+              <span className="tabular-nums text-[11px] font-semibold text-amber-300">
                 Selected ({selectedModels.length})
               </span>
               <span className="text-[10px] text-zinc-500">Thứ tự dropdown chat</span>
             </div>
 
-            <div className="p-1.5 space-y-1 h-80 overflow-y-auto">
+            <div className="p-1.5 space-y-1 h-80 overflow-y-auto overscroll-contain">
               {selectedModels.length === 0 ? (
                 <div className="h-full flex items-center justify-center text-[11px] text-zinc-500 px-3 text-center border border-dashed border-white/[0.08] rounded-lg">
                   Kéo model từ cột All bên trái thả vào đây
@@ -1833,21 +1838,21 @@ export function ProviderModelsPickerSection({
                       onDragEnd={clearDragState}
                       title={m.pricingShort ? `${m.id} · ${m.pricingShort} /1M` : m.id}
                       className={cn(
-                        "group flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg border border-amber-400/25 bg-agy-surface hover:border-amber-400/45 text-xs cursor-grab active:cursor-grabbing select-none",
+                        "group flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg border border-amber-400/25 bg-agy-surface hover:border-amber-400/45 text-xs cursor-grab active:cursor-grabbing select-none transition-opacity duration-150",
                         draggingId === m.id && "opacity-45",
                         showBefore && "border-t-2 border-t-amber-400",
                         showAfter && "border-b-2 border-b-amber-400",
                       )}
                     >
                       <div className="flex items-start gap-1.5 min-w-0 flex-1">
-                        <GripVertical className="w-3.5 h-3.5 text-zinc-500 group-hover:text-amber-300 shrink-0 mt-0.5" />
-                        <span className="text-[10px] font-mono text-zinc-500 w-4 text-right shrink-0 mt-0.5">
+                        <GripVertical aria-hidden="true" className="w-3.5 h-3.5 text-zinc-500 group-hover:text-amber-300 shrink-0 mt-0.5" />
+                        <span className="tabular-nums text-[10px] font-mono text-zinc-500 w-4 text-right shrink-0 mt-0.5">
                           {idx + 1}.
                         </span>
                         <div className="min-w-0 flex-1">
                           <div className="truncate text-zinc-100 font-medium">{m.label}</div>
                           {m.pricingShort && (
-                            <div className="truncate text-[10px] font-mono text-zinc-400">
+                            <div className="tabular-nums truncate text-[10px] font-mono text-zinc-400">
                               {m.pricingShort}
                             </div>
                           )}
@@ -1857,7 +1862,7 @@ export function ProviderModelsPickerSection({
                                 title={`OpenRouter provider pin: ${openRouterPinSummary}`}
                                 className="inline-flex items-center gap-1 px-1.5 py-px rounded-full bg-coastal-500 text-white font-mono text-[10px] font-medium max-w-full truncate"
                               >
-                                <Pin className="w-2.5 h-2.5 shrink-0" />
+                                <Pin aria-hidden="true" className="w-2.5 h-2.5 shrink-0" />
                                 <span className="truncate">{openRouterPinSummary}</span>
                               </span>
                             </div>
@@ -1895,7 +1900,7 @@ export function ProviderModelsPickerSection({
                                 : "bg-agy-code/70 border-white/[0.09] text-zinc-300 hover:border-agy-accent/45 hover:text-agy-accent",
                             )}
                           >
-                            <Pin className="w-2.5 h-2.5" />
+                            <Pin aria-hidden="true" className="w-2.5 h-2.5" />
                             <span>{openRouterPinSummary ? "Pinned" : "Pin"}</span>
                           </button>
                         )}
@@ -1926,11 +1931,12 @@ export function ProviderModelsPickerSection({
                                 </option>
                               ))}
                             </select>
-                            <ChevronDown className="w-3 h-3 pointer-events-none absolute right-1.5 top-1/2 -translate-y-1/2 opacity-70" />
+                            <ChevronDown aria-hidden="true" className="w-3 h-3 pointer-events-none absolute right-1.5 top-1/2 -translate-y-1/2 opacity-70" />
                           </div>
                         )}
                         {renderRowBadges(m)}
                         <Button
+                          aria-label={`Di chuyển ${m.label} lên`}
                           variant="bare"
                           size="icon-2xs"
                           disabled={idx === 0}
@@ -1938,9 +1944,10 @@ export function ProviderModelsPickerSection({
                           title="Move up"
                           className="text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100"
                         >
-                          <ArrowUp className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
+                          <ArrowUp aria-hidden="true" className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
                         </Button>
                         <Button
+                          aria-label={`Di chuyển ${m.label} xuống`}
                           variant="bare"
                           size="icon-2xs"
                           disabled={idx === selectedModels.length - 1}
@@ -1948,16 +1955,17 @@ export function ProviderModelsPickerSection({
                           title="Move down"
                           className="text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100"
                         >
-                          <ArrowDown className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
+                          <ArrowDown aria-hidden="true" className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
                         </Button>
                         <Button
+                          aria-label={`Bỏ ${m.label} khỏi danh sách đã chọn`}
                           variant="bare"
                           size="icon-2xs"
                           onClick={() => removeModel(m.id)}
                           title="Remove from Selected"
                           className="text-zinc-400 hover:bg-rose-500/15 hover:text-rose-300"
                         >
-                          <X className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
+                          <X aria-hidden="true" className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
                         </Button>
                       </div>
                     </div>

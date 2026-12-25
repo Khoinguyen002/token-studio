@@ -39,7 +39,8 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useId, useEffect, useMemo, useRef, useState } from "react";
+import { InlineConfirm } from "./ui/InlineConfirm";
 import { api } from "../lib/api";
 import {
   detectClientClaudeProviderId,
@@ -238,7 +239,7 @@ function QuotaBanner({ quota, compact = false }: { quota: ClaudeCodeQuota; compa
       {pct !== null && (
         <div className="h-1 w-full rounded-full bg-white/[0.07] overflow-hidden">
           <div
-            className={cn("h-full rounded-full transition-all duration-300", barTone)}
+            className={cn("h-full rounded-full transition-[width,background-color] duration-300 ease-out", barTone)}
             style={{ width: `${pct}%` }}
           />
         </div>
@@ -308,6 +309,9 @@ function ClaudeProfileEditor({
   onClose,
   onToast,
 }: ClaudeProfileEditorProps) {
+  const formId = useId();
+  const [confirmClearToken, setConfirmClearToken] = useState(false);
+  const clearTokenTrigger = useRef<HTMLButtonElement>(null);
   const initialPreset = useMemo(
     () => pickInitialCreatePreset(presets, existingIds, existingProviderIds),
     // Computed once per keyed editor mount
@@ -437,6 +441,7 @@ function ClaudeProfileEditor({
     if (prevOrigin && (!nextOrigin || prevOrigin !== nextOrigin)) {
       setAuthTokenInput("");
     }
+    setConfirmClearToken(false);
     const switchingProvider = preset.id !== providerId;
     setDirty(true);
     setTestResult(null);
@@ -927,7 +932,7 @@ function ClaudeProfileEditor({
       : isOriginChanged
         ? `Bắt buộc nhập Auth Token mới (${activePreset?.tokenPlaceholder || "sk-..."})`
         : profile?.authTokenConfigured
-          ? "Để trống để giữ nguyên token hiện tại, hoặc dán token mới..."
+          ? "Để trống để giữ nguyên token hiện tại, hoặc dán token mới…"
           : activePreset?.tokenPlaceholder || "sk-...";
 
   return (
@@ -935,7 +940,7 @@ function ClaudeProfileEditor({
       {/* Editor Title Bar */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
-          <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+          <span className="text-[11px] font-medium text-zinc-400">
             {mode === "create" ? "Thêm profile mới" : `Chỉnh sửa: ${profile?.label ?? ""}`}
           </span>
           <span
@@ -961,9 +966,9 @@ function ClaudeProfileEditor({
             <button
               type="button"
               onClick={onStartCreate}
-              className="inline-flex items-center gap-1 text-[11px] text-coastal-300 hover:text-coastal-200 transition-colors"
+              className="inline-flex items-center gap-1 text-[11px] text-coastal-300 hover:text-coastal-200 active:scale-[0.97] transition-[color,background-color,border-color,transform]"
             >
-              <Plus className="w-3 h-3" />
+              <Plus aria-hidden="true" className="w-3 h-3" />
               <span>Thêm platform khác</span>
             </button>
           )}
@@ -971,9 +976,9 @@ function ClaudeProfileEditor({
             <button
               type="button"
               onClick={onClose}
-              className="inline-flex items-center gap-1 text-[11px] text-zinc-400 hover:text-zinc-200 transition-colors"
+              className="inline-flex items-center gap-1 text-[11px] text-zinc-400 hover:text-zinc-200 active:scale-[0.97] transition-[color,background-color,border-color,transform]"
             >
-              <X className="w-3 h-3" />
+              <X aria-hidden="true" className="w-3 h-3" />
               <span>{mode === "create" ? "Huỷ" : "Đóng"}</span>
             </button>
           )}
@@ -994,12 +999,13 @@ function ClaudeProfileEditor({
               .join(" · ");
             return (
               <button
+                aria-pressed={active}
                 key={preset.id}
                 type="button"
                 title={tooltip}
                 onClick={() => applyPreset(preset)}
                 className={cn(
-                  "px-2.5 py-0.5 rounded-full transition-colors",
+                  "px-2.5 py-0.5 rounded-full active:scale-[0.97] transition-[color,background-color,border-color,transform]",
                   active
                     ? cn("font-semibold", getClaudeProviderSolidBadgeStyle(preset.id))
                     : "border bg-white/[0.04] hover:bg-white/[0.08] border-white/[0.08] text-zinc-300",
@@ -1015,11 +1021,11 @@ function ClaudeProfileEditor({
       {/* Label (+ Optional Custom ID in create mode) */}
       <div className={cn("grid grid-cols-1 gap-2.5", mode === "create" && "sm:grid-cols-3")}>
         <div className={cn("space-y-1", mode === "create" && "sm:col-span-2")}>
-          <label htmlFor="claude-profile-label" className="text-[11px] font-medium text-zinc-300">
+          <label htmlFor={`${formId}-profile-label`} className="text-[11px] font-medium text-zinc-300">
             Tên Profile
           </label>
           <input
-            id="claude-profile-label"
+            id={`${formId}-profile-label`}
             type="text"
             value={label}
             onChange={(e) => {
@@ -1027,23 +1033,25 @@ function ClaudeProfileEditor({
               setLabelManuallyEdited(true);
               setDirty(true);
             }}
-            placeholder="vd: OpenRouter, Alibaba Token Plan, Stali, Anthropic Official..."
-            className="w-full bg-agy-code border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
+            placeholder="vd: OpenRouter, Alibaba Token Plan, Stali, Anthropic Official…"
+            className="w-full bg-agy-code border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50"
           />
         </div>
 
         {mode === "create" && (
           <div className="space-y-1">
-            <label htmlFor="claude-profile-id" className="text-[11px] font-medium text-zinc-300">
+            <label htmlFor={`${formId}-profile-id`} className="text-[11px] font-medium text-zinc-300">
               Profile ID (tuỳ chọn)
             </label>
             <input
-              id="claude-profile-id"
+              spellCheck={false}
+              autoComplete="off"
+              id={`${formId}-profile-id`}
               type="text"
               value={customId}
               onChange={(e) => setCustomId(e.target.value)}
               placeholder={`tự tạo slug (${providerId})`}
-              className="w-full bg-agy-code border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
+              className="w-full bg-agy-code border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50"
             />
           </div>
         )}
@@ -1057,7 +1065,7 @@ function ClaudeProfileEditor({
               <button
                 type="button"
                 onClick={() => setAdvancedEndpointOpen(false)}
-                className="text-[10.5px] text-zinc-400 hover:text-zinc-200 underline underline-offset-2"
+                className="active:scale-[0.97] transition-[color,background-color,border-color,transform] text-[10.5px] text-zinc-400 hover:text-zinc-200 underline underline-offset-2"
               >
                 Thu gọn URL / Header
               </button>
@@ -1066,7 +1074,7 @@ function ClaudeProfileEditor({
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
             <div className="sm:col-span-2 space-y-1">
               <div className="flex items-center justify-between gap-2">
-                <label htmlFor="claude-base-url" className="text-[11px] font-medium text-zinc-300">
+                <label htmlFor={`${formId}-base-url`} className="text-[11px] font-medium text-zinc-300">
                   Base URL
                 </label>
                 <span className="text-[10px] text-zinc-500">
@@ -1074,8 +1082,10 @@ function ClaudeProfileEditor({
                 </span>
               </div>
               <input
-                id="claude-base-url"
-                type="text"
+                inputMode="url"
+                spellCheck={false}
+                id={`${formId}-base-url`}
+                type="url"
                 value={baseUrl}
                 onChange={(e) => {
                   const nextUrl = e.target.value;
@@ -1099,24 +1109,24 @@ function ClaudeProfileEditor({
                 }}
                 placeholder="https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic hoặc https://openrouter.ai/api"
                 autoComplete="off"
-                className="w-full bg-agy-code border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
+                className="w-full bg-agy-code border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50"
               />
             </div>
 
             <div className="space-y-1">
-              <label htmlFor="claude-auth-mode" className="text-[11px] font-medium text-zinc-300">
+              <label htmlFor={`${formId}-auth-mode`} className="text-[11px] font-medium text-zinc-300">
                 Auth Header
               </label>
               <div className="relative">
                 <select
-                  id="claude-auth-mode"
+                  id={`${formId}-auth-mode`}
                   value={authMode}
                   onChange={(e) => {
                     setAuthMode(e.target.value as ClaudeCodeAuthMode);
                     setDirty(true);
                     setTestResult(null);
                   }}
-                  className="w-full appearance-none bg-agy-code border border-white/[0.09] rounded-xl pl-2.5 pr-8 py-2 sm:py-1.5 text-xs font-mono text-zinc-100 cursor-pointer focus:outline-none focus:border-amber-400/50 [color-scheme:dark]"
+                  className="w-full appearance-none bg-agy-code border border-white/[0.09] rounded-xl pl-2.5 pr-8 py-2 sm:py-1.5 text-xs font-mono text-zinc-100 cursor-pointer focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50 [color-scheme:dark]"
                 >
                   <option value="auto" className="bg-agy-surface">
                     Auto (Host-based)
@@ -1128,7 +1138,7 @@ function ClaudeProfileEditor({
                     x-api-key (API_KEY)
                   </option>
                 </select>
-                <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400" />
+                <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400" />
               </div>
             </div>
           </div>
@@ -1138,13 +1148,13 @@ function ClaudeProfileEditor({
           <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 min-w-0 font-mono text-zinc-300">
             <span className="text-zinc-500 font-sans">Endpoint:</span>
             <span className="truncate">{baseUrl || activePreset?.defaultBaseUrl || "—"}</span>
-            <span className="text-zinc-600">·</span>
+            <span aria-hidden="true" className="text-zinc-500">·</span>
             <span className="text-zinc-400">{formatAuthModeLabel(authMode)}</span>
           </div>
           <button
             type="button"
             onClick={() => setAdvancedEndpointOpen(true)}
-            className="text-[10.5px] text-zinc-400 hover:text-zinc-200 underline underline-offset-2 shrink-0"
+            className="active:scale-[0.97] transition-[color,background-color,border-color,transform] text-[10.5px] text-zinc-400 hover:text-zinc-200 underline underline-offset-2 shrink-0"
           >
             Tuỳ chỉnh URL / Header
           </button>
@@ -1153,7 +1163,7 @@ function ClaudeProfileEditor({
 
       {isOriginChanged && (
         <div className="px-3 py-2 rounded-lg bg-amber-500/10 border border-amber-400/30 text-[11px] text-amber-200 flex items-start gap-2 leading-snug">
-          <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-300" />
+          <AlertTriangle aria-hidden="true" className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-300" />
           <span>
             Đổi sang gateway/origin mới (<code className="font-mono">{currentOrigin || baseUrl}</code>):
             cần nhập Auth Token mới cho endpoint này (token cũ không được gửi sang host mới). Khi lưu,
@@ -1165,7 +1175,7 @@ function ClaudeProfileEditor({
       {/* Auth Token */}
       <div className="space-y-1">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <label htmlFor="claude-auth-token" className="text-[11px] font-medium text-zinc-300">
+          <label htmlFor={`${formId}-auth-token`} className="text-[11px] font-medium text-zinc-300">
             Auth Token
           </label>
           <div className="flex items-center gap-2 text-[10.5px]">
@@ -1177,10 +1187,11 @@ function ClaudeProfileEditor({
             )}
             {mode === "edit" && profile?.authTokenSource === "config" && (
               <button
+                ref={clearTokenTrigger}
                 type="button"
                 disabled={busy !== null}
-                onClick={() => void handleClearToken()}
-                className="text-rose-300 hover:text-rose-200 underline underline-offset-2 disabled:opacity-50"
+                onClick={() => setConfirmClearToken(true)}
+                className="active:scale-[0.97] transition-[color,background-color,border-color,transform] text-rose-300 hover:text-rose-200 underline underline-offset-2 disabled:opacity-50"
               >
                 Xoá token
               </button>
@@ -1188,10 +1199,28 @@ function ClaudeProfileEditor({
           </div>
         </div>
 
+        {confirmClearToken && mode === "edit" && profile?.authTokenSource === "config" && (
+          <InlineConfirm
+            message={`Xoá token đã lưu của “${profile.label}”?`}
+            confirmLabel="Xoá token"
+            danger
+            busy={busy !== null}
+            onCancel={() => {
+              setConfirmClearToken(false);
+              clearTokenTrigger.current?.focus();
+            }}
+            onConfirm={() => {
+              setConfirmClearToken(false);
+              void handleClearToken();
+            }}
+          />
+        )}
+
         <div className="relative flex items-center">
           <input
+            spellCheck={false}
             ref={tokenInputRef}
-            id="claude-auth-token"
+            id={`${formId}-auth-token`}
             type={showToken ? "text" : "password"}
             value={authTokenInput}
             onChange={(e) => {
@@ -1201,15 +1230,15 @@ function ClaudeProfileEditor({
             }}
             placeholder={tokenPlaceholder}
             autoComplete="new-password"
-            className="w-full bg-agy-code border border-white/[0.09] rounded-xl pl-3 pr-9 py-2 sm:py-1.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
+            className="w-full bg-agy-code border border-white/[0.09] rounded-xl pl-3 pr-9 py-2 sm:py-1.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50"
           />
           <button
             type="button"
             onClick={() => setShowToken((v) => !v)}
             aria-label={showToken ? "Ẩn token" : "Hiện token"}
-            className="absolute right-2.5 text-zinc-400 hover:text-zinc-200"
+            className="active:scale-[0.97] transition-[color,background-color,border-color,transform] absolute right-2.5 text-zinc-400 hover:text-zinc-200"
           >
-            {showToken ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+            {showToken ? <EyeOff aria-hidden="true" className="w-3.5 h-3.5" /> : <Eye aria-hidden="true" className="w-3.5 h-3.5" />}
           </button>
         </div>
 
@@ -1237,9 +1266,9 @@ function ClaudeProfileEditor({
             className="gap-1.5"
           >
             {busy === "test" ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              <Loader2 aria-hidden="true" className="w-3.5 h-3.5 animate-spin" />
             ) : (
-              <Sparkles className="w-3.5 h-3.5" />
+              <Sparkles aria-hidden="true" className="w-3.5 h-3.5" />
             )}
             <span>Kiểm tra kết nối</span>
           </Button>
@@ -1253,9 +1282,9 @@ function ClaudeProfileEditor({
               className="gap-1.5"
             >
               {busy === "fetch" ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                <Loader2 aria-hidden="true" className="w-3.5 h-3.5 animate-spin" />
               ) : (
-                <RefreshCw className="w-3.5 h-3.5" />
+                <RefreshCw aria-hidden="true" className="w-3.5 h-3.5" />
               )}
               <span>Đồng bộ model từ API</span>
             </Button>
@@ -1270,9 +1299,9 @@ function ClaudeProfileEditor({
           className="gap-1.5"
         >
           {busy === "save" ? (
-            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            <Loader2 aria-hidden="true" className="w-3.5 h-3.5 animate-spin" />
           ) : (
-            <Save className="w-3.5 h-3.5" />
+            <Save aria-hidden="true" className="w-3.5 h-3.5" />
           )}
           <span>{mode === "create" ? "Tạo Profile" : "Lưu Profile"}</span>
         </Button>
@@ -1313,6 +1342,7 @@ function ClaudeProfileEditor({
         >
           <div className="flex items-center gap-1.5 min-w-0">
             <ChevronRight
+              aria-hidden="true"
               className={cn(
                 "w-3.5 h-3.5 text-zinc-400 transition-transform duration-150 shrink-0",
                 modelsExpanded && "rotate-90",
@@ -1340,9 +1370,9 @@ function ClaudeProfileEditor({
                   type="button"
                   disabled={busy !== null}
                   onClick={() => void handleFetchModels()}
-                  className="inline-flex items-center gap-1 text-[10.5px] text-coastal-300 hover:text-coastal-200 transition-colors shrink-0 disabled:opacity-50"
+                  className="inline-flex items-center gap-1 text-[10.5px] text-coastal-300 hover:text-coastal-200 active:scale-[0.97] transition-[color,background-color,border-color,transform] shrink-0 disabled:opacity-50"
                 >
-                  <RefreshCw className={cn("w-3 h-3", busy === "fetch" && "animate-spin")} />
+                  <RefreshCw aria-hidden="true" className={cn("w-3 h-3", busy === "fetch" && "animate-spin")} />
                   <span>Đồng bộ lại từ API</span>
                 </button>
               )}
@@ -1350,18 +1380,21 @@ function ClaudeProfileEditor({
 
         {models.length > 8 && (
           <div className="relative flex items-center">
-            <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-2.5 pointer-events-none" />
+            <Search aria-hidden="true" className="w-3.5 h-3.5 text-zinc-500 absolute left-2.5 pointer-events-none" />
             <input
+              spellCheck={false}
+              autoComplete="off"
+              aria-label="Tìm model"
               type="text"
               value={modelFilter}
               onChange={(e) => setModelFilter(e.target.value)}
-              placeholder="Tìm model theo ID hoặc tên..."
-              className="w-full bg-agy-code border border-white/[0.08] rounded-lg pl-8 pr-3 py-1.5 sm:py-1 text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
+              placeholder="Tìm model theo ID hoặc tên…"
+              className="w-full bg-agy-code border border-white/[0.08] rounded-lg pl-8 pr-3 py-1.5 sm:py-1 text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50"
             />
           </div>
         )}
 
-        <div className="rounded-lg bg-agy-code/60 border border-white/[0.07] divide-y divide-white/[0.06] max-h-60 overflow-y-auto">
+        <div className="rounded-lg bg-agy-code/60 border border-white/[0.07] divide-y divide-white/[0.06] max-h-60 overflow-y-auto overscroll-contain">
           {filteredModels.length === 0 ? (
             <div className="px-3 py-4 text-center text-[11px] text-zinc-500">
               Không có model khớp bộ lọc.
@@ -1394,7 +1427,7 @@ function ClaudeProfileEditor({
                           title={`OpenRouter provider pin: ${pinSummary}`}
                           className="inline-flex items-center gap-1 px-1.5 py-px rounded-full bg-coastal-500 text-white font-mono text-[10px] font-medium"
                         >
-                          <Pin className="w-2.5 h-2.5" />
+                          <Pin aria-hidden="true" className="w-2.5 h-2.5" />
                           <span>{pinSummary}</span>
                         </span>
                       )}
@@ -1417,18 +1450,19 @@ function ClaudeProfileEditor({
                             : "Pin provider OpenRouter cho model này"
                         }
                         className={cn(
-                          "inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono border transition-colors",
+                          "inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono border active:scale-[0.97] transition-[color,background-color,border-color,transform]",
                           pinSummary
                             ? "bg-agy-secondary-surface border-agy-secondary/40 text-coastal-200 hover:bg-agy-secondary-deep/30"
                             : "bg-white/[0.03] border-white/[0.08] text-zinc-400 hover:text-zinc-200",
                         )}
                       >
-                        <Pin className="w-2.5 h-2.5" />
+                        <Pin aria-hidden="true" className="w-2.5 h-2.5" />
                         <span>{pinSummary ? "Pinned" : "Pin"}</span>
                       </button>
                     )}
 
                     <button
+                      aria-pressed={effortOn}
                       type="button"
                       disabled={isHardDisabledEffortModel(m.id, providerId)}
                       onClick={() => handleToggleModelEffort(m.id)}
@@ -1438,7 +1472,7 @@ function ClaudeProfileEditor({
                           : "Bật/tắt thanh chỉnh Effort (--effort)"
                       }
                       className={cn(
-                        "px-1.5 py-0.5 rounded text-[10px] font-mono border transition-colors",
+                        "px-1.5 py-0.5 rounded text-[10px] font-mono border active:scale-[0.97] transition-[color,background-color,border-color,transform]",
                         isHardDisabledEffortModel(m.id, providerId) && "opacity-50 cursor-not-allowed",
                         effortOn
                           ? "bg-coastal-900/80 border-coastal-400/25 text-coastal-200"
@@ -1449,6 +1483,7 @@ function ClaudeProfileEditor({
                     </button>
 
                     <button
+                      aria-pressed={isDefault}
                       type="button"
                       onClick={() => {
                         setDefaultModel(m.id);
@@ -1457,16 +1492,16 @@ function ClaudeProfileEditor({
                       }}
                       title={isDefault ? "Model mặc định của Profile" : "Đặt làm mặc định"}
                       className={cn(
-                        "inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] border transition-colors",
+                        "inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] border active:scale-[0.97] transition-[color,background-color,border-color,transform]",
                         isDefault
                           ? "bg-amber-950/60 border-amber-400/30 text-amber-200"
                           : "bg-white/[0.03] border-white/[0.08] text-zinc-400 hover:text-zinc-200",
                       )}
                     >
                       {isDefault ? (
-                        <Check className="w-2.5 h-2.5 text-amber-300" />
+                        <Check aria-hidden="true" className="w-2.5 h-2.5 text-amber-300" />
                       ) : (
-                        <Star className="w-2.5 h-2.5" />
+                        <Star aria-hidden="true" className="w-2.5 h-2.5" />
                       )}
                       <span>{isDefault ? "Mặc định" : "Chọn"}</span>
                     </button>
@@ -1477,9 +1512,9 @@ function ClaudeProfileEditor({
                       onClick={() => handleRemoveModel(m.id)}
                       title="Xoá model khỏi danh sách"
                       aria-label={`Xoá model ${m.id}`}
-                      className="p-1 rounded text-zinc-500 hover:text-rose-300 disabled:opacity-30"
+                      className="active:scale-[0.97] transition-[color,background-color,border-color,transform] p-1 rounded text-zinc-500 hover:text-rose-300 disabled:opacity-30"
                     >
-                      <Trash2 className="w-3 h-3" />
+                      <Trash2 aria-hidden="true" className="w-3 h-3" />
                     </button>
                   </div>
                 </div>
@@ -1491,6 +1526,9 @@ function ClaudeProfileEditor({
         {/* Add custom model row */}
         <div className="grid grid-cols-1 sm:grid-cols-12 gap-1.5 p-2 rounded-lg bg-agy-code/40 border border-white/[0.06] items-center">
           <input
+            spellCheck={false}
+            autoComplete="off"
+            aria-label="Model ID"
             type="text"
             value={newModelId}
             onChange={(e) => setNewModelId(e.target.value)}
@@ -1501,26 +1539,27 @@ function ClaudeProfileEditor({
               }
             }}
             placeholder="Model ID (vd: anthropic/claude-sonnet-4 hoặc claude-opus-4-6)"
-            className="sm:col-span-5 bg-agy-code border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-[11px] font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
+            className="sm:col-span-5 bg-agy-code border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-[11px] font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50"
           />
           <input
+            aria-label="Tên hiển thị model"
             type="text"
             value={newModelLabel}
             onChange={(e) => setNewModelLabel(e.target.value)}
             placeholder="Tên hiển thị (tuỳ chọn)"
-            className="sm:col-span-3 bg-agy-code border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
+            className="sm:col-span-3 bg-agy-code border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50"
           />
           <div className="relative sm:col-span-2">
             <select
               aria-label="Context window"
               value={newModelCtx}
               onChange={(e) => setNewModelCtx(e.target.value as "200k" | "1m")}
-              className="w-full appearance-none bg-agy-code border border-white/[0.09] rounded-lg pl-2 pr-7 py-1.5 text-[11px] font-mono text-zinc-100 cursor-pointer focus:outline-none focus:border-amber-400/50 [color-scheme:dark]"
+              className="w-full appearance-none bg-agy-code border border-white/[0.09] rounded-lg pl-2 pr-7 py-1.5 text-[11px] font-mono text-zinc-100 cursor-pointer focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50 [color-scheme:dark]"
             >
               <option value="200k" className="bg-agy-surface">200k</option>
               <option value="1m" className="bg-agy-surface">1M</option>
             </select>
-            <ChevronDown className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400" />
+            <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400" />
           </div>
           <div className="sm:col-span-2 flex items-center justify-between gap-2">
             <label className="inline-flex items-center gap-1 text-[10.5px] text-zinc-400 cursor-pointer select-none">
@@ -1538,7 +1577,7 @@ function ClaudeProfileEditor({
               onClick={handleAddCustomModel}
               className="gap-1 h-7 px-2.5 shrink-0"
             >
-              <Plus className="w-3 h-3" />
+              <Plus aria-hidden="true" className="w-3 h-3" />
               <span>Thêm</span>
             </Button>
           </div>
@@ -1592,6 +1631,10 @@ export function ClaudeCodeSettingsCard({
   });
   const [rowBusyId, setRowBusyId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  useEffect(() => {
+    setConfirmDeleteId(null);
+  }, [editingKey]);
 
   useEffect(() => {
     if (!status) return;
@@ -1730,7 +1773,7 @@ export function ClaudeCodeSettingsCard({
             }}
             className="h-7 px-2.5 gap-1 text-[11px]"
           >
-            <Plus className="w-3 h-3" />
+            <Plus aria-hidden="true" className="w-3 h-3" />
             <span>Thêm profile</span>
           </Button>
           <Button
@@ -1740,7 +1783,7 @@ export function ClaudeCodeSettingsCard({
             onClick={() => onRefresh?.(true)}
             className="h-7 px-2.5 gap-1.5 text-[11px]"
           >
-            <RefreshCw className={cn("w-3 h-3", loading && "animate-spin")} />
+            <RefreshCw aria-hidden="true" className={cn("w-3 h-3", loading && "animate-spin")} />
             <span>Kiểm tra</span>
           </Button>
         </div>
@@ -1760,7 +1803,7 @@ export function ClaudeCodeSettingsCard({
         {/* Multi-profile list */}
         {profiles.length > 0 && (
           <div className="space-y-2">
-            <div className="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-500">
+            <div className="text-[11px] font-medium text-zinc-400 tabular-nums">
               Profiles đã cấu hình ({profiles.length})
             </div>
             <div className="rounded-xl bg-agy-code/40 border border-white/[0.07] divide-y divide-white/[0.06]">
@@ -1778,13 +1821,14 @@ export function ClaudeCodeSettingsCard({
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <button
+                        aria-expanded={isEditing}
                         type="button"
                         onClick={() => {
                           setConfirmDeleteId(null);
                           setEditingKey((prev) => (prev === p.id ? null : p.id));
                         }}
                         title={`Bấm để chỉnh sửa ${p.label}`}
-                        className="flex flex-wrap items-center gap-1.5 min-w-0 text-left group"
+                        className="transition-colors flex flex-wrap items-center gap-1.5 min-w-0 text-left group"
                       >
                         <span
                           className={cn(
@@ -1841,6 +1885,7 @@ export function ClaudeCodeSettingsCard({
                             aria-label={`Làm mới ${p.label}`}
                           >
                             <RefreshCw
+                              aria-hidden="true"
                               className={cn(
                                 "w-3 h-3",
                                 (isBusyRow || quotaLoading) && "animate-spin",
@@ -1859,7 +1904,7 @@ export function ClaudeCodeSettingsCard({
                           title={`Chỉnh sửa ${p.label}`}
                           aria-label={`Chỉnh sửa ${p.label}`}
                         >
-                          <Pencil className="w-3 h-3" />
+                          <Pencil aria-hidden="true" className="w-3 h-3" />
                         </Button>
                         {isConfirmingDelete ? (
                           <div className="flex items-center gap-1">
@@ -1891,7 +1936,7 @@ export function ClaudeCodeSettingsCard({
                             title={`Xoá profile ${p.label}`}
                             aria-label={`Xoá profile ${p.label}`}
                           >
-                            <Trash2 className="w-3 h-3" />
+                            <Trash2 aria-hidden="true" className="w-3 h-3" />
                           </Button>
                         )}
                       </div>
@@ -1900,7 +1945,7 @@ export function ClaudeCodeSettingsCard({
                     <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[10.5px] font-mono text-zinc-500 pl-3">
                       <span className="text-zinc-400">{p.id}</span>
                       {p.baseUrl && <span>{formatHostBadge(p.baseUrl)}</span>}
-                      <span>{p.models.length} model</span>
+                      <span className="tabular-nums">{p.models.length} model</span>
                       {p.authTokenMasked && (
                         <span className="text-emerald-300/80">
                           {p.authTokenSource === "env" ? "env:" : ""}

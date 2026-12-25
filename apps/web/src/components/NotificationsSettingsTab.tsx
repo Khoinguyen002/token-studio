@@ -1,5 +1,6 @@
 import { Bell, BellOff, Monitor, ScrollText, Send, Smartphone } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { InlineConfirm } from "./ui/InlineConfirm";
 import { api } from "../lib/api";
 import {
   disableWebPush,
@@ -35,7 +36,7 @@ function Toggle({
         type="checkbox"
         checked={checked}
         onChange={(e) => onChange(e.target.checked)}
-        className="accent-[#cabca5] w-4 h-4"
+        className="accent-agy-accent w-4 h-4"
       />
     </label>
   );
@@ -48,6 +49,8 @@ export function NotificationsSettingsTab({ onToast }: Props) {
   const [currentEmail, setCurrentEmail] = useState<string | null>(null);
   const [thisEndpoint, setThisEndpoint] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [removeEndpoint, setRemoveEndpoint] = useState<string | null>(null);
+  const removeTrigger = useRef<HTMLButtonElement>(null);
 
   const load = useCallback(async () => {
     try {
@@ -92,7 +95,7 @@ export function NotificationsSettingsTab({ onToast }: Props) {
     <div className="space-y-5">
       <div className="p-3.5 rounded-xl bg-agy-surface/75 border border-white/[0.07] space-y-3">
         <div className="flex items-center gap-2 text-xs font-medium text-zinc-300">
-          <Bell className="w-3.5 h-3.5 text-amber-400" />
+          <Bell aria-hidden="true" className="w-3.5 h-3.5 text-amber-400" />
           <span>Thông báo đẩy</span>
         </div>
         <p className="text-[11.5px] text-zinc-500 leading-relaxed">
@@ -119,7 +122,7 @@ export function NotificationsSettingsTab({ onToast }: Props) {
                 }, "Đã đăng ký lại thiết bị Android")
               }
             >
-              <Smartphone className="w-3.5 h-3.5" /> Đăng ký lại trên thiết bị này
+              <Smartphone aria-hidden="true" className="w-3.5 h-3.5" /> Đăng ký lại trên thiết bị này
             </Button>
           )
         ) : !supported ? (
@@ -133,7 +136,7 @@ export function NotificationsSettingsTab({ onToast }: Props) {
             disabled={busy}
             onClick={() => void run(disableWebPush, "Đã tắt thông báo trên trình duyệt này")}
           >
-            <BellOff className="w-3.5 h-3.5" /> Tắt trên trình duyệt này
+            <BellOff aria-hidden="true" className="w-3.5 h-3.5" /> Tắt trên trình duyệt này
           </Button>
         ) : (
           <Button
@@ -142,7 +145,7 @@ export function NotificationsSettingsTab({ onToast }: Props) {
             disabled={busy}
             onClick={() => void run(enableWebPush, "Đã bật thông báo")}
           >
-            <Bell className="w-3.5 h-3.5" /> Bật trên trình duyệt này
+            <Bell aria-hidden="true" className="w-3.5 h-3.5" /> Bật trên trình duyệt này
           </Button>
         )}
         <div>
@@ -157,11 +160,11 @@ export function NotificationsSettingsTab({ onToast }: Props) {
               }, "Đã gửi thông báo thử")
             }
           >
-            <Send className="w-3.5 h-3.5" /> Gửi thông báo thử
+            <Send aria-hidden="true" className="w-3.5 h-3.5" /> Gửi thông báo thử
           </Button>
         </div>
         {cfg && !cfg.fcmEnabled && (
-          <p className="text-[11px] text-zinc-600">
+          <p className="text-[11px] text-zinc-500">
             FCM (Android) chưa cấu hình: đặt service account tại{" "}
             <code className="agy-code-chip">/var/lib/token-studio/fcm-service-account.json</code>.
           </p>
@@ -179,9 +182,9 @@ export function NotificationsSettingsTab({ onToast }: Props) {
               <div className="flex items-center justify-between gap-2 text-xs">
                 <span className="flex items-center gap-2 text-zinc-200 min-w-0">
                   {d.kind === "fcm" ? (
-                    <Smartphone className="w-3.5 h-3.5 text-coastal-400 shrink-0" />
+                    <Smartphone aria-hidden="true" className="w-3.5 h-3.5 text-coastal-400 shrink-0" />
                   ) : (
-                    <Monitor className="w-3.5 h-3.5 text-coastal-400 shrink-0" />
+                    <Monitor aria-hidden="true" className="w-3.5 h-3.5 text-coastal-400 shrink-0" />
                   )}
                   <span className="truncate">{d.label || d.kind}</span>
                   {thisEndpoint && d.endpoint === thisEndpoint && (
@@ -189,14 +192,34 @@ export function NotificationsSettingsTab({ onToast }: Props) {
                   )}
                 </span>
                 <Button
+                  aria-label={`Xoá thiết bị ${d.label || d.kind}`}
                   size="sm"
                   variant="ghost"
                   disabled={busy}
-                  onClick={() => void run(() => api.notifUnsubscribe(d.endpoint).then(() => undefined))}
+                  onClick={(e) => {
+                    removeTrigger.current = e.currentTarget;
+                    setRemoveEndpoint(d.endpoint);
+                  }}
                 >
                   Xoá
                 </Button>
               </div>
+              {removeEndpoint === d.endpoint && (
+                <InlineConfirm
+                  message={`Xoá “${d.label || d.kind}” khỏi danh sách nhận thông báo?`}
+                  confirmLabel="Xoá"
+                  danger
+                  busy={busy}
+                  onCancel={() => {
+                    setRemoveEndpoint(null);
+                    removeTrigger.current?.focus();
+                  }}
+                  onConfirm={() => {
+                    setRemoveEndpoint(null);
+                    void run(() => api.notifUnsubscribe(d.endpoint).then(() => undefined));
+                  }}
+                />
+              )}
               <Toggle
                 label="Agent trả lời xong / lỗi"
                 checked={d.prefs.turn}
@@ -210,16 +233,16 @@ export function NotificationsSettingsTab({ onToast }: Props) {
             </div>
           ))
         ) : (
-          <p className="text-xs text-zinc-600">Chưa có thiết bị nào.</p>
+          <p className="text-xs text-zinc-500">Chưa có thiết bị nào.</p>
         )}
       </div>
 
       <div className="space-y-2">
         <div className="flex items-center gap-2 text-xs font-medium text-zinc-300">
-          <ScrollText className="w-3.5 h-3.5 text-amber-400" /> Nhật ký IP truy cập
+          <ScrollText aria-hidden="true" className="w-3.5 h-3.5 text-amber-400" /> Nhật ký IP truy cập
         </div>
         <div className="rounded-xl bg-agy-surface/75 border border-white/[0.07] divide-y divide-white/[0.06]">
-          {ips.length === 0 && <p className="p-3 text-xs text-zinc-600">Chưa có dữ liệu.</p>}
+          {ips.length === 0 && <p className="p-3 text-xs text-zinc-500">Chưa có dữ liệu.</p>}
           {ips.map((r) => {
             const isCurrent =
               r.ip === currentIp && (!currentEmail || r.email === currentEmail);
@@ -233,13 +256,13 @@ export function NotificationsSettingsTab({ onToast }: Props) {
                       <span className="text-[10px] font-sans text-amber-300">(thiết bị này)</span>
                     )}
                   </span>
-                  <span className="text-zinc-500 shrink-0">{r.hits}×</span>
+                  <span className="tabular-nums text-zinc-500 shrink-0">{r.hits}×</span>
                 </div>
                 <div className="text-zinc-500 truncate">{r.email}</div>
                 {r.userAgent && (
                   <div className="text-zinc-500 truncate">{r.userAgent}</div>
                 )}
-                <div className="text-zinc-600">
+                <div className="text-zinc-500">
                   Lần đầu {new Date(r.firstSeen).toLocaleString()} · gần nhất{" "}
                   {new Date(r.lastSeen).toLocaleString()}
                 </div>

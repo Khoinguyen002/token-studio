@@ -34,7 +34,8 @@ import {
   Save,
   XCircle,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useId, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { InlineConfirm } from "./ui/InlineConfirm";
 import { useProviderOrder } from "../hooks/useProviderOrder";
 import { api, type EgressProxyProbeResponse, type SettingsResponse } from "../lib/api";
 import { mergeAgyModels } from "../lib/agy-orchestrator";
@@ -132,7 +133,7 @@ function StatusPill({
   return (
     <span
       className={cn(
-        "inline-flex items-center gap-1.5 text-[11px] font-mono font-medium px-2 py-0.5 rounded-full shrink-0",
+        "inline-flex items-center gap-1.5 text-[11px] font-mono tabular-nums font-medium px-2 py-0.5 rounded-full shrink-0",
         pillStyle[tone],
       )}
     >
@@ -144,7 +145,7 @@ function StatusPill({
 
 function SectionLabel({ children }: { children: string }) {
   return (
-    <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500 px-0.5">
+    <div className="text-[11px] font-medium text-zinc-400 px-0.5">
       {children}
     </div>
   );
@@ -220,7 +221,7 @@ function QuotaMeter({
         aria-label={label}
       >
         <div
-          className={cn("h-full rounded-full transition-all duration-300", barTone)}
+          className={cn("h-full rounded-full transition-[width,background-color] duration-300 ease-out", barTone)}
           style={{ width: `${barWidth}%` }}
         />
       </div>
@@ -292,6 +293,7 @@ export function RuntimeSettingsTab({
   onSaved,
   onToast,
 }: RuntimeSettingsTabProps) {
+  const formId = useId();
   const [localProvider, setLocalProvider] = useState<RuntimeProviderTab>("agy-acp");
   const selectedProvider = activeProvider ?? localProvider;
   const selectProvider = onActiveProviderChange ?? setLocalProvider;
@@ -411,6 +413,14 @@ export function RuntimeSettingsTab({
   );
   const [egressProxyBusy, setEgressProxyBusy] = useState<"save" | "clear" | "test" | null>(null);
   const [egressProxyProbe, setEgressProxyProbe] = useState<EgressProxyProbeResponse | null>(null);
+  const [confirmClearProxy, setConfirmClearProxy] = useState(false);
+  const clearProxyTrigger = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    setConfirmClearProxy(false);
+  }, [
+    view, selectedProvider, settings?.egressProxyConfigured, settings?.egressProxySource,
+    settings?.egressProxyMaskedUrl, egressProxyInput, egressProxyRequired,
+  ]);
 
   // Infisical state
   const [infisicalReloading, setInfisicalReloading] = useState(false);
@@ -1151,7 +1161,7 @@ export function RuntimeSettingsTab({
         <div className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
             <div className="flex items-center gap-2 min-w-0">
-              <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+              <span className="text-[11px] font-medium text-zinc-400">
                 Thứ tự provider
               </span>
               <span className="text-[11px] text-zinc-500 hidden sm:inline">
@@ -1161,7 +1171,7 @@ export function RuntimeSettingsTab({
             <div className="flex items-center gap-1.5 shrink-0">
               {savingProviderOrder && (
                 <span className="inline-flex items-center gap-1 text-[10.5px] font-mono text-zinc-500">
-                  <Loader2 className="w-3 h-3 animate-spin" />
+                  <Loader2 aria-hidden="true" className="w-3 h-3 animate-spin" />
                   Đang lưu…
                 </span>
               )}
@@ -1173,14 +1183,14 @@ export function RuntimeSettingsTab({
                 title="Đặt lại thứ tự mặc định (Muse đầu tiên)"
                 className="h-7 px-2.5 text-[11px] gap-1.5"
               >
-                <RotateCcw className="w-3 h-3" />
+                <RotateCcw aria-hidden="true" className="w-3 h-3" />
                 <span>Mặc định</span>
               </Button>
             </div>
           </div>
 
           <div
-            role="tablist"
+            role="group"
             aria-label="Providers"
             className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2"
           >
@@ -1190,7 +1200,7 @@ export function RuntimeSettingsTab({
                 <div
                   key={tile.id}
                   className={cn(
-                    "rounded-xl border transition-all flex flex-col min-w-0 overflow-hidden",
+                    "rounded-xl border transition-[background-color,border-color,box-shadow,color] flex flex-col min-w-0 overflow-hidden",
                     active
                       ? "bg-agy-surface border-amber-400/40 ring-1 ring-amber-400/20 text-zinc-100"
                       : "bg-agy-surface/40 border-white/[0.07] hover:bg-agy-surface/70 text-zinc-400 hover:text-zinc-200",
@@ -1198,8 +1208,7 @@ export function RuntimeSettingsTab({
                 >
                   <button
                     type="button"
-                    role="tab"
-                    aria-selected={active}
+                    aria-pressed={active}
                     onClick={() => selectProvider(tile.id)}
                     className="px-3 pt-2.5 pb-2 text-left flex items-center gap-2.5 min-w-0 w-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-agy-accent/40"
                   >
@@ -1214,7 +1223,7 @@ export function RuntimeSettingsTab({
                           )}
                         />
                       </div>
-                      <div className="text-[10.5px] font-mono text-zinc-500 truncate mt-0.5">
+                      <div className="tabular-nums text-[10.5px] font-mono text-zinc-500 truncate mt-0.5">
                         {tile.subtext}
                       </div>
                     </div>
@@ -1236,7 +1245,7 @@ export function RuntimeSettingsTab({
                         aria-label={`Đưa ${tile.label} lên trước`}
                         className="text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-100"
                       >
-                        <ChevronLeft className="w-3.5 h-3.5" />
+                        <ChevronLeft aria-hidden="true" className="w-3.5 h-3.5" />
                       </Button>
                       <Button
                         variant="bare"
@@ -1250,7 +1259,7 @@ export function RuntimeSettingsTab({
                         aria-label={`Đưa ${tile.label} ra sau`}
                         className="text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-100"
                       >
-                        <ChevronRight className="w-3.5 h-3.5" />
+                        <ChevronRight aria-hidden="true" className="w-3.5 h-3.5" />
                       </Button>
                     </div>
                   </div>
@@ -1304,6 +1313,7 @@ export function RuntimeSettingsTab({
                 aria-label="Làm mới Antigravity"
               >
                 <RefreshCw
+                  aria-hidden="true"
                   className={cn("w-3.5 h-3.5", agyHubBusy === "refresh" && "animate-spin")}
                 />
               </Button>
@@ -1319,9 +1329,9 @@ export function RuntimeSettingsTab({
                 className="gap-1.5"
               >
                 {agyHubBusy === "login-start" ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <Loader2 aria-hidden="true" className="w-3.5 h-3.5 animate-spin" />
                 ) : (
-                  <Plus className="w-3.5 h-3.5" />
+                  <Plus aria-hidden="true" className="w-3.5 h-3.5" />
                 )}
                 <span>{agyAccountRows.length > 0 ? "Thêm tài khoản" : "Đăng nhập Google"}</span>
               </Button>
@@ -1350,7 +1360,7 @@ export function RuntimeSettingsTab({
               <div className="p-3 rounded-xl bg-agy-code border border-amber-400/25 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2 text-xs font-medium text-amber-200">
-                    <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-300 shrink-0" />
+                    <Loader2 aria-hidden="true" className="w-3.5 h-3.5 animate-spin text-amber-300 shrink-0" />
                     <span>Đăng nhập Google trên trình duyệt rồi dán mã xác nhận vào đây</span>
                   </div>
                   <div className="flex items-center gap-1.5">
@@ -1362,7 +1372,7 @@ export function RuntimeSettingsTab({
                         className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium bg-coastal-900 border border-coastal-400/30 text-coastal-200 hover:text-coastal-100"
                       >
                         <span>Mở Google</span>
-                        <ExternalLink className="w-3 h-3" />
+                        <ExternalLink aria-hidden="true" className="w-3 h-3" />
                       </a>
                     )}
                     <Button
@@ -1378,12 +1388,14 @@ export function RuntimeSettingsTab({
 
                 <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
                   <input
+                    aria-label="Authorization code hoặc callback URL"
+                    spellCheck={false}
                     type="text"
                     value={agyHubCodeInput}
                     onChange={(e) => setAgyHubCodeInput(e.target.value)}
-                    placeholder="Dán authorization code hoặc callback URL..."
+                    placeholder="Dán authorization code hoặc callback URL…"
                     autoComplete="off"
-                    className="flex-1 bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
+                    className="flex-1 bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50"
                   />
                   <Button
                     variant="primary"
@@ -1393,7 +1405,7 @@ export function RuntimeSettingsTab({
                     className="gap-1.5"
                   >
                     {agyHubBusy === "login-complete" && (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <Loader2 aria-hidden="true" className="w-3.5 h-3.5 animate-spin" />
                     )}
                     <span>Xác nhận</span>
                   </Button>
@@ -1459,7 +1471,7 @@ export function RuntimeSettingsTab({
                         title="Đăng xuất tài khoản này"
                         aria-label={`Đăng xuất ${row.label}`}
                       >
-                        <LogOut className="w-3.5 h-3.5" />
+                        <LogOut aria-hidden="true" className="w-3.5 h-3.5" />
                       </Button>
                     </div>
                   </div>
@@ -1472,7 +1484,7 @@ export function RuntimeSettingsTab({
                           className="rounded-lg bg-white/[0.025] border border-white/[0.06] px-3 py-2.5 space-y-2.5 min-w-0"
                         >
                           <div
-                            className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 truncate"
+                            className="text-[11px] font-medium text-zinc-400 truncate"
                             title={g.name}
                           >
                             {g.name}
@@ -1568,7 +1580,7 @@ export function RuntimeSettingsTab({
                 title="Làm mới trạng thái & quota ChatGPT"
                 aria-label="Làm mới Codex"
               >
-                <RefreshCw className={cn("w-3.5 h-3.5", codexRefreshing && "animate-spin")} />
+                <RefreshCw aria-hidden="true" className={cn("w-3.5 h-3.5", codexRefreshing && "animate-spin")} />
               </Button>
               <Button
                 variant="ghost"
@@ -1577,7 +1589,7 @@ export function RuntimeSettingsTab({
                 onClick={() => setCodexKeyOpen((v) => !v)}
                 className={cn("gap-1.5", codexKeyOpen && "bg-white/[0.07] text-zinc-100")}
               >
-                <KeyRound className="w-3.5 h-3.5" />
+                <KeyRound aria-hidden="true" className="w-3.5 h-3.5" />
                 <span>API Key</span>
               </Button>
               <Button
@@ -1592,9 +1604,9 @@ export function RuntimeSettingsTab({
                 className="gap-1.5"
               >
                 {codexBusy === "login-device" ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <Loader2 aria-hidden="true" className="w-3.5 h-3.5 animate-spin" />
                 ) : (
-                  <Plus className="w-3.5 h-3.5" />
+                  <Plus aria-hidden="true" className="w-3.5 h-3.5" />
                 )}
                 <span>{codexAccountRows.length > 0 ? "Thêm ChatGPT" : "Đăng nhập ChatGPT"}</span>
               </Button>
@@ -1626,7 +1638,7 @@ export function RuntimeSettingsTab({
               <div className="p-3 rounded-xl bg-agy-code border border-amber-400/25 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2 text-xs font-medium text-amber-200">
-                    <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-300 shrink-0" />
+                    <Loader2 aria-hidden="true" className="w-3.5 h-3.5 animate-spin text-amber-300 shrink-0" />
                     <span>Đang chờ xác nhận Device Code trên trình duyệt</span>
                   </div>
                   <Button
@@ -1660,9 +1672,9 @@ export function RuntimeSettingsTab({
                       className="gap-1.5"
                     >
                       {codexCodeCopied ? (
-                        <Check className="w-3.5 h-3.5 text-emerald-400" />
+                        <Check aria-hidden="true" className="w-3.5 h-3.5 text-emerald-400" />
                       ) : (
-                        <Copy className="w-3.5 h-3.5" />
+                        <Copy aria-hidden="true" className="w-3.5 h-3.5" />
                       )}
                       <span>{codexCodeCopied ? "Đã copy" : "Copy mã"}</span>
                     </Button>
@@ -1674,7 +1686,7 @@ export function RuntimeSettingsTab({
                         className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-[11px] font-medium bg-coastal-900 border border-coastal-400/30 text-coastal-200 hover:text-coastal-100"
                       >
                         <span>Mở OpenAI</span>
-                        <ExternalLink className="w-3 h-3" />
+                        <ExternalLink aria-hidden="true" className="w-3 h-3" />
                       </a>
                     )}
                   </div>
@@ -1703,12 +1715,14 @@ export function RuntimeSettingsTab({
             <div className="px-3.5 pb-3">
               <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 p-2.5 rounded-xl bg-agy-code border border-white/[0.07]">
                 <input
+                  aria-label="OpenAI API Key"
+                  spellCheck={false}
                   type="password"
                   value={codexKeyInput}
                   onChange={(e) => setCodexKeyInput(e.target.value)}
                   placeholder="Nhập OpenAI API Key (sk-...)"
                   autoComplete="off"
-                  className="flex-1 bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
+                  className="flex-1 bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50"
                 />
                 <Button
                   variant="coastal"
@@ -1717,7 +1731,7 @@ export function RuntimeSettingsTab({
                   onClick={() => void handleStartCodexApiKeyLogin()}
                   className="gap-1.5"
                 >
-                  {codexBusy === "login-key" && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  {codexBusy === "login-key" && <Loader2 aria-hidden="true" className="w-3.5 h-3.5 animate-spin" />}
                   <span>Lưu API Key</span>
                 </Button>
               </div>
@@ -1773,7 +1787,7 @@ export function RuntimeSettingsTab({
                         title="Đăng xuất tài khoản này"
                         aria-label={`Đăng xuất ${row.label}`}
                       >
-                        <LogOut className="w-3.5 h-3.5" />
+                        <LogOut aria-hidden="true" className="w-3.5 h-3.5" />
                       </Button>
                     </div>
                   </div>
@@ -1888,7 +1902,7 @@ export function RuntimeSettingsTab({
         <div className="rounded-xl bg-agy-surface/70 border border-white/[0.08] p-3.5 space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0 flex-wrap">
-              <Globe className="w-4 h-4 text-coastal-300 shrink-0" />
+              <Globe aria-hidden="true" className="w-4 h-4 text-coastal-300 shrink-0" />
               <span className="text-xs font-semibold text-zinc-100">VPN Gate (Egress Proxy)</span>
               {settings?.egressProxySource === "env" && (
                 <span className="px-1.5 py-px rounded-full bg-amber-400 text-zinc-950 text-[10px] font-mono font-medium">
@@ -1930,6 +1944,8 @@ export function RuntimeSettingsTab({
 
           <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
             <input
+              aria-label="Egress Proxy URL"
+              spellCheck={false}
               type="text"
               value={egressProxyInput}
               onChange={(e) => setEgressProxyInput(e.target.value)}
@@ -1942,7 +1958,7 @@ export function RuntimeSettingsTab({
                     : "socks5h://127.0.0.1:10808 hoặc http://user:pass@host:8080"
               }
               autoComplete="off"
-              className="flex-1 bg-agy-code border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50 disabled:opacity-60"
+              className="flex-1 bg-agy-code border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50 disabled:opacity-60"
             />
             <Button
               variant="coastal"
@@ -1955,9 +1971,9 @@ export function RuntimeSettingsTab({
               className="gap-1.5 shrink-0"
             >
               {egressProxyBusy === "test" ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                <Loader2 aria-hidden="true" className="w-3.5 h-3.5 animate-spin" />
               ) : (
-                <RefreshCw className="w-3.5 h-3.5" />
+                <RefreshCw aria-hidden="true" className="w-3.5 h-3.5" />
               )}
               <span>Kiểm tra IP</span>
             </Button>
@@ -1977,13 +1993,15 @@ export function RuntimeSettingsTab({
             <div className="flex items-center gap-1.5 ml-auto">
               {settings?.egressProxyConfigured && settings.egressProxySource !== "env" && (
                 <Button
+                  ref={clearProxyTrigger}
+                  aria-label="Tắt Egress Proxy"
                   variant="danger"
                   size="sm"
                   disabled={egressProxyBusy !== null}
-                  onClick={() => void handleClearEgressProxy()}
+                  onClick={() => setConfirmClearProxy(true)}
                 >
                   {egressProxyBusy === "clear" ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <Loader2 aria-hidden="true" className="w-3.5 h-3.5 animate-spin" />
                   ) : (
                     <span>Tắt</span>
                   )}
@@ -2000,16 +2018,33 @@ export function RuntimeSettingsTab({
                 onClick={() => void handleSaveEgressProxy()}
                 className="gap-1.5"
               >
-                {egressProxyBusy === "save" && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                {egressProxyBusy === "save" && <Loader2 aria-hidden="true" className="w-3.5 h-3.5 animate-spin" />}
                 <span>Lưu Gate</span>
               </Button>
             </div>
           </div>
 
+          {confirmClearProxy && settings?.egressProxyConfigured && settings.egressProxySource !== "env" && (
+            <InlineConfirm
+              message="Tắt Egress Proxy và xoá cấu hình đã lưu?"
+              confirmLabel="Tắt"
+              danger
+              busy={egressProxyBusy !== null}
+              onCancel={() => {
+                setConfirmClearProxy(false);
+                clearProxyTrigger.current?.focus();
+              }}
+              onConfirm={() => {
+                setConfirmClearProxy(false);
+                void handleClearEgressProxy();
+              }}
+            />
+          )}
+
           {egressProxyProbe && (
             <div
               className={cn(
-                "px-3 py-2 rounded-lg border text-[11px] font-mono break-words",
+                "px-3 py-2 rounded-lg border text-[11px] font-mono tabular-nums break-words",
                 egressProxyProbe.ok
                   ? "bg-emerald-500/10 border-emerald-400/25 text-emerald-300"
                   : "bg-rose-500/10 border-rose-400/25 text-rose-300",
@@ -2033,7 +2068,7 @@ export function RuntimeSettingsTab({
         <div className="rounded-xl bg-agy-surface/70 border border-white/[0.08] p-3.5 space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0 flex-wrap">
-              <KeyRound className="w-4 h-4 text-agy-accent shrink-0" />
+              <KeyRound aria-hidden="true" className="w-4 h-4 text-agy-accent shrink-0" />
               <span className="text-xs font-semibold text-zinc-100">Infisical Cloud</span>
               {settings?.infisical?.configured && settings.infisical.environment && (
                 <span className="px-1.5 py-px rounded-full bg-amber-400 text-zinc-950 text-[10px] font-mono font-medium">
@@ -2072,7 +2107,7 @@ export function RuntimeSettingsTab({
                   onClick={() => void handleReloadInfisical()}
                   className="gap-1.5"
                 >
-                  <RefreshCw className={cn("w-3 h-3", infisicalReloading && "animate-spin")} />
+                  <RefreshCw aria-hidden="true" className={cn("w-3 h-3", infisicalReloading && "animate-spin")} />
                   <span>Đồng bộ</span>
                 </Button>
               )}
@@ -2135,12 +2170,12 @@ export function RuntimeSettingsTab({
           className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-white/[0.03] transition-colors"
         >
           <div className="flex items-center gap-2 min-w-0">
-            <Cpu className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+            <Cpu aria-hidden="true" className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
             <span className="text-xs font-medium text-zinc-200">Diagnostics & Nâng cao</span>
             {pureHubAdapters.length > 0 && (
               <span
                 className={cn(
-                  "inline-flex items-center gap-1.5 text-[10.5px] font-mono font-medium px-1.5 py-px rounded-full",
+                  "inline-flex items-center gap-1.5 text-[10.5px] font-mono font-medium tabular-nums px-1.5 py-px rounded-full",
                   activePureHubCount === pureHubAdapters.length
                     ? "bg-emerald-400 text-zinc-950"
                     : "bg-amber-400 text-zinc-950",
@@ -2152,6 +2187,7 @@ export function RuntimeSettingsTab({
             )}
           </div>
           <ChevronRight
+            aria-hidden="true"
             className={cn(
               "w-4 h-4 text-zinc-500 transition-transform duration-150 shrink-0",
               advancedOpen && "rotate-90",
@@ -2172,9 +2208,9 @@ export function RuntimeSettingsTab({
                   >
                     <div className="flex items-center gap-1.5 text-xs font-medium text-zinc-200">
                       {a.available ? (
-                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                        <CheckCircle2 aria-hidden="true" className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                       ) : (
-                        <XCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                        <XCircle aria-hidden="true" className="w-3.5 h-3.5 text-rose-400 shrink-0" />
                       )}
                       <span className="truncate">
                         {a.id === "codex-openai" ? "Codex (ChatGPT)" : a.label}
@@ -2213,38 +2249,41 @@ export function RuntimeSettingsTab({
                   className="gap-1.5"
                 >
                   {savingLegacy ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <Loader2 aria-hidden="true" className="w-3.5 h-3.5 animate-spin" />
                   ) : (
-                    <Save className="w-3.5 h-3.5" />
+                    <Save aria-hidden="true" className="w-3.5 h-3.5" />
                   )}
                   <span>Lưu legacy</span>
                 </Button>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                 <div className="space-y-1">
-                  <label className="text-[11px] text-zinc-400">OpenCode Daemon URL</label>
+                  <label htmlFor={`${formId}-daemon-url`} className="text-[11px] text-zinc-400">OpenCode Daemon URL</label>
                   <input
+                    id={`${formId}-daemon-url`}
                     value={openCodeUrl}
                     onChange={(e) => setOpenCodeUrl(e.target.value)}
-                    className="w-full bg-agy-code border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
+                    className="w-full bg-agy-code border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50"
                   />
                 </div>
                 <div className="space-y-1">
-                  <label className="text-[11px] text-zinc-400">ACP Binary Command</label>
+                  <label htmlFor={`${formId}-command`} className="text-[11px] text-zinc-400">ACP Binary Command</label>
                   <input
+                    id={`${formId}-command`}
                     value={acpCommand}
                     onChange={(e) => setAcpCommand(e.target.value)}
                     placeholder="qwen / opencode / agy"
-                    className="w-full bg-agy-code border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
+                    className="w-full bg-agy-code border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50"
                   />
                 </div>
                 <div className="space-y-1">
-                  <label className="text-[11px] text-zinc-400">ACP Args</label>
+                  <label htmlFor={`${formId}-args`} className="text-[11px] text-zinc-400">ACP Args</label>
                   <input
+                    id={`${formId}-args`}
                     value={acpArgs}
                     onChange={(e) => setAcpArgs(e.target.value)}
                     placeholder="--acp / acp"
-                    className="w-full bg-agy-code border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
+                    className="w-full bg-agy-code border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50"
                   />
                 </div>
               </div>

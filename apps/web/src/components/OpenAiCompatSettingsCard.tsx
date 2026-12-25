@@ -31,7 +31,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useId, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../lib/api";
 import { cn } from "../lib/cn";
 import {
@@ -122,7 +122,7 @@ function OpenAiCompatQuotaBanner({
     <div className="rounded-xl bg-agy-sidebar/75 border border-white/[0.07] px-3 py-2.5 space-y-2">
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
-          <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+          <span className="text-[11px] font-medium text-zinc-400">
             Số dư / Quota · {profile.label}
           </span>
           <span
@@ -145,7 +145,7 @@ function OpenAiCompatQuotaBanner({
           )}
           {showNightDiscount && (
             <span className="inline-flex items-center gap-1 px-1.5 py-px rounded-full bg-amber-400 text-zinc-950 text-[9.5px] font-medium shrink-0">
-              <Moon className="w-2.5 h-2.5" />
+              <Moon aria-hidden="true" className="w-2.5 h-2.5" />
               <span>Night Discount đang bật</span>
             </span>
           )}
@@ -161,13 +161,14 @@ function OpenAiCompatQuotaBanner({
           )}
           {onRefresh && (
             <button
+              aria-label={`Làm mới số dư ${profile.label}`}
               type="button"
               onClick={onRefresh}
               disabled={loading}
               title={`Làm mới số dư (${profile.label})`}
               className="p-1 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] disabled:opacity-50"
             >
-              <RefreshCw className={cn("w-3 h-3", loading && "animate-spin")} />
+              <RefreshCw aria-hidden="true" className={cn("w-3 h-3", loading && "animate-spin")} />
             </button>
           )}
         </div>
@@ -179,8 +180,8 @@ function OpenAiCompatQuotaBanner({
         </div>
       ) : loading && !quota ? (
         <div className="text-[11px] text-zinc-400 flex items-center gap-1.5">
-          <Loader2 className="w-3 h-3 animate-spin" />
-          <span>Đang kiểm tra số dư...</span>
+          <Loader2 aria-hidden="true" className="w-3 h-3 animate-spin" />
+          <span>Đang kiểm tra số dư…</span>
         </div>
       ) : quota?.available ? (
         <div className="space-y-1.5">
@@ -214,7 +215,7 @@ function OpenAiCompatQuotaBanner({
           {pct !== null && (
             <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
               <div
-                className={cn("h-full rounded-full transition-all", barTone)}
+                className={cn("h-full rounded-full transition-[width,background-color] duration-300 ease-out", barTone)}
                 style={{ width: `${pct}%` }}
               />
             </div>
@@ -248,7 +249,7 @@ function OpenAiCompatQuotaBanner({
             <button
               type="button"
               onClick={onRefresh}
-              className="text-emerald-300 hover:text-emerald-200 shrink-0 font-medium"
+              className="text-coastal-300 hover:text-coastal-200 shrink-0 font-medium"
             >
               Thử lại
             </button>
@@ -270,6 +271,7 @@ export function OpenAiCompatSettingsCard({
   onSaved,
   onToast,
 }: OpenAiCompatSettingsCardProps) {
+  const apiKeyId = useId();
   const presets: OpenAiCompatPreset[] = useMemo(
     () =>
       status?.presets && status.presets.length > 0
@@ -369,6 +371,7 @@ export function OpenAiCompatSettingsCard({
 
   const closeEditorDrawer = () => {
     invalidatePendingDraftRequests();
+    setConfirmDeleteId(null);
     setEditorOpen(false);
   };
 
@@ -659,6 +662,7 @@ export function OpenAiCompatSettingsCard({
       await onSaved?.();
       invalidatePendingDraftRequests();
       setEditorOpen(false);
+      setConfirmDeleteId(null);
       setApiKeyInput("");
       setApiKeyOrigin(null);
       setClearKey(false);
@@ -790,7 +794,7 @@ export function OpenAiCompatSettingsCard({
         <div className="flex items-start gap-2.5 min-w-0">
           <span
             aria-hidden="true"
-            className="inline-block size-5 shrink-0 mt-0.5 bg-emerald-300"
+            className="inline-block size-5 shrink-0 mt-0.5 bg-agy-secondary"
             style={{ mask: `url("${chatGptLogo}") center / contain no-repeat` }}
           />
           <div className="min-w-0">
@@ -818,7 +822,7 @@ export function OpenAiCompatSettingsCard({
               </span>
               {nightDiscountActive && (
                 <span className="inline-flex items-center gap-1 px-1.5 py-px rounded-full bg-amber-400 text-zinc-950 text-[10px] font-medium">
-                  <Moon className="w-2.5 h-2.5" />
+                  <Moon aria-hidden="true" className="w-2.5 h-2.5" />
                   <span>Night Discount</span>
                 </span>
               )}
@@ -839,7 +843,7 @@ export function OpenAiCompatSettingsCard({
               title="Làm mới trạng thái OpenAI Compat"
               aria-label="Làm mới OpenAI Compat"
             >
-              <RefreshCw className={cn("w-3.5 h-3.5", loading && "animate-spin")} />
+              <RefreshCw aria-hidden="true" className={cn("w-3.5 h-3.5", loading && "animate-spin")} />
             </Button>
           )}
           <Button
@@ -848,7 +852,7 @@ export function OpenAiCompatSettingsCard({
             onClick={() => openCreateForm("openrouter")}
             className="gap-1"
           >
-            <Plus className="w-3.5 h-3.5" />
+            <Plus aria-hidden="true" className="w-3.5 h-3.5" />
             <span>Thêm</span>
           </Button>
         </div>
@@ -872,7 +876,7 @@ export function OpenAiCompatSettingsCard({
             onClick={() => openCreateForm("alibaba")}
             className="gap-1"
           >
-            <Plus className="w-3.5 h-3.5" />
+            <Plus aria-hidden="true" className="w-3.5 h-3.5" />
             <span>Tạo profile đầu tiên</span>
           </Button>
         </div>
@@ -886,17 +890,24 @@ export function OpenAiCompatSettingsCard({
             return (
               <div
                 key={p.id}
-                onClick={() => setSelectedProfileId(p.id)}
                 className={cn(
-                  "rounded-xl border px-3 py-2 transition-colors cursor-pointer",
+                  "rounded-xl border px-3 py-2 transition-colors",
                   isSel
-                    ? "bg-agy-elevated/85 border-emerald-400/35"
+                    ? "bg-agy-elevated/85 border-amber-400/35"
                     : "bg-agy-sidebar/70 border-white/[0.06] hover:border-white/[0.12]",
                 )}
               >
                 <div className="flex items-center justify-between gap-2">
-                  <div className="min-w-0 flex-1 space-y-0.5">
-                    <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                  <button
+                    type="button"
+                    aria-pressed={isSel}
+                    onClick={() => {
+                      setConfirmDeleteId(null);
+                      setSelectedProfileId(p.id);
+                    }}
+                    className="flex-1 min-w-0 text-left space-y-0.5 rounded-lg cursor-pointer"
+                  >
+                    <span className="flex items-center gap-1.5 min-w-0 flex-wrap">
                       <span
                         className={cn(
                           "w-2 h-2 rounded-full shrink-0",
@@ -916,30 +927,27 @@ export function OpenAiCompatSettingsCard({
                       </span>
                       {p.isDefault && (
                         <span className="inline-flex items-center gap-0.5 px-1.5 py-px rounded-full bg-amber-400 text-zinc-950 text-[9.5px] font-medium shrink-0">
-                          <Star className="w-2.5 h-2.5 fill-zinc-950 text-zinc-950" />
+                          <Star aria-hidden="true" className="w-2.5 h-2.5 fill-zinc-950 text-zinc-950" />
                           <span>Mặc định</span>
                         </span>
                       )}
-                    </div>
-                    <div className="flex items-center gap-2 text-[10.5px] text-zinc-500 font-mono truncate">
+                    </span>
+                    <span className="flex items-center gap-2 text-[10.5px] text-zinc-500 font-mono truncate">
                       <span className="truncate">{p.baseUrl || "Chưa có Base URL"}</span>
                       <span>·</span>
                       <span className="shrink-0">{p.apiKeyMasked || "Chưa có key"}</span>
                       <span>·</span>
-                      <span className="shrink-0">{p.models.length} model</span>
+                      <span className="tabular-nums shrink-0">{p.models.length} model</span>
                       {syncAgo && (
                         <>
                           <span>·</span>
                           <span className="shrink-0">{syncAgo}</span>
                         </>
                       )}
-                    </div>
-                  </div>
+                    </span>
+                  </button>
 
-                  <div
-                    className="flex items-center gap-1 shrink-0"
-                    onClick={(e) => e.stopPropagation()}
-                  >
+                  <div className="flex items-center gap-1 shrink-0">
                     {!p.isDefault && (
                       <Button
                         size="icon-2xs"
@@ -951,9 +959,9 @@ export function OpenAiCompatSettingsCard({
                         className="text-zinc-400 hover:text-amber-300"
                       >
                         {settingDefaultId === p.id ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          <Loader2 aria-hidden="true" className="w-3.5 h-3.5 animate-spin" />
                         ) : (
-                          <Star className="w-3.5 h-3.5" />
+                          <Star aria-hidden="true" className="w-3.5 h-3.5" />
                         )}
                       </Button>
                     )}
@@ -966,6 +974,7 @@ export function OpenAiCompatSettingsCard({
                       aria-label={`Sync ${p.label}`}
                     >
                       <RefreshCw
+                        aria-hidden="true"
                         className={cn(
                           "w-3.5 h-3.5",
                           syncingProfileId === p.id && "animate-spin",
@@ -979,7 +988,7 @@ export function OpenAiCompatSettingsCard({
                       title="Chỉnh sửa profile"
                       aria-label={`Sửa ${p.label}`}
                     >
-                      <Pencil className="w-3.5 h-3.5" />
+                      <Pencil aria-hidden="true" className="w-3.5 h-3.5" />
                     </Button>
                     {isConfirmingDel ? (
                       <div className="flex items-center gap-1 pl-1">
@@ -990,15 +999,16 @@ export function OpenAiCompatSettingsCard({
                           onClick={() => void handleDelete(p)}
                           className="h-6 px-2 text-[10px]"
                         >
-                          {deletingId === p.id ? "..." : "Xoá"}
+                          {deletingId === p.id ? "…" : "Xoá"}
                         </Button>
                         <Button
+                          aria-label={`Huỷ xoá ${p.label}`}
                           size="icon-2xs"
                           variant="ghost"
                           onClick={() => setConfirmDeleteId(null)}
                           title="Huỷ xoá"
                         >
-                          <X className="w-3 h-3" />
+                          <X aria-hidden="true" className="w-3 h-3" />
                         </Button>
                       </div>
                     ) : (
@@ -1009,7 +1019,7 @@ export function OpenAiCompatSettingsCard({
                         title="Xoá profile"
                         aria-label={`Xoá ${p.label}`}
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
+                        <Trash2 aria-hidden="true" className="w-3.5 h-3.5" />
                       </Button>
                     )}
                   </div>
@@ -1044,6 +1054,7 @@ export function OpenAiCompatSettingsCard({
         <div className="rounded-xl bg-agy-sidebar/55 border border-white/[0.06] overflow-hidden">
           <button
             type="button"
+            aria-expanded={modelsExpanded}
             onClick={() => setModelsExpanded((v) => !v)}
             className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left hover:bg-white/[0.03]"
           >
@@ -1056,6 +1067,7 @@ export function OpenAiCompatSettingsCard({
               </span>
             </div>
             <ChevronDown
+              aria-hidden="true"
               className={cn(
                 "w-3.5 h-3.5 text-zinc-500 transition-transform",
                 modelsExpanded && "rotate-180",
@@ -1063,7 +1075,7 @@ export function OpenAiCompatSettingsCard({
             />
           </button>
           {modelsExpanded && (
-            <div className="px-3 pb-2.5 pt-1 border-t border-white/[0.05] max-h-48 overflow-y-auto space-y-1">
+            <div className="px-3 pb-2.5 pt-1 border-t border-white/[0.05] max-h-48 overflow-y-auto overscroll-contain space-y-1">
               {selectedProfile.models.map((m) => {
                 const pricingDesc = describeOpenAiCompatPricing(m.pricing);
                 const ctx = formatOpenAiCompatContextShort(m.contextWindow);
@@ -1084,7 +1096,7 @@ export function OpenAiCompatSettingsCard({
                             title={`OpenRouter provider pin: ${pinSummary}`}
                             className="inline-flex items-center gap-1 px-1.5 py-px rounded-full bg-coastal-500 text-white font-mono text-[10px] font-medium"
                           >
-                            <Pin className="w-2.5 h-2.5" />
+                            <Pin aria-hidden="true" className="w-2.5 h-2.5" />
                             <span>{pinSummary}</span>
                           </span>
                         )}
@@ -1117,7 +1129,7 @@ export function OpenAiCompatSettingsCard({
                               : "bg-white/[0.03] border-white/[0.08] text-zinc-400 hover:text-zinc-200",
                           )}
                         >
-                          <Pin className="w-2.5 h-2.5" />
+                          <Pin aria-hidden="true" className="w-2.5 h-2.5" />
                           <span>{pinSummary ? "Pinned" : "Pin"}</span>
                         </button>
                       )}
@@ -1135,7 +1147,7 @@ export function OpenAiCompatSettingsCard({
         <div className="rounded-xl bg-agy-sidebar border border-white/[0.1] p-3.5 space-y-3">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0 flex-wrap">
-              <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-200">
+              <span className="text-[11px] font-medium text-zinc-400">
                 {editorMode === "create"
                   ? "Thêm profile OpenAI Compat"
                   : `Chỉnh sửa: ${editingProfile?.label ?? ""}`}
@@ -1160,7 +1172,7 @@ export function OpenAiCompatSettingsCard({
               onClick={closeEditorDrawer}
               aria-label="Đóng trình sửa profile"
             >
-              <X className="w-3.5 h-3.5" />
+              <X aria-hidden="true" className="w-3.5 h-3.5" />
             </Button>
           </div>
 
@@ -1172,13 +1184,14 @@ export function OpenAiCompatSettingsCard({
                   const selected = providerId === preset.id;
                   return (
                     <button
+                      aria-pressed={selected}
                       key={preset.id}
                       type="button"
                       onClick={() => handleSelectPlatformInCreate(preset.id)}
                       className={cn(
                         "px-2.5 py-1 rounded-full text-[11px] font-medium border transition-colors",
                         selected
-                          ? "bg-emerald-500/15 border-emerald-400/45 text-emerald-200"
+                          ? "bg-amber-500/15 border-amber-400/45 text-amber-200"
                           : "bg-agy-surface border-white/[0.08] text-zinc-400 hover:text-zinc-200 hover:border-white/[0.15]",
                       )}
                     >
@@ -1197,6 +1210,8 @@ export function OpenAiCompatSettingsCard({
             <label className="space-y-1 block">
               <span className="text-[11px] text-zinc-400">Tên profile</span>
               <input
+                spellCheck={false}
+                autoComplete="off"
                 type="text"
                 value={label}
                 onChange={(e) => {
@@ -1204,25 +1219,27 @@ export function OpenAiCompatSettingsCard({
                   setLabelEditedManually(true);
                 }}
                 placeholder={activePreset.label}
-                className="w-full rounded-lg bg-agy-surface border border-white/[0.09] px-2.5 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-emerald-400/45"
+                className="w-full rounded-lg bg-agy-surface border border-white/[0.09] px-2.5 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50"
               />
             </label>
 
             <label className="space-y-1 block">
               <span className="text-[11px] text-zinc-400">Base URL (Responses API)</span>
               <input
+                spellCheck={false}
+                autoComplete="off"
                 type="url"
                 value={baseUrl}
                 onChange={(e) => handleBaseUrlChange(e.target.value)}
                 placeholder={activePreset.defaultBaseUrl || "https://example.com/v1"}
-                className="w-full rounded-lg bg-agy-surface border border-white/[0.09] px-2.5 py-1.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-emerald-400/45"
+                className="w-full rounded-lg bg-agy-surface border border-white/[0.09] px-2.5 py-1.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50"
               />
             </label>
           </div>
 
           {originChanged && (
             <div className="rounded-lg bg-amber-500/10 border border-amber-400/30 px-2.5 py-2 flex items-start gap-2 text-[11px] text-amber-200 leading-snug">
-              <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-300" />
+              <AlertTriangle aria-hidden="true" className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-300" />
               <span>
                 Đổi sang gateway/origin mới ({tryGetOpenAiCompatBaseOrigin(baseUrl)}): bắt buộc nhập API Key mới cho host mới (key cũ không gửi sang gateway khác). Khi lưu, các phiên Codex gắn profile này sẽ chuyển tiếp ngữ cảnh sang luồng mới.
               </span>
@@ -1231,7 +1248,7 @@ export function OpenAiCompatSettingsCard({
 
           <div className="space-y-1">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] text-zinc-400">API Key</span>
+              <label htmlFor={apiKeyId} className="text-[11px] text-zinc-400">API Key</label>
               {editorMode === "edit" && editingProfile?.apiKeyMasked && (
                 <div className="flex items-center gap-2 text-[10.5px]">
                   <span className="px-1.5 py-px rounded-full bg-emerald-400 text-zinc-950 font-mono text-[10.5px] font-medium">
@@ -1256,6 +1273,9 @@ export function OpenAiCompatSettingsCard({
             </div>
             <div className="relative flex items-center">
               <input
+                id={apiKeyId}
+                spellCheck={false}
+                autoComplete="new-password"
                 type={showKey ? "text" : "password"}
                 value={apiKeyInput}
                 onChange={(e) => {
@@ -1272,7 +1292,7 @@ export function OpenAiCompatSettingsCard({
                       ? "Để trống nếu giữ key hiện tại"
                       : (activePreset.tokenPlaceholder ?? "sk-...")
                 }
-                className="w-full rounded-lg bg-agy-surface border border-white/[0.09] pl-2.5 pr-9 py-1.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-emerald-400/45"
+                className="w-full rounded-lg bg-agy-surface border border-white/[0.09] pl-2.5 pr-9 py-1.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50"
               />
               <button
                 type="button"
@@ -1280,7 +1300,7 @@ export function OpenAiCompatSettingsCard({
                 aria-label={showKey ? "Ẩn API Key" : "Hiện API Key"}
                 className="absolute right-2 p-1 text-zinc-400 hover:text-zinc-200"
               >
-                {showKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                {showKey ? <EyeOff aria-hidden="true" className="w-3.5 h-3.5" /> : <Eye aria-hidden="true" className="w-3.5 h-3.5" />}
               </button>
             </div>
           </div>
@@ -1294,7 +1314,7 @@ export function OpenAiCompatSettingsCard({
                   <select
                     value={defaultModel}
                     onChange={(e) => setDefaultModel(e.target.value)}
-                    className="w-full appearance-none rounded-lg bg-agy-surface border border-white/[0.09] pl-2.5 pr-8 py-1.5 text-xs font-mono text-zinc-100 cursor-pointer focus:outline-none focus:border-emerald-400/45 [color-scheme:dark]"
+                    className="w-full appearance-none rounded-lg bg-agy-surface border border-white/[0.09] pl-2.5 pr-8 py-1.5 text-xs font-mono text-zinc-100 cursor-pointer focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50 [color-scheme:dark]"
                   >
                     <option value="">Tự động theo catalog</option>
                     {candidateModels.map((m) => (
@@ -1303,15 +1323,17 @@ export function OpenAiCompatSettingsCard({
                       </option>
                     ))}
                   </select>
-                  <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400" />
+                  <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400" />
                 </div>
               ) : (
                 <input
+                  spellCheck={false}
+                  autoComplete="off"
                   type="text"
                   value={defaultModel}
                   onChange={(e) => setDefaultModel(e.target.value)}
                   placeholder="vd: gpt-4.1 hoặc openai/gpt-5"
-                  className="w-full rounded-lg bg-agy-surface border border-white/[0.09] px-2.5 py-1.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-emerald-400/45"
+                  className="w-full rounded-lg bg-agy-surface border border-white/[0.09] px-2.5 py-1.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50"
                 />
               )}
             </label>
@@ -1321,7 +1343,7 @@ export function OpenAiCompatSettingsCard({
                 type="checkbox"
                 checked={makeDefault}
                 onChange={(e) => setMakeDefault(e.target.checked)}
-                className="rounded border-white/20 bg-agy-surface text-emerald-400 focus:ring-emerald-400/40"
+                className="rounded border-white/20 bg-agy-surface accent-agy-accent focus:ring-2 focus:ring-agy-accent/40"
               />
               <span className="text-xs text-zinc-300">Đặt làm profile mặc định</span>
             </label>
@@ -1342,7 +1364,7 @@ export function OpenAiCompatSettingsCard({
                     `OK (${testResult.latencyMs}ms${typeof testResult.discoveredModelsCount === "number" ? ` · ${testResult.discoveredModelsCount} model` : ""})`
                   : testResult.error || "Test kết nối thất bại"}
               </span>
-              {testResult.ok && <Check className="w-3.5 h-3.5 shrink-0" />}
+              {testResult.ok && <Check aria-hidden="true" className="w-3.5 h-3.5 shrink-0" />}
             </div>
           )}
 
@@ -1370,7 +1392,7 @@ export function OpenAiCompatSettingsCard({
                 onClick={() => void handleTest()}
                 className="gap-1.5"
               >
-                {testing && <Loader2 className="w-3 h-3 animate-spin" />}
+                {testing && <Loader2 aria-hidden="true" className="w-3 h-3 animate-spin" />}
                 <span>Test kết nối</span>
               </Button>
               <Button
@@ -1380,7 +1402,7 @@ export function OpenAiCompatSettingsCard({
                 onClick={() => void handleFetchModels()}
                 className="gap-1.5"
               >
-                {fetchingModels && <Loader2 className="w-3 h-3 animate-spin" />}
+                {fetchingModels && <Loader2 aria-hidden="true" className="w-3 h-3 animate-spin" />}
                 <span>Lấy danh sách model</span>
               </Button>
             </div>
@@ -1401,7 +1423,7 @@ export function OpenAiCompatSettingsCard({
                 onClick={() => void handleSave()}
                 className="gap-1.5"
               >
-                {saving && <Loader2 className="w-3 h-3 animate-spin" />}
+                {saving && <Loader2 aria-hidden="true" className="w-3 h-3 animate-spin" />}
                 <span>{editorMode === "create" ? "Lưu & Sync" : "Lưu thay đổi"}</span>
               </Button>
             </div>

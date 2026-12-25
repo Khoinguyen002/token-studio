@@ -22,7 +22,8 @@ import {
   Trash2,
   Volume2,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useId, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { InlineConfirm } from "./ui/InlineConfirm";
 import { api } from "../lib/api";
 import { ttsPlayer } from "../lib/ttsPlayer";
 import type { NotifyFn } from "./ToastViewport";
@@ -52,6 +53,9 @@ function tierDisplayLabel(tier: string): string {
 }
 
 export function TtsSettingsTab({ onToast }: { onToast: NotifyFn }) {
+  const formId = useId();
+  const [confirmClearKey, setConfirmClearKey] = useState(false);
+  const clearKeyTrigger = useRef<HTMLButtonElement>(null);
   const [status, setStatus] = useState<TtsStatusResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -100,6 +104,7 @@ export function TtsSettingsTab({ onToast }: { onToast: NotifyFn }) {
   const syncFormFromStatus = useCallback((next: TtsStatusResponse) => {
     setStatus(next);
     setEnabled(next.config.enabled);
+    setConfirmClearKey(false);
     setProvider(next.config.provider);
     setVoice(next.config.voice);
     setSpeakingRate(next.config.speakingRate);
@@ -152,6 +157,7 @@ export function TtsSettingsTab({ onToast }: { onToast: NotifyFn }) {
 
   const handleProviderChange = async (nextProvider: TtsProviderId) => {
     if (nextProvider === provider) return;
+    setConfirmClearKey(false);
     stopPreview();
     setProvider(nextProvider);
     setApiKeyInput("");
@@ -281,8 +287,8 @@ export function TtsSettingsTab({ onToast }: { onToast: NotifyFn }) {
   if (loading) {
     return (
       <div className="py-12 flex items-center justify-center gap-2 text-xs text-zinc-400">
-        <Loader2 className="w-4 h-4 animate-spin text-agy-accent" />
-        <span>Đang tải cấu hình Voice / TTS...</span>
+        <Loader2 aria-hidden="true" className="w-4 h-4 animate-spin text-agy-accent" />
+        <span>Đang tải cấu hình Voice / TTS…</span>
       </div>
     );
   }
@@ -297,7 +303,7 @@ export function TtsSettingsTab({ onToast }: { onToast: NotifyFn }) {
       <div className="rounded-xl bg-agy-surface border border-white/[0.08] p-4 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <Volume2 className="w-4 h-4 text-agy-accent" />
+            <Volume2 aria-hidden="true" className="w-4 h-4 text-agy-accent" />
             <div>
               <div className="text-sm font-semibold text-zinc-100">
                 Đọc phản hồi Agent (Text-to-Speech)
@@ -324,6 +330,7 @@ export function TtsSettingsTab({ onToast }: { onToast: NotifyFn }) {
           <div className="text-xs font-medium text-zinc-300">Provider</div>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
             <button
+              aria-pressed={provider === "google-cloud"}
               type="button"
               onClick={() => void handleProviderChange("google-cloud")}
               className={`text-left rounded-lg border px-3 py-2.5 transition-colors ${
@@ -344,6 +351,7 @@ export function TtsSettingsTab({ onToast }: { onToast: NotifyFn }) {
             </button>
 
             <button
+              aria-pressed={provider === "gemini"}
               type="button"
               onClick={() => void handleProviderChange("gemini")}
               className={`text-left rounded-lg border px-3 py-2.5 transition-colors ${
@@ -368,14 +376,14 @@ export function TtsSettingsTab({ onToast }: { onToast: NotifyFn }) {
         {/* API Key */}
         <div className="space-y-1.5">
           <div className="flex items-center justify-between gap-2">
-            <label className="text-xs font-medium text-zinc-300">
+            <label htmlFor={`${formId}-key`} className="text-xs font-medium text-zinc-300">
               {provider === "google-cloud"
                 ? "Google Cloud TTS API Key (AIza...)"
                 : "Google AI Studio API Key (AQ... / AIza...)"}
             </label>
             {hasSavedKey ? (
               <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-semibold rounded-full bg-emerald-400 text-zinc-950">
-                <Check className="w-3 h-3" />
+                <Check aria-hidden="true" className="w-3 h-3" />
                 Đã lưu ({maskedKey})
               </span>
             ) : (
@@ -387,12 +395,13 @@ export function TtsSettingsTab({ onToast }: { onToast: NotifyFn }) {
           <div className="flex items-center gap-2">
             <div className="relative flex-1">
               <input
+                id={`${formId}-key`}
                 type={showKey ? "text" : "password"}
                 value={apiKeyInput}
                 onChange={(e) => setApiKeyInput(e.target.value)}
                 placeholder={
                   hasSavedKey
-                    ? "Để trống để giữ nguyên key hiện tại, hoặc dán key mới..."
+                    ? "Để trống để giữ nguyên key hiện tại, hoặc dán key mới…"
                     : provider === "google-cloud"
                       ? "Dán Google Cloud API Key (AIzaSy...)"
                       : "Dán Google AI Studio API Key"
@@ -407,22 +416,39 @@ export function TtsSettingsTab({ onToast }: { onToast: NotifyFn }) {
                 aria-label={showKey ? "Ẩn API key" : "Hiện API key"}
                 className="absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-zinc-200"
               >
-                {showKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                {showKey ? <EyeOff aria-hidden="true" className="w-3.5 h-3.5" /> : <Eye aria-hidden="true" className="w-3.5 h-3.5" />}
               </button>
             </div>
             {hasSavedKey && (
               <Button
+                ref={clearKeyTrigger}
                 variant="danger"
                 size="sm"
                 disabled={saving}
-                onClick={() => void handleClearKey()}
+                onClick={() => setConfirmClearKey(true)}
                 title="Xóa API key đã lưu"
               >
-                <Trash2 className="w-3.5 h-3.5" />
+                <Trash2 aria-hidden="true" className="w-3.5 h-3.5" />
                 <span>Xóa key</span>
               </Button>
             )}
           </div>
+          {hasSavedKey && confirmClearKey && (
+            <InlineConfirm
+              message="Xóa API key TTS đã lưu?"
+              confirmLabel="Xóa key"
+              danger
+              busy={saving}
+              onCancel={() => {
+                setConfirmClearKey(false);
+                clearKeyTrigger.current?.focus();
+              }}
+              onConfirm={() => {
+                setConfirmClearKey(false);
+                void handleClearKey();
+              }}
+            />
+          )}
         </div>
       </div>
 
@@ -438,7 +464,7 @@ export function TtsSettingsTab({ onToast }: { onToast: NotifyFn }) {
               onClick={() => void loadVoices(provider)}
               title="Tải lại danh sách giọng từ Google"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${loadingVoices ? "animate-spin" : ""}`} />
+              <RefreshCw aria-hidden="true" className={`w-3.5 h-3.5 ${loadingVoices ? "animate-spin" : ""}`} />
               <span>Làm mới giọng</span>
             </Button>
             <Button
@@ -448,13 +474,13 @@ export function TtsSettingsTab({ onToast }: { onToast: NotifyFn }) {
               onClick={() => void handleTestVoice()}
             >
               {testing ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                <Loader2 aria-hidden="true" className="w-3.5 h-3.5 animate-spin" />
               ) : playingPreview ? (
-                <Square className="w-3.5 h-3.5" />
+                <Square aria-hidden="true" className="w-3.5 h-3.5" />
               ) : (
-                <Play className="w-3.5 h-3.5" />
+                <Play aria-hidden="true" className="w-3.5 h-3.5" />
               )}
-              <span>{testing ? "Đang tạo..." : playingPreview ? "Dừng nghe thử" : "Nghe thử"}</span>
+              <span>{testing ? "Đang tạo…" : playingPreview ? "Dừng nghe thử" : "Nghe thử"}</span>
             </Button>
           </div>
         </div>
@@ -467,8 +493,9 @@ export function TtsSettingsTab({ onToast }: { onToast: NotifyFn }) {
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div className="space-y-1.5">
-            <label className="text-xs text-zinc-300">Giọng mặc định</label>
+            <label htmlFor={`${formId}-voice`} className="text-xs text-zinc-300">Giọng mặc định</label>
             <select
+              id={`${formId}-voice`}
               value={voice}
               onChange={(e) => setVoice(e.target.value)}
               className="w-full rounded-lg bg-agy-canvas border border-white/[0.1] px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:ring-2 focus:ring-agy-accent/40"
@@ -489,9 +516,10 @@ export function TtsSettingsTab({ onToast }: { onToast: NotifyFn }) {
             <div className="space-y-1.5">
               <div className="flex items-center justify-between text-xs">
                 <span className="text-zinc-300">Tốc độ đọc</span>
-                <span className="font-mono text-agy-accent">{speakingRate.toFixed(2)}x</span>
+                <span className="tabular-nums font-mono text-agy-accent">{speakingRate.toFixed(2)}x</span>
               </div>
               <input
+                aria-label="Tốc độ đọc"
                 type="range"
                 min={0.75}
                 max={1.75}
@@ -503,8 +531,9 @@ export function TtsSettingsTab({ onToast }: { onToast: NotifyFn }) {
             </div>
           ) : (
             <div className="space-y-1.5">
-              <label className="text-xs text-zinc-300">Model Gemini TTS</label>
+              <label htmlFor={`${formId}-model`} className="text-xs text-zinc-300">Model Gemini TTS</label>
               <select
+                id={`${formId}-model`}
                 value={geminiModel}
                 onChange={(e) => setGeminiModel(e.target.value)}
                 className="w-full rounded-lg bg-agy-canvas border border-white/[0.1] px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:ring-2 focus:ring-agy-accent/40"
@@ -534,7 +563,7 @@ export function TtsSettingsTab({ onToast }: { onToast: NotifyFn }) {
       <div className="rounded-xl bg-agy-surface border border-white/[0.08] p-4 space-y-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <ShieldCheck className="w-4 h-4 text-agy-secondary" />
+            <ShieldCheck aria-hidden="true" className="w-4 h-4 text-agy-secondary" />
             <div>
               <div className="text-xs font-semibold text-zinc-100">
                 Usage tháng {status?.usage.month ?? ""} & Khóa an toàn Free Tier
@@ -544,7 +573,7 @@ export function TtsSettingsTab({ onToast }: { onToast: NotifyFn }) {
               </div>
             </div>
           </div>
-          <span className="px-2 py-0.5 text-[10px] font-mono rounded-full bg-zinc-700 text-zinc-100">
+          <span className="tabular-nums px-2 py-0.5 text-[10px] font-mono font-medium rounded-full bg-zinc-700 text-zinc-100">
             {status?.usage.totalRequests ?? 0} req ·{" "}
             {(status?.usage.totalChars ?? 0).toLocaleString("en-US")} chars
           </span>
@@ -560,7 +589,7 @@ export function TtsSettingsTab({ onToast }: { onToast: NotifyFn }) {
               <div key={`${t.provider}:${t.tier}`} className="space-y-1">
                 <div className="flex items-center justify-between text-[11px]">
                   <span className="text-zinc-200 font-medium">{tierDisplayLabel(t.tier)}</span>
-                  <span className="font-mono text-zinc-400">
+                  <span className="tabular-nums font-mono text-zinc-400">
                     {t.chars.toLocaleString("en-US")}
                     {limit ? ` / ${limit.toLocaleString("en-US")} chars (${pct.toFixed(1)}%)` : " chars"}
                     {" · "}
@@ -568,9 +597,16 @@ export function TtsSettingsTab({ onToast }: { onToast: NotifyFn }) {
                   </span>
                 </div>
                 {limit && (
-                  <div className="h-1.5 rounded-full bg-agy-canvas overflow-hidden">
+                  <div
+                    role="progressbar"
+                    aria-label={`Mức sử dụng ${tierDisplayLabel(t.tier)}`}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={pct}
+                    className="h-1.5 rounded-full bg-agy-canvas overflow-hidden"
+                  >
                     <div
-                      className={`h-full rounded-full transition-all ${barColor}`}
+                      className={`h-full rounded-full transition-[width,background-color] duration-300 ease-out ${barColor}`}
                       style={{ width: `${pct}%` }}
                     />
                   </div>
@@ -583,10 +619,12 @@ export function TtsSettingsTab({ onToast }: { onToast: NotifyFn }) {
         {provider === "google-cloud" && (
           <div className="pt-2 border-t border-white/[0.06] grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
             <div className="space-y-1">
-              <label className="text-xs text-zinc-300">
+              <label htmlFor={`${formId}-limit`} className="text-xs text-zinc-300">
                 Giới hạn cứng / tháng mỗi tier (để trống = không khóa)
               </label>
               <input
+                id={`${formId}-limit`}
+                inputMode="numeric"
                 type="number"
                 min={0}
                 step={50000}
@@ -613,7 +651,7 @@ export function TtsSettingsTab({ onToast }: { onToast: NotifyFn }) {
         <div className="pt-2 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-2">
           <div className="text-[11px] text-zinc-400">
             Cache audio trên server:{" "}
-            <span className="font-mono text-zinc-200">
+            <span className="tabular-nums font-mono text-zinc-200">
               {status?.cache.files ?? 0} file ({formatBytes(status?.cache.bytes ?? 0)})
             </span>{" "}
             — phát lại không tốn ký tự.
@@ -624,8 +662,8 @@ export function TtsSettingsTab({ onToast }: { onToast: NotifyFn }) {
             disabled={clearingCache || (status?.cache.files ?? 0) === 0}
             onClick={() => void handleClearCache()}
           >
-            <Trash2 className="w-3.5 h-3.5" />
-            <span>{clearingCache ? "Đang xóa..." : "Xóa cache"}</span>
+            <Trash2 aria-hidden="true" className="w-3.5 h-3.5" />
+            <span>{clearingCache ? "Đang xóa…" : "Xóa cache"}</span>
           </Button>
         </div>
       </div>
@@ -639,8 +677,8 @@ export function TtsSettingsTab({ onToast }: { onToast: NotifyFn }) {
           onClick={() => void handleSave()}
           className="font-semibold"
         >
-          {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
-          <span>{saving ? "Đang lưu..." : "Lưu cấu hình Voice / TTS"}</span>
+          {saving ? <Loader2 aria-hidden="true" className="w-3.5 h-3.5 animate-spin" /> : <Save aria-hidden="true" className="w-3.5 h-3.5" />}
+          <span>{saving ? "Đang lưu…" : "Lưu cấu hình Voice / TTS"}</span>
         </Button>
       </div>
     </div>
