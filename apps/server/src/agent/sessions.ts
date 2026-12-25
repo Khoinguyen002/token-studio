@@ -2578,12 +2578,19 @@ export class AgentSessionManager {
 
     const turnId = crypto.randomUUID();
     const startedAt = Date.now();
-    const statsBefore = this.registry.concurrency
-      ? this.registry.concurrency.statsFor(params.adapterId)
-      : this.registry.semaphore.stats();
+    const museSvcForStats =
+      params.adapterId === "muse"
+        ? (this.taskServices?.museService ?? getDefaultMuseService())
+        : null;
+    const statsBefore =
+      params.adapterId === "muse"
+        ? (museSvcForStats?.slotStats?.(resolvedAccountId) ?? { active: 0, queued: 0, max: 1 })
+        : this.registry.concurrency
+          ? this.registry.concurrency.statsFor(params.adapterId)
+          : this.registry.semaphore.stats();
     const initialStatus: "queued" | "running" =
       params.adapterId === "muse"
-        ? (this.taskServices?.museService ?? getDefaultMuseService())?.isBusy(resolvedAccountId)
+        ? museSvcForStats?.isBusy(resolvedAccountId)
           ? "queued"
           : "running"
         : !isNodeThinClientAgy && statsBefore.active >= statsBefore.max
@@ -2976,13 +2983,15 @@ export class AgentSessionManager {
 
     if (initialStatus === "queued") {
       const providerLabel =
-        params.adapterId === "codex-openai"
-          ? "Codex"
-          : params.adapterId === "agy-acp"
-            ? "Antigravity"
-            : params.adapterId === "claude-code"
-              ? "Claude Code"
-              : "OpenAI Compat";
+        params.adapterId === "muse"
+          ? "Muse"
+          : params.adapterId === "codex-openai"
+            ? "Codex"
+            : params.adapterId === "agy-acp"
+              ? "Antigravity"
+              : params.adapterId === "claude-code"
+                ? "Claude Code"
+                : "OpenAI Compat";
       emitSequenced({
         type: "status",
         sessionId: session.id,

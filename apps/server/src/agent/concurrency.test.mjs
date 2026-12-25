@@ -409,3 +409,89 @@ test("PUT /api/settings updates per-provider concurrency limits and GET /api/hea
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("Queued Muse turn emits Muse provider label and 1-slot concurrency limit (not OpenAI Compat)", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "studio-muse-queue-toast-"));
+  const db = openStudioDatabase(path.join(tmpRoot, "studio.db"));
+  const repo = new StudioRepository(db);
+  const registry = new AdapterRegistry({
+    maxConcurrentAgents: 3,
+    providerConcurrencyLimits: { codex: 3, "codex-openai": 3, "agy-acp": 3, "claude-code": 3 },
+    opencode: { getServerUrl: () => "http://127.0.0.1:4096" },
+    acp: { getCommand: () => ({ command: "qwen", args: ["--acp"] }) },
+  });
+  const sessionManager = new AgentSessionManager(registry, repo);
+  const mockMuse = {
+    resolveAccountIdStrict: (id) => id || "default",
+    isConfigured: () => true,
+    isBusy: () => true,
+    slotStats: () => ({ active: 1, queued: 0, max: 1 }),
+    runTurn: async (input) => {
+      input.onSlotAcquired?.();
+      input.emit({ type: "text_delta", delta: "ok" });
+      return { threadId: "t-muse-q" };
+    },
+  };
+  sessionManager.setTaskServices({
+    sfClient: {
+      fsRequest: async () => ({ id: "1", ok: false, error: "not found" }),
+      getNode: async () => null,
+    },
+    museService: mockMuse,
+  });
+
+  try {
+    const project = repo.createProject({ name: "demo", path: "demo", nodeId: "node-1" });
+    const session = repo.createSession({
+      kind: "project",
+      projectId: project.id,
+      workDir: tmpRoot,
+      isScratch: true,
+      nodeId: "node-1",
+      title: "Muse Queue Toast Test",
+      adapterId: "muse",
+      accountId: "default",
+      model: "Muse Web",
+      permissionMode: "plan",
+    });
+
+    const events = [];
+    let resolveDone;
+    const donePromise = new Promise((resolve) => {
+      resolveDone = resolve;
+    });
+    const unsubscribe = sessionManager.subscribe((event) => {
+      events.push(event);
+      if (event.type === "turn_done" && event.sessionId === session.id) {
+        resolveDone();
+      }
+    });
+    try {
+      await sessionManager.runTurn({
+        sessionId: session.id,
+        prompt: "hello",
+        adapterId: "muse",
+        accountId: "default",
+        model: "Muse Web",
+        permissionMode: "plan",
+        apiKey: "",
+      });
+      await Promise.race([
+        donePromise,
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error("Timed out waiting for turn_done")), 2000),
+        ),
+      ]);
+    } finally {
+      unsubscribe();
+    }
+
+    const statusEvent = events.find((e) => e.type === "status" && e.sessionId === session.id);
+    assert.ok(statusEvent, "expected a queued status event");
+    assert.equal(statusEvent.message, "Queued (Muse concurrency limit 1 reached)...");
+    assert.doesNotMatch(statusEvent.message, /OpenAI Compat/);
+  } finally {
+    closeStudioDatabase(db);
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
