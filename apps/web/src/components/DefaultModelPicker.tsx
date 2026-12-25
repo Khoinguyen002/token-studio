@@ -2,7 +2,9 @@ import antigravityLogo from "@lobehub/icons-static-svg/icons/antigravity-color.s
 import claudeLogo from "@lobehub/icons-static-svg/icons/claude-color.svg";
 import museLogo from "@lobehub/icons-static-svg/icons/muse-color.svg";
 import chatGptLogo from "@lobehub/icons-static-svg/icons/openai.svg";
-import { ChevronDown, Loader2, RefreshCw } from "lucide-react";
+import { Check, ChevronDown, Loader2, RefreshCw } from "lucide-react";
+import { Fragment, useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { usePinnedModels } from "../hooks/usePinnedModels";
 import { useProviderOrder } from "../hooks/useProviderOrder";
 import { cn } from "../lib/cn";
@@ -17,22 +19,8 @@ import {
 } from "../lib/defaultModel";
 import { promotePinnedModel } from "../lib/pinnedModels";
 import { sortItemsByProviderOrder } from "../lib/providerOrder";
-
-const COMPOSITE_SEP = "::";
-
-function encodeOptionValue(adapterId: ComposerAdapterId, modelId: string): string {
-  return `${adapterId}${COMPOSITE_SEP}${modelId}`;
-}
-
-function decodeOptionValue(raw: string): { adapterId: ComposerAdapterId; modelId: string } {
-  const idx = raw.indexOf(COMPOSITE_SEP);
-  if (idx === -1) return { adapterId: "codex", modelId: raw };
-  const head = raw.slice(0, idx);
-  const modelId = raw.slice(idx + COMPOSITE_SEP.length);
-  const adapterId: ComposerAdapterId =
-    head === "codex-openai" || head === "agy-acp" || head === "claude-code" ? head : "codex";
-  return { adapterId, modelId };
-}
+import { Button } from "./ui/Button";
+import { SlidingTabList } from "./ui/SlidingTabIndicator";
 
 export function DefaultProviderLogo({
   adapterId,
@@ -84,36 +72,14 @@ export function DefaultModelPicker({
   onRefreshProviders,
   ariaLabelPrefix = "Default",
 }: DefaultModelPickerProps) {
-  const providerOrder = useProviderOrder();
-  const { pinnedModels } = usePinnedModels();
-  const orderedOptGroups = sortItemsByProviderOrder(
-    [
-      {
-        adapterId: "codex-openai" as const,
-        label: "Codex (ChatGPT)",
-        items: promotePinnedModel(catalog.codexOpenAi, pinnedModels["codex-openai"]),
-      },
-      {
-        adapterId: "agy-acp" as const,
-        label: "Antigravity",
-        items: promotePinnedModel(catalog.agy, pinnedModels["agy-acp"]),
-      },
-      {
-        adapterId: "claude-code" as const,
-        label: "Anthropic Compat",
-        items: promotePinnedModel(catalog.claudeCode, pinnedModels["claude-code"]),
-      },
-      {
-        adapterId: "codex" as const,
-        label: "OpenAI Compat",
-        items: promotePinnedModel(catalog.tokenPlan, pinnedModels.codex),
-      },
-    ],
-    providerOrder,
-    (g) => g.adapterId,
-  );
+  const trigger = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(false);
+  const close = useCallback(() => setOpen(false), []);
+  const menuId = useId();
   const selectedMeta = findUnifiedModel(catalog, value.adapterId, value.model);
-  const compositeValue = encodeOptionValue(value.adapterId, value.model);
+  const label = selectedMeta
+    ? selectedMeta.label + (selectedMeta.suffix ? " (" + selectedMeta.suffix + ")" : "")
+    : providerDisplayName(value.adapterId) + " · " + value.model;
   const thinkingLevels = selectedMeta?.thinkingLevels ?? [];
   const supportsThinking =
     (value.adapterId === "agy-acp" ||
@@ -142,8 +108,9 @@ export function DefaultModelPicker({
       ? "w-full appearance-none bg-agy-surface border border-white/[0.09] rounded-xl pl-3 pr-8 py-2.5 sm:py-2 text-xs text-zinc-100 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50"
       : "w-full appearance-none bg-agy-canvas border border-white/[0.09] rounded-lg pl-2.5 pr-8 py-2 sm:py-1.5 text-xs text-zinc-100 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50";
 
-  const handleModelChange = (raw: string) => {
-    const { adapterId, modelId } = decodeOptionValue(raw);
+  const handleModelChange = (adapterId: ComposerAdapterId, modelId: string) => {
+    close();
+    trigger.current?.focus({ preventScroll: true });
     const meta = findUnifiedModel(catalog, adapterId, modelId);
     const nextThinking = resolveThinkingForUnifiedModel(
       meta,
@@ -168,43 +135,28 @@ export function DefaultModelPicker({
           >
             <DefaultProviderLogo adapterId={value.adapterId} className="size-4 shrink-0" />
           </span>
-          <select
-            aria-label={`${ariaLabelPrefix} model`}
-            value={compositeValue}
-            onChange={(e) => handleModelChange(e.target.value)}
-            className={cn(
-              "appearance-none w-full truncate bg-transparent text-zinc-100 focus:outline-none [color-scheme:dark]",
-              selectPaddingClass,
-            )}
+          <button
+            ref={trigger}
+            type="button"
+            aria-label={`${ariaLabelPrefix} model: ${label}`}
+            aria-haspopup="dialog"
+            aria-expanded={open}
+            aria-controls={open ? menuId : undefined}
+            onClick={() => setOpen(!open)}
+            onKeyDown={(e) => {
+              if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                e.preventDefault();
+                setOpen(true);
+              }
+            }}
+            className={cn("block w-full truncate text-left text-zinc-100 focus:outline-none", selectPaddingClass)}
           >
-            {!selectedMeta && value.model && (
-              <option value={compositeValue} className="bg-agy-surface">
-                {providerDisplayName(value.adapterId)} · {value.model}
-              </option>
-            )}
-
-            {orderedOptGroups.map(
-              (group) =>
-                group.items.length > 0 && (
-                  <optgroup
-                    key={group.adapterId}
-                    label={group.label}
-                    className="bg-agy-surface text-zinc-300"
-                  >
-                    {group.items.map((m) => (
-                      <option
-                        key={encodeOptionValue(group.adapterId, m.id)}
-                        value={encodeOptionValue(group.adapterId, m.id)}
-                        className="bg-agy-surface text-zinc-100"
-                      >
-                        {m.label}
-                        {m.suffix ? ` (${m.suffix})` : ""}
-                      </option>
-                    ))}
-                  </optgroup>
-                ),
-            )}
-          </select>
+            {label}
+          </button>
+          {open && trigger.current && (
+            <ModelMenu id={menuId} trigger={trigger.current} value={value} catalog={catalog}
+              loadingProviders={loadingProviders} onClose={close} onSelect={handleModelChange} />
+          )}
           <ChevronDown
             aria-hidden="true"
             className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 size-3.5 text-zinc-400"
@@ -287,5 +239,239 @@ export function DefaultModelPicker({
         </div>
       )}
     </div>
+  );
+}
+
+const PAGE_SIZE = 50;
+type ProviderFilter = "all" | ComposerAdapterId;
+
+function ModelMenu({
+  value, catalog, loadingProviders, trigger, id, onClose, onSelect,
+}: Pick<DefaultModelPickerProps, "value" | "catalog" | "loadingProviders"> & {
+  trigger: HTMLButtonElement;
+  id: string;
+  onClose: () => void;
+  onSelect: (adapter: ComposerAdapterId, model: string) => void;
+}) {
+  const panel = useRef<HTMLDivElement>(null);
+  const input = useRef<HTMLInputElement>(null);
+  const [provider, setProvider] = useState<ProviderFilter>(value.adapterId);
+  const [query, setQuery] = useState("");
+  const [limit, setLimit] = useState(PAGE_SIZE);
+  const [cursor, setCursor] = useState<number | null>(null);
+  const providerOrder = useProviderOrder();
+  const { pinnedModels } = usePinnedModels();
+  const { tabs, active, results, pinned, loading } = useMemo(() => {
+    const groups = sortItemsByProviderOrder(
+      [
+        {
+          adapterId: "codex-openai" as const,
+          label: "Codex (ChatGPT)",
+          items: promotePinnedModel(catalog.codexOpenAi, pinnedModels["codex-openai"]),
+        },
+        {
+          adapterId: "agy-acp" as const,
+          label: "Antigravity",
+          items: promotePinnedModel(catalog.agy, pinnedModels["agy-acp"]),
+        },
+        {
+          adapterId: "claude-code" as const,
+          label: "Anthropic Compat",
+          items: promotePinnedModel(catalog.claudeCode, pinnedModels["claude-code"]),
+        },
+        {
+          adapterId: "codex" as const,
+          label: "OpenAI Compat",
+          items: promotePinnedModel(catalog.tokenPlan, pinnedModels.codex),
+        },
+      ],
+      providerOrder,
+      (g) => g.adapterId,
+    ).filter((group) => loadingProviders || group.items.length);
+    const active = groups.some((g) => g.adapterId === provider) ? provider : "all";
+    const tabs = [
+      { adapterId: "all" as const, label: "Tất cả", count: groups.reduce((n, g) => n + g.items.length, 0) },
+      ...groups.map(({ adapterId, label, items }) => ({ adapterId, label, count: items.length })),
+    ];
+    const term = query.trim().toLowerCase();
+    const scope = groups.filter((g) => active === "all" || g.adapterId === active);
+    const rows = scope.flatMap((g) => g.items
+      .filter((m) => !term || [m.label, m.id, m.suffix, g.label].some((s) => s?.toLowerCase().includes(term)))
+      .map((m) => ({
+        ...m,
+        pinned: pinnedModels[g.adapterId]?.model === m.id,
+        selected: g.adapterId === value.adapterId && m.id === value.model,
+      })));
+    // Keep pins first and make a saved selection beyond the first page reachable on open.
+    const pinned = rows.filter((m) => m.pinned);
+    const rest = rows.filter((m) => !m.pinned);
+    const selected = rest.findIndex((m) => m.selected);
+    if (selected >= 0 && selected + pinned.length >= PAGE_SIZE) {
+      rest.unshift(...rest.splice(selected, 1));
+    }
+    const results = [...pinned, ...rest];
+    return { tabs, active, results, pinned, loading: loadingProviders && scope.some((g) => !g.items.length) };
+  }, [catalog, loadingProviders, pinnedModels, providerOrder, provider, query, value.adapterId, value.model]);
+  const visible = results.slice(0, limit);
+  const index = Math.min(cursor ?? Math.max(0, visible.findIndex((m) => m.selected)), visible.length - 1);
+  const listId = id + "-list";
+  const optionId = (i: number) => listId + "-" + i;
+
+  useLayoutEffect(() => {
+    const menu = panel.current!;
+    const viewport = window.visualViewport;
+    function position() {
+      const rect = trigger.getBoundingClientRect();
+      const height = viewport?.height ?? window.innerHeight;
+      const top = viewport?.offsetTop ?? 0;
+      const width = Math.min(Math.max(680, rect.width), window.innerWidth - 16);
+      const below = top + height - rect.bottom - 14;
+      const above = rect.top - top - 14;
+      const flip = below < 340 && above > below;
+      const maxHeight = Math.min(420, height - 16, Math.max(200, flip ? above : below));
+      menu.style.width = width + "px";
+      menu.style.maxHeight = maxHeight + "px";
+      menu.style.left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8)) + "px";
+      const y = flip ? rect.top - 6 - menu.offsetHeight : rect.bottom + 6;
+      menu.style.top = Math.max(top + 8, Math.min(y, top + height - menu.offsetHeight - 8)) + "px";
+    }
+    function outside(event: PointerEvent) {
+      const target = event.target as Node;
+      if (!menu.contains(target) && !trigger.contains(target)) onClose();
+    }
+    position();
+    input.current?.focus({ preventScroll: true });
+    const observer = new ResizeObserver(position);
+    observer.observe(menu);
+    document.addEventListener("pointerdown", outside, true);
+    window.addEventListener("scroll", position, true);
+    window.addEventListener("resize", position);
+    viewport?.addEventListener("resize", position);
+    viewport?.addEventListener("scroll", position);
+    return () => {
+      observer.disconnect();
+      document.removeEventListener("pointerdown", outside, true);
+      window.removeEventListener("scroll", position, true);
+      window.removeEventListener("resize", position);
+      viewport?.removeEventListener("resize", position);
+      viewport?.removeEventListener("scroll", position);
+    };
+  }, [trigger, onClose]);
+
+  useLayoutEffect(() => {
+    panel.current?.querySelector('[aria-pressed="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [active]);
+  useLayoutEffect(() => {
+    const list = document.getElementById(listId);
+    if (index <= 0 && list?.parentElement) list.parentElement.scrollTop = 0;
+    else document.getElementById(listId + "-" + index)?.scrollIntoView({ block: "nearest" });
+  }, [listId, index, active, query]);
+
+  function filter(next: ProviderFilter, search: string) {
+    setProvider(next);
+    setQuery(search);
+    setLimit(PAGE_SIZE);
+    setCursor(0);
+    input.current?.focus();
+  }
+
+  return createPortal(
+    <div
+      ref={panel}
+      id={id}
+      role="dialog"
+      aria-label="Chọn model"
+      className="fixed z-[200] flex flex-col overflow-hidden rounded-xl border border-white/[0.10] bg-agy-elevated text-xs text-zinc-100 shadow-xl"
+      onKeyDown={(e) => {
+        if (e.nativeEvent.isComposing) return;
+        if (e.key === "Escape" || e.key === "Tab") {
+          if (e.key === "Escape") {
+            e.preventDefault();
+            e.stopPropagation();
+          }
+          trigger.focus({ preventScroll: true });
+          onClose();
+        } else if (e.altKey && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+          e.preventDefault();
+          const i = tabs.findIndex((t) => t.adapterId === active);
+          filter(tabs[(i + (e.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length]!.adapterId, query);
+        } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+          e.preventDefault();
+          const next = Math.max(0, Math.min(results.length - 1, index + (e.key === "ArrowDown" ? 1 : -1)));
+          if (next >= limit) setLimit(limit + PAGE_SIZE);
+          setCursor(next);
+        } else if (e.key === "Enter" && e.target === input.current) {
+          e.preventDefault();
+          const row = visible[index];
+          if (row) onSelect(row.adapterId, row.id);
+          else if (query.trim() && active !== "all") filter("all", query);
+        }
+      }}
+    >
+      <input
+        ref={input}
+        role="combobox"
+        aria-label="Tìm model"
+        aria-expanded="true"
+        aria-controls={listId}
+        aria-autocomplete="list"
+        aria-activedescendant={index >= 0 ? optionId(index) : undefined}
+        aria-keyshortcuts="Alt+ArrowLeft Alt+ArrowRight"
+        placeholder="Tìm model hoặc provider…"
+        value={query}
+        onChange={(e) => filter(active, e.target.value)}
+        className="m-2 min-h-9 shrink-0 rounded-lg bg-agy-canvas px-3 text-base placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 sm:text-xs"
+      />
+      <SlidingTabList activeKey={active} activeSelector='[aria-pressed="true"]' indicator="underline"
+        className="flex shrink-0 overflow-x-auto border-b border-white/[0.06]">
+        {tabs.map((tab) => (
+          <Button key={tab.adapterId} size="auto" variant="bare" tabIndex={-1}
+            aria-pressed={active === tab.adapterId}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => filter(tab.adapterId, query)}
+            className="min-h-9 shrink-0 gap-1.5 px-3 text-xs text-zinc-400 hover:text-zinc-100 aria-pressed:text-amber-200">
+            {tab.adapterId !== "all" && <DefaultProviderLogo adapterId={tab.adapterId} />}
+            {tab.label} <span className="tabular-nums">{tab.count}</span>
+          </Button>
+        ))}
+      </SlidingTabList>
+      <div className="min-h-0 overflow-y-auto overscroll-contain p-1">
+        <div role="listbox" id={listId} aria-label="Models">
+          {visible.map((row, i) => (
+            <Fragment key={row.adapterId + ":" + row.id}>
+              {i === 0 && row.pinned && <div className="px-3 py-1 text-zinc-400">Đã ghim</div>}
+              <div role="option" id={optionId(i)} aria-selected={row.selected}
+                title={providerDisplayName(row.adapterId) + " · " + row.id}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => onSelect(row.adapterId, row.id)}
+                className={cn("flex min-h-9 cursor-pointer items-center gap-2 rounded-lg px-3 hover:bg-white/[0.08]",
+                  i === index && "bg-white/[0.08]", pinned.length > 0 && i === pinned.length && "mt-1 border-t border-white/[0.08]")}>
+                {active === "all" && <DefaultProviderLogo adapterId={row.adapterId} />}
+                <span className="truncate">{row.label}</span>
+                {row.suffix && <span className="truncate text-zinc-400">{row.suffix}</span>}
+                {row.selected && <Check aria-hidden className="ml-auto size-4 shrink-0 text-agy-accent" />}
+              </div>
+            </Fragment>
+          ))}
+        </div>
+        {loading ? (
+          <div role="status" aria-label="Đang tải model" className="space-y-3 p-3 motion-safe:animate-pulse">
+            {[1, 2, 3].map((n) => <div key={n} className="h-4 w-2/3 rounded bg-white/[0.08]" />)}
+          </div>
+        ) : !results.length && (
+          <div role="status" className="p-3 text-center text-zinc-400">
+            Không tìm thấy model
+            {active !== "all" && <Button size="sm" onClick={() => filter("all", query)}>Tìm trong tất cả</Button>}
+          </div>
+        )}
+        {results.length > limit && (
+          <Button fullWidth size="sm" onClick={() => {
+            setLimit(limit + PAGE_SIZE);
+            input.current?.focus();
+          }}>Hiện thêm</Button>
+        )}
+      </div>
+    </div>,
+    document.body,
   );
 }

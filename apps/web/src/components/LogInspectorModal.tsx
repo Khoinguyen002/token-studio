@@ -21,6 +21,7 @@ import {
   RefreshCw,
   ScrollText,
   Trash2,
+  Shield,
   Wrench,
   X,
 } from "lucide-react";
@@ -386,11 +387,155 @@ function InputInspectorSection({ detail }: { detail: LlmRequestDetail }) {
   );
 }
 
+const compactNumber = new Intl.NumberFormat("en", { notation: "compact", maximumSignificantDigits: 3 });
+const compact = (n?: number) => compactNumber.format(n ?? 0);
+const seconds = (ms?: number) => ms == null ? "…" : (ms / 1000).toFixed(ms < 1000 ? 2 : 1) + "s";
+const cacheColor = (pct: number) => pct >= 70 ? "bg-emerald-400" : pct >= 30 ? "bg-amber-400" : "bg-rose-400";
+
+function cacheMetrics({ usage, status }: LlmRequestSummary) {
+  const input = usage.inputTokens ?? 0;
+  const cached = usage.cachedTokens ?? 0;
+  // Match EFFECTIVE_INPUT_SQL for providers counting cache reads separately.
+  const total = cached > input ? input + cached + (usage.cacheWriteTokens ?? 0) : input;
+  const rate = total ? cached / total : 0;
+  const cold = status === "completed" && total >= 20_000 && rate < 0.3;
+  return { total, rate, cold };
+}
+
+function requestMetrics(request: LlmRequestSummary) {
+  const { total, rate, cold } = cacheMetrics(request);
+  const { usage } = request;
+  return {
+    cold,
+    pct: rate * 100,
+    cache: total ? Math.round(rate * 100) + "%" : "—",
+    tokens: compact(total) + " in → " + compact(usage.outputTokens) + " out",
+  };
+}
+
+const requestFilters = [
+  ["all", "Tất cả"],
+  ["error", "Lỗi"],
+  ["cold", "Cold miss"],
+  ["aborted", "Aborted"],
+] as const;
+type RequestFilter = typeof requestFilters[number][0];
+
+function filterRequests(list: LlmRequestSummary[], filter: RequestFilter) {
+  if (filter === "all") return list;
+  return list.filter((r) => filter === "cold" ? cacheMetrics(r).cold : r.status === filter);
+}
+
+function RequestRow({ request: r, selected, onSelect }: {
+  request: LlmRequestSummary;
+  selected: boolean;
+  onSelect: (id: string) => void;
+}) {
+  const metrics = requestMetrics(r);
+  const model = r.actualModel || r.requestedModel || "Model chưa rõ";
+  const status = [r.httpStatus, r.status].filter(Boolean).join(" ");
+  return (
+    <button type="button" aria-current={selected} onClick={() => onSelect(r.id)}
+      className={`block w-full text-left tabular-nums px-3 py-2.5 space-y-1 transition-colors ${
+        selected ? "bg-amber-500/15" : "hover:bg-agy-surface/80"
+      }`}>
+      <span className="flex items-center gap-2 text-xs">
+        <span className="min-w-0 flex-1 truncate font-medium text-zinc-100" title={model}>
+          <span className="text-zinc-400">#{r.stepIndex}</span> {model.split("/").pop() || model}
+        </span>
+        <VpnInfo vpn={r.vpn} compact />
+        {metrics.cold || r.status === "error" ? (
+          <span className="shrink-0 rounded-full bg-rose-400 px-1.5 py-px text-[10px] font-medium text-zinc-950" title={status}>
+            {metrics.cold ? "Cold miss" : "Lỗi " + (r.httpStatus ?? "")}
+          </span>
+        ) : r.status === "aborted" ? (
+          <span className="text-[11px] text-zinc-400" title={status}>Aborted</span>
+        ) : (
+          <span title={status} className={`size-1.5 shrink-0 rounded-full ${r.status === "completed" ? "bg-emerald-400" : "bg-amber-400"}`}>
+            <span className="sr-only">{status}</span>
+          </span>
+        )}
+        <span className="text-zinc-300">{seconds(r.durationMs)}</span>
+      </span>
+      <span className="flex items-center gap-2 text-[11px] text-zinc-400">
+        <span aria-hidden className="h-1 w-10 shrink-0 overflow-hidden rounded-full bg-white/[0.10]">
+          <span className={`block h-full ${cacheColor(metrics.pct)}`} style={{ width: metrics.pct + "%" }} />
+        </span>
+        <span className="truncate">{metrics.tokens} · cache {metrics.cache}</span>
+      </span>
+    </button>
+  );
+}
+
+function RequestSummary({ detail, onToast }: { detail: LlmRequestDetail; onToast: NotifyFn }) {
+  const metrics = requestMetrics(detail);
+  const models = [...new Set([detail.requestedModel, detail.actualModel].filter(Boolean))];
+  async function copyId(id: string) {
+    try {
+      await navigator.clipboard.writeText(id);
+      onToast("Đã copy ID.", "success");
+    } catch {
+      onToast("Không copy được ID.", "error");
+    }
+  }
+  return (
+    <>
+      <div className="break-words font-medium text-zinc-100">{models.join(" → ") || "Model chưa rõ"}</div>
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-zinc-300">
+        <span>{seconds(detail.durationMs)}</span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className={`size-1.5 rounded-full ${metrics.cache === "—" ? "bg-zinc-500" : cacheColor(metrics.pct)}`} />
+          Cache {metrics.cache}
+        </span>
+        <span>{metrics.tokens}</span>
+        <span>{detail.toolCallCount} tool calls</span>
+        {detail.stopReason && <span className="break-all">Stop · {detail.stopReason}</span>}
+      </div>
+      {detail.error && <div className="break-words border-l-2 border-rose-400 pl-3 text-rose-300">{detail.error}</div>}
+      <details className="border-y border-white/[0.06] py-2">
+        <summary className="cursor-pointer py-1 font-medium text-zinc-300">Chi tiết kỹ thuật</summary>
+        <div className="mt-2 space-y-1 break-all font-mono text-[11px] text-zinc-400">
+          {([["Request ID", detail.id], ["Upstream Request ID", detail.upstreamRequestId], ["Turn ID", detail.turnId]] as const)
+            .map(([label, id]) => (
+              <div key={label}>
+                {label} · {id ? (
+                  <button type="button" className="min-h-8 text-left text-zinc-200 hover:text-amber-200"
+                    title={`Copy ${label}`} onClick={() => void copyId(id)}>
+                    {id} <Copy aria-hidden className="inline size-3" />
+                  </button>
+                ) : "—"}
+              </div>
+            ))}
+          <div>Endpoint · {detail.provider} {detail.endpoint}</div>
+          <div>Source · {detail.source} · {detail.status} {detail.httpStatus}</div>
+          <div>TTFT · {seconds(detail.ttftMs)} · Cached tokens · {compact(detail.usage.cachedTokens)}</div>
+          {(detail.providerId || detail.profileId) && (
+            <div>Gateway · {detail.providerId ?? "—"}{detail.profileId && ` · profile ${detail.profileId}`}</div>
+          )}
+          {detail.upstreamOrigin && (
+            <div>Upstream · {detail.upstreamOrigin}{detail.authHeaderMode && ` (${detail.authHeaderMode})`}</div>
+          )}
+          <VpnInfo vpn={detail.vpn} />
+        </div>
+      </details>
+    </>
+  );
+}
+
 function VpnInfo({ vpn, compact = false }: { vpn?: TurnVpnProbe; compact?: boolean }) {
   if (!vpn) return null;
   const ok = vpn.status === "Connected";
+  if (compact) {
+    const title = ["VPN", vpn.status, vpn.node, vpn.egressIp, vpn.protocol,
+      vpn.latencyMs != null && seconds(vpn.latencyMs)].filter(Boolean).join(" · ");
+    return (
+      <span title={title} role="img" aria-label={title}>
+        <Shield aria-hidden className={`size-3 ${ok ? "text-zinc-400" : "text-amber-300"}`} />
+      </span>
+    );
+  }
   return (
-    <span className={`flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] font-mono break-all ${compact ? "" : "rounded-lg border border-white/10 bg-agy-surface/60 p-3"}`}
+    <span className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] font-mono break-all rounded-lg border border-white/10 bg-agy-surface/60 p-3"
       title="IP và thời gian đo qua cùng VPN Gate của turn, không phải IP do provider xác nhận">
       <span className={ok ? "text-emerald-400" : "text-amber-300"}>VPN · {vpn.status}</span>
       <span className="text-zinc-200" title={vpn.nodeId}>{vpn.node}</span>
@@ -398,14 +543,12 @@ function VpnInfo({ vpn, compact = false }: { vpn?: TurnVpnProbe; compact?: boole
       {vpn.protocol && (
         <span className="text-zinc-400">{vpn.protocol} ({vpn.protocolSource === "observed" ? "kết nối đầu tiên" : "probe"})</span>
       )}
-      {vpn.latencyMs != null && <span className="text-zinc-400">{vpn.latencyMs} ms</span>}
-      {!compact && (
-        <span className="w-full text-zinc-400">
-          {ok ? "IP và độ trễ đo qua gate của turn" : vpn.status === "Blocked"
-            ? "Cấu hình gate bị chặn" : "Không xác minh được IP đầu ra"}
-          {vpn.nodeId && ` · ${vpn.nodeId}`}
-        </span>
-      )}
+      {vpn.latencyMs != null && <span className="text-zinc-400">{seconds(vpn.latencyMs)}</span>}
+      <span className="w-full text-zinc-400">
+        {ok ? "IP và độ trễ đo qua gate của turn" : vpn.status === "Blocked"
+          ? "Cấu hình gate bị chặn" : "Không xác minh được IP đầu ra"}
+        {vpn.nodeId && ` · ${vpn.nodeId}`}
+      </span>
     </span>
   );
 }
@@ -448,6 +591,9 @@ export function LogInspectorModal({
 
   // LLM tab state
   const [llmList, setLlmList] = useState<LlmRequestSummary[]>([]);
+  const [requestFilter, setRequestFilter] = useState<RequestFilter>("all");
+  const requestFilterRef = useRef<RequestFilter>("all");
+  const filteredRequests = filterRequests(llmList, requestFilter);
   const [selectedLlmId, setSelectedLlmId] = useState<string | null>(null);
   const [selectedDetail, setSelectedDetail] = useState<LlmRequestDetail | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
@@ -494,6 +640,28 @@ export function LogInspectorModal({
         if (llmReqSeqRef.current === seq) setLoadingDetail(false);
       });
   }, []);
+
+  const reconcileSelection = useCallback((list: LlmRequestSummary[], filter: RequestFilter) => {
+    const prev = selectedLlmIdRef.current;
+    const matches = filterRequests(list, filter);
+    if (prev && matches.some((r) => r.id === prev)) return;
+    // On narrow screens opening a detail hides the filters and list.
+    const next = window.matchMedia("(min-width: 768px)").matches ? matches[0]?.id ?? null : null;
+    if (next !== prev) selectLlm(next);
+  }, [selectLlm]);
+
+  function changeFilter(filter: RequestFilter) {
+    requestFilterRef.current = filter;
+    setRequestFilter(filter);
+    reconcileSelection(llmList, filter);
+  }
+
+  function inspectRequest(id: string) {
+    requestFilterRef.current = "all";
+    setRequestFilter("all");
+    selectLlm(id);
+    setTab("llm");
+  }
 
   const selectTurnTrace = useCallback(
     (turnId: string, nextTab: "llm" | "events" | "trace" = "trace") => {
@@ -552,15 +720,8 @@ export function LogInspectorModal({
     setStats(statsRes.stats);
     setLlmList(llmRes.requests);
     setEvents(evRes.entries);
-    const prev = selectedLlmIdRef.current;
-    const next =
-      prev && llmRes.requests.some((r) => r.id === prev)
-        ? prev
-        : (llmRes.requests[0]?.id ?? null);
-    if (next !== prev) {
-      selectLlm(next);
-    }
-  }, [scopeCurrentSession, activeSessionId, filterSub, filterLvl, searchQ, corrFilter, selectLlm]);
+    reconcileSelection(llmRes.requests, requestFilterRef.current);
+  }, [scopeCurrentSession, activeSessionId, filterSub, filterLvl, searchQ, corrFilter, reconcileSelection]);
 
   useEffect(() => {
     if (!open) return;
@@ -671,7 +832,7 @@ export function LogInspectorModal({
           </div>
           )}
 
-          <div className="flex items-center justify-between gap-2 sm:gap-3 flex-1 min-w-0 overflow-x-auto overscroll-contain scrollbar-none">
+          <div className="flex flex-wrap items-center justify-between gap-2 sm:gap-3 flex-1 min-w-0 overflow-x-auto overscroll-contain scrollbar-none">
             <SlidingTabList
               role="tablist"
               onKeyDown={handleTabListKeyDown}
@@ -735,22 +896,13 @@ export function LogInspectorModal({
 
             <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
               {stats && (
-                <div className="tabular-nums hidden xl:flex items-center gap-2 text-[11px] font-mono text-zinc-500">
-                  <span>
-                    {stats.llmRequestsCount} reqs • {stats.blobsCount} blobs ({formatBytes(stats.totalBlobBytes)})
-                  </span>
+                <div className="tabular-nums hidden xl:flex items-center gap-3 text-[11px] text-zinc-400">
                   {stats.cacheHitRate !== null && (
                     <span
                       title={`Tổng cache: ${stats.totalCachedTokens.toLocaleString()} / ${stats.totalInputTokens.toLocaleString()} • Hôm nay: ${stats.todayCacheHitRate !== null ? `${stats.todayCacheHitRate}% (${stats.todayCachedTokens.toLocaleString()} / ${stats.todayInputTokens.toLocaleString()})` : "n/a"}`}
-                      className={`inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded-full font-medium ${
-                        stats.cacheHitRate >= 70
-                          ? "bg-emerald-400 text-zinc-950"
-                          : stats.cacheHitRate >= 30
-                            ? "bg-amber-400 text-zinc-950"
-                            : "bg-rose-500 text-white"
-                      }`}
+                      className="inline-flex items-center gap-1.5"
                     >
-                      <span className="w-1.5 h-1.5 rounded-full bg-current opacity-80" />
+                      <span className={`size-1.5 rounded-full ${cacheColor(stats.cacheHitRate)}`} />
                       Cache {stats.cacheHitRate}%
                       {stats.todayCacheHitRate !== null ? ` (24h ${stats.todayCacheHitRate}%)` : ""}
                     </span>
@@ -758,8 +910,9 @@ export function LogInspectorModal({
                   {stats.coldMissCount > 0 && (
                     <span
                       title="Số request hoàn tất có >= 20k input tokens nhưng cache hit < 30%"
-                      className="px-1.5 py-0.5 rounded-full bg-rose-500 text-white"
+                      className="inline-flex items-center gap-1.5"
                     >
+                      <span className="size-1.5 rounded-full bg-rose-400" />
                       {stats.coldMissCount} cold miss{stats.coldMissCount > 1 ? "es" : ""}
                     </span>
                   )}
@@ -802,7 +955,7 @@ export function LogInspectorModal({
                 size="icon-sm"
                 variant="secondary"
                 onClick={() => void loadStatsAndLists()}
-                title="Refresh logs"
+                title={stats ? `Refresh logs · ${stats.llmRequestsCount} reqs • ${stats.blobsCount} blobs (${formatBytes(stats.totalBlobBytes)})` : "Refresh logs"}
                 aria-label="Refresh logs"
               >
                 <RefreshCw aria-hidden="true" className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
@@ -853,6 +1006,19 @@ export function LogInspectorModal({
           <div role="tabpanel" id={`${logsId}-panel-${tab}`} aria-labelledby={`${logsId}-tab-${tab}`} className="flex-1 min-h-0 flex overflow-hidden">
             {/* Left list */}
             <div className={`w-full md:w-80 shrink-0 border-r border-white/[0.08] overflow-y-auto overscroll-contain divide-y divide-white/[0.06] ${selectedLlmId ? "hidden md:block" : "block"}`}>
+              <div className="sticky top-0 z-10 bg-agy-sidebar">
+                <SlidingTabList role="group" aria-label="Lọc request" indicator="underline"
+                  activeKey={requestFilter} activeSelector='[aria-pressed="true"]'
+                  className="flex overflow-x-auto px-1">
+                  {requestFilters.map(([key, label]) => (
+                    <Button key={key} variant="bare" size="auto" aria-pressed={requestFilter === key}
+                      onClick={() => changeFilter(key)}
+                      className="min-h-9 shrink-0 gap-1 px-1.5 text-[11px] text-zinc-400 hover:text-zinc-100 aria-pressed:text-amber-200">
+                      {label} <span className="tabular-nums">{filterRequests(llmList, key).length}</span>
+                    </Button>
+                  ))}
+                </SlidingTabList>
+              </div>
               {llmList.length === 0 ? (
                 <div className="p-6 text-center text-xs text-zinc-500 space-y-2.5">
                   <div>
@@ -871,66 +1037,12 @@ export function LogInspectorModal({
                     </Button>
                   )}
                 </div>
+              ) : !filteredRequests.length ? (
+                <p role="status" className="p-6 text-center text-xs text-zinc-400">Không có request khớp bộ lọc.</p>
               ) : (
-                llmList.map((r) => {
-                  const selected = r.id === selectedLlmId;
-                  const inTok = r.usage.inputTokens ?? 0;
-                  const cachedTok = r.usage.cachedTokens ?? 0;
-                  const effectiveIn = cachedTok > inTok ? inTok + cachedTok : inTok;
-                  const hitPct =
-                    effectiveIn > 0 ? Math.min(100, Math.round((cachedTok / effectiveIn) * 100)) : null;
-                  const isColdMiss =
-                    r.status === "completed" && effectiveIn >= 20_000 && hitPct !== null && hitPct < 30;
-                  return (
-                    <button type="button"
-                      key={r.id}
-                      aria-current={selected}
-                      onClick={() => selectLlm(r.id)}
-                      className={`block w-full text-left tabular-nums p-3 cursor-pointer space-y-1 transition-colors ${
-                        selected ? "bg-amber-500/15" : "hover:bg-agy-surface/80"
-                      }`}
-                    >
-                      <span className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-mono font-medium text-zinc-100 truncate">
-                          #{r.stepIndex} {r.actualModel ?? r.requestedModel ?? r.endpoint}
-                        </span>
-                        <span className="flex items-center gap-1 shrink-0">
-                          {isColdMiss && (
-                            <span className="px-1.5 py-px rounded-full bg-rose-500 text-white text-[9.5px] font-mono font-semibold">
-                              COLD MISS
-                            </span>
-                          )}
-                          <StatusBadge status={r.status} httpStatus={r.httpStatus} />
-                        </span>
-                      </span>
-                      <span className="flex items-center justify-between text-[11px] font-mono text-zinc-500">
-                        <span className="truncate">
-                          {r.provider} • {r.endpoint}
-                        </span>
-                        <span>{r.durationMs != null ? `${(r.durationMs / 1000).toFixed(2)}s` : "…"}</span>
-                      </span>
-                      <VpnInfo vpn={r.vpn} compact />
-                      <span className="flex items-center gap-2 text-[10px] font-mono text-zinc-400">
-                        <span>in:{inTok}</span>
-                        {hitPct !== null && (
-                          <span
-                            className={
-                              hitPct >= 70
-                                ? "text-emerald-400/90"
-                                : hitPct >= 30
-                                  ? "text-amber-300/90"
-                                  : "text-rose-400/90"
-                            }
-                          >
-                            cache:{cachedTok} ({hitPct}%)
-                          </span>
-                        )}
-                        <span>out:{r.usage.outputTokens ?? 0}</span>
-                        {r.ttftMs != null && <span>ttft:{r.ttftMs}ms</span>}
-                      </span>
-                    </button>
-                  );
-                })
+                filteredRequests.map((r) => (
+                  <RequestRow key={r.id} request={r} selected={r.id === selectedLlmId} onSelect={selectLlm} />
+                ))
               )}
             </div>
 
@@ -947,6 +1059,7 @@ export function LogInspectorModal({
                 </div>
               ) : !selectedDetail ? (
                 <div className="flex-1 flex items-center justify-center text-xs text-zinc-500">
+                  <Button size="sm" className="md:hidden" onClick={() => selectLlm(null)}>← Back</Button>
                   Không tải được chi tiết request.
                 </div>
               ) : (
@@ -1022,94 +1135,10 @@ export function LogInspectorModal({
                   <div role="tabpanel" id={`${detailId}-panel-${detailSubTab}`} aria-labelledby={`${detailId}-tab-${detailSubTab}`} className="tabular-nums flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 space-y-4 text-xs">
                     {detailSubTab === "summary" && (
                       <div className="space-y-3">
-                        <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
-                          <div className="p-2.5 rounded-lg bg-agy-surface/80 border border-white/[0.08] min-w-0">
-                            <div className="text-[10px] text-zinc-500">Model (Requested → Actual)</div>
-                            <div
-                              className="font-mono text-zinc-100 mt-0.5 truncate"
-                              title={`${selectedDetail.requestedModel ?? "—"} → ${selectedDetail.actualModel ?? "—"}`}
-                            >
-                              {selectedDetail.requestedModel &&
-                              selectedDetail.actualModel &&
-                              selectedDetail.requestedModel === selectedDetail.actualModel
-                                ? selectedDetail.actualModel
-                                : `${selectedDetail.requestedModel ?? "—"} → ${selectedDetail.actualModel ?? "—"}`}
-                            </div>
-                          </div>
-                          <div className="p-2.5 rounded-lg bg-agy-surface/80 border border-white/[0.08]">
-                            <div className="text-[10px] text-zinc-500">TTFT / Duration</div>
-                            <div className="font-mono text-zinc-100 mt-0.5">
-                              {selectedDetail.ttftMs != null ? `${selectedDetail.ttftMs}ms` : "—"} /{" "}
-                              {selectedDetail.durationMs != null ? `${selectedDetail.durationMs}ms` : "—"}
-                            </div>
-                          </div>
-                          <div className="p-2.5 rounded-lg bg-agy-surface/80 border border-white/[0.08]">
-                            <div className="text-[10px] text-zinc-500">Tokens (in / cache / out)</div>
-                            <div className="font-mono text-zinc-100 mt-0.5">
-                              {selectedDetail.usage.inputTokens ?? 0} /{" "}
-                              <span className="text-emerald-400">{selectedDetail.usage.cachedTokens ?? 0}</span> /{" "}
-                              {selectedDetail.usage.outputTokens ?? 0}
-                            </div>
-                          </div>
-                          <div className="p-2.5 rounded-lg bg-agy-surface/80 border border-white/[0.08]">
-                            <div className="text-[10px] text-zinc-500">Stop Reason / Source</div>
-                            <div className="font-mono text-zinc-100 mt-0.5">
-                              {selectedDetail.stopReason ?? "—"} ({selectedDetail.source})
-                            </div>
-                          </div>
-                        </div>
-
-                        <div className="p-3 rounded-lg bg-agy-surface/65 border border-white/[0.08] font-mono text-[11px] space-y-1 text-zinc-300">
-                          <VpnInfo vpn={selectedDetail.vpn ?? llmList.find(r => r.id === selectedDetail.id)?.vpn} />
-                          <div>Request ID: {selectedDetail.id}</div>
-                          <div>Upstream Request ID: {selectedDetail.upstreamRequestId ?? "—"}</div>
-                          <div>Turn ID: {selectedDetail.turnId ?? "—"}</div>
-                          <div>Endpoint: {selectedDetail.provider} {selectedDetail.endpoint}</div>
-                          {(selectedDetail.providerId || selectedDetail.profileId) && (
-                            <div>
-                              Gateway: {selectedDetail.providerId ?? "—"}
-                              {selectedDetail.profileId ? ` · profile ${selectedDetail.profileId}` : ""}
-                            </div>
-                          )}
-                          {selectedDetail.upstreamOrigin && (
-                            <div>
-                              Upstream: {selectedDetail.upstreamOrigin}
-                              {selectedDetail.authHeaderMode
-                                ? ` (${selectedDetail.authHeaderMode})`
-                                : ""}
-                            </div>
-                          )}
-                          {selectedDetail.error && (
-                            <div className="text-rose-300 pt-1">Error: {selectedDetail.error}</div>
-                          )}
-                        </div>
-
-                        {/* Quick jump strip to System Prompt, Tools & Chat History */}
-                        <div className="flex flex-wrap items-center gap-2">
-                          <Button
-                            variant="bare"
-                            size="auto"
-                            align="start"
-                            onClick={() => setDetailSubTab("input")}
-                            className="min-h-9 sm:min-h-0 px-3 py-2 sm:px-2.5 sm:py-1.5 bg-amber-500/15 border border-amber-400/30 text-amber-200 hover:bg-amber-500/25 text-xs"
-                          >
-                            <span className="whitespace-normal text-left">
-                              Xem System Prompt, {selectedDetail.tools?.length ?? 0} Tools & {selectedDetail.messages?.length ?? 0} Messages →
-                            </span>
-                          </Button>
-                          <Button
-                            variant="bare"
-                            size="auto"
-                            align="start"
-                            onClick={() => setDetailSubTab("output")}
-                            className="min-h-9 sm:min-h-0 px-3 py-2 sm:px-2.5 sm:py-1.5 bg-agy-surface border border-white/[0.08] text-zinc-200 hover:bg-agy-elevated text-xs"
-                          >
-                            <span className="whitespace-normal text-left">
-                              Xem Output ({selectedDetail.response?.toolCalls?.length ?? 0} tool calls) →
-                            </span>
-                          </Button>
-                        </div>
-
+                        <RequestSummary key={selectedDetail.id} onToast={onToast} detail={{
+                          ...selectedDetail,
+                          vpn: selectedDetail.vpn ?? llmList.find((r) => r.id === selectedDetail.id)?.vpn,
+                        }} />
                         {selectedDetail.params && Object.keys(selectedDetail.params).length > 0 && (
                           <div>
                             <div className="text-[11px] font-semibold text-zinc-400 mb-1">
@@ -1412,8 +1441,7 @@ export function LogInspectorModal({
                               variant="bare"
                               size="auto"
                               onClick={() => {
-                                selectLlm(ev.llmRequestId!);
-                                setTab("llm");
+                                inspectRequest(ev.llmRequestId!);
                               }}
                               className="min-h-8 sm:min-h-0 px-1.5 py-1 sm:p-0 text-[10px] text-amber-400 hover:underline ml-1"
                             >
@@ -1468,8 +1496,7 @@ export function LogInspectorModal({
                         <button type="button"
                           key={r.id}
                           onClick={() => {
-                            selectLlm(r.id);
-                            setTab("llm");
+                            inspectRequest(r.id);
                           }}
                           className="w-full text-left tabular-nums p-2.5 rounded-lg bg-agy-surface/80 hover:bg-white/[0.05] border border-white/[0.08] cursor-pointer flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 sm:gap-3 text-xs font-mono"
                         >
@@ -1480,10 +1507,10 @@ export function LogInspectorModal({
                           </span>
                           <span className="flex flex-wrap items-center gap-x-3 gap-y-1 shrink-0 text-[11px] text-zinc-400">
                             <span>
-                              in:{r.usage.inputTokens ?? 0} / cache:{r.usage.cachedTokens ?? 0} / out:{r.usage.outputTokens ?? 0}
+                              {requestMetrics(r).tokens} · cache {requestMetrics(r).cache}
                             </span>
-                            {r.ttftMs != null && <span>ttft:{r.ttftMs}ms</span>}
-                            {r.durationMs != null && <span>{(r.durationMs / 1000).toFixed(2)}s</span>}
+                            {r.ttftMs != null && <span>ttft {seconds(r.ttftMs)}</span>}
+                            {r.durationMs != null && <span>{seconds(r.durationMs)}</span>}
                             <StatusBadge status={r.status} httpStatus={r.httpStatus} />
                           </span>
                         </button>
