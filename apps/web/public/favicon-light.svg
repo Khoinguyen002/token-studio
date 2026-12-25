@@ -1,18 +1,14 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="48 48 416 416" fill="none">
   <defs>
-    <linearGradient id="fl-top" x1="8" y1="6" x2="54" y2="36" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#3c4352" />
-      <stop offset="100%" stop-color="#111318" />
+    <linearGradient id="k-fl-top" x1="112" y1="84" x2="404" y2="294" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#181b22" />
+      <stop offset="100%" stop-color="#0d0f14" />
     </linearGradient>
-    <linearGradient id="fl-bot" x1="8" y1="40" x2="56" y2="58" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#6b7280" />
+    <linearGradient id="k-fl-bot" x1="112" y1="245" x2="408" y2="428" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4b5364" />
       <stop offset="100%" stop-color="#272b34" />
     </linearGradient>
   </defs>
-  <!-- Upper dark graphite piece -->
-  <polygon points="10,6 22,6 22,25 41,6 54,6 30,29 10,39" fill="url(#fl-top)" />
-  <!-- Lower beveled graphite piece -->
-  <polygon points="10,43 34,31 55,58 41,58 26,39 22,41 22,58 10,58" fill="url(#fl-bot)" />
-  <polygon points="13,45 19,42 19,55 13,55" fill="#111318" />
-  <polygon points="27,40 33,35 50,55 43,55" fill="#111318" />
+  <polygon points="112,84 196,84 196,200 312,84 404,84 276,212 112,294" fill="url(#k-fl-top)" />
+  <polygon points="112,326 274,245 408,428 314,428 219,298 196,310 196,428 112,428" fill="url(#k-fl-bot)" />
 </svg>

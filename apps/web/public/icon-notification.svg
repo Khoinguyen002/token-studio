@@ -1,7 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
-  <!-- High-legibility monochrome notification icon (Android / PWA / Small badge) -->
-  <path
-    d="M4 2.5H8.5V9.5L15.4 2.5H20.4L11.6 11.1L4 14.9V2.5ZM4 16.9L12.8 12.5L20.6 21.5H15.3L10.1 15.1L8.5 15.9V21.5H4V16.9Z"
-    fill="#ffffff"
-  />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="48 48 416 416" fill="none">
+  <polygon points="112,84 196,84 196,200 312,84 404,84 276,212 112,294" fill="#ffffff" />
+  <polygon points="112,326 274,245 408,428 314,428 219,298 196,310 196,428 112,428" fill="#ffffff" />
 </svg>

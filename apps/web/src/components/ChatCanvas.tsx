@@ -1310,7 +1310,7 @@ export function ChatCanvas({
         />
         <div className="max-w-md space-y-5 relative z-10">
           <div className="w-12 h-12 rounded-2xl bg-agy-surface border border-white/[0.09] flex items-center justify-center mx-auto shadow-[0_8px_24px_rgba(0,0,0,0.35)] overflow-hidden">
-            <img src="/icon-dark.svg" alt="" aria-hidden="true" className="w-12 h-12 object-cover" />
+            <img src="/icon-192.png" alt="" aria-hidden="true" className="w-12 h-12 object-cover" />
           </div>
           <div className="space-y-2">
             <h1 className="text-xl font-semibold tracking-tight text-zinc-100">K Studio</h1>

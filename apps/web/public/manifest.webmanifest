@@ -4,7 +4,7 @@
   "description": "Personal AI-Native Web IDE & Agent Workspace",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#09090b",
+  "background_color": "#08090c",
   "theme_color": "#09090b",
   "icons": [
     {
