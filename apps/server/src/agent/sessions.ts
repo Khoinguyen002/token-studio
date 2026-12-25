@@ -112,6 +112,7 @@ import {
   runMuse,
   type MuseService,
 } from "./muse.js";
+import { buildMuseOriginSubagentSystemGuard } from "../subagents/muse-origin-guard.js";
 
 function isCodexHubAdapter(id: AdapterId): boolean {
   return id === "codex" || id === "codex-openai";
@@ -2177,7 +2178,11 @@ export class AgentSessionManager {
         );
         return;
       }
-      if (params.permissionMode !== "plan") {
+      if (session.sessionType === "sub") {
+        if (params.permissionMode !== "plan") {
+          params = { ...params, permissionMode: "plan" };
+        }
+      } else if (params.permissionMode !== "plan" && params.permissionMode !== "acceptEdits") {
         params = { ...params, permissionMode: "plan" };
       }
     }
@@ -3270,8 +3275,9 @@ export class AgentSessionManager {
         ) {
           throw Error("Muse cần chạy trong một project có thư mục riêng.");
         }
-        // Muse runs strictly as a read-only Planner in K Studio (shared-account safety)
-        const writable = false;
+        const isMuseSandbox =
+          session.sessionType !== "sub" && params.permissionMode === "acceptEdits";
+        const writable = isMuseSandbox;
         const museSvc = this.taskServices?.museService ?? getDefaultMuseService();
         const sameMuseOwner =
           session.externalSessionAdapterId === "muse" &&
@@ -3368,6 +3374,8 @@ export class AgentSessionManager {
             emit: adapterEmit,
             signal: abortController.signal,
             writable,
+            autoApproveWrites: isMuseSandbox,
+            sandboxExec: isMuseSandbox,
             isSubagent: session.sessionType === "sub",
             redactPromptInsteadOfThrow: trigger === "subagent",
             onSlotAcquired: () => {
@@ -3875,8 +3883,23 @@ export class AgentSessionManager {
             : isBuiltinDisabled("studio_node")
               ? "disabled"
               : "unavailable";
+      const museOriginGuardBlock = (() => {
+        if (session.sessionType !== "sub" || !session.parentSessionId) return "";
+        const parentSession = this.repo.getSession(session.parentSessionId);
+        const parentTurn = session.parentTurnId
+          ? this.repo.getTurnById(session.parentSessionId, session.parentTurnId)
+          : null;
+        if (parentTurn?.adapterId !== "muse" && parentSession?.adapterId !== "muse") {
+          return "";
+        }
+        const latestUserTurn = this.repo.getLatestUserTurn(session.parentSessionId);
+        return buildMuseOriginSubagentSystemGuard({
+          trustedUserRequest: latestUserTurn?.prompt ?? null,
+        });
+      })();
       const effectiveSystemPrompt = [
         baseSystemPrompt,
+        museOriginGuardBlock,
         studioContextPromptBlock({
           session,
           nodeName: effectiveNodeMcp?.nodeName ?? resolvedNodeName,

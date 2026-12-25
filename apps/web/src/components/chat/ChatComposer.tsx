@@ -271,6 +271,29 @@ function formatSubagentTargetDirective(target: SubagentModelTarget): string {
   return `[Subagent target selected in UI: ${parts.join(", ")} — pass these exact values to studio_subagent:spawn_subagent]`;
 }
 
+export const MUSE_PERMISSION_MODES: Array<{
+  id: PermissionMode;
+  label: string;
+  desc: string;
+  icon: typeof Shield;
+  tone: string;
+}> = [
+  {
+    id: "plan",
+    label: "Read-only",
+    desc: "Chỉ đọc file & điều phối subagent, không sửa code hay chạy lệnh",
+    icon: Lock,
+    tone: "text-zinc-300",
+  },
+  {
+    id: "acceptEdits",
+    label: "Sandbox",
+    desc: "Tự sửa/xoá file trong dự án & chạy npm/pnpm trong Docker không mạng",
+    icon: Shield,
+    tone: "text-amber-200/80",
+  },
+];
+
 export const SANDBOX_MODES: Array<{
   id: PermissionMode;
   label: string;
@@ -689,11 +712,12 @@ export const ChatComposer = memo(function ChatComposer({
   }, [openMenu]);
 
   const isMuse = adapterId === "muse";
+  const isMuseSubagentSession = isMuse && session.sessionType === "sub";
   useEffect(() => {
-    if (isMuse && openMenu === "mode") {
+    if (isMuseSubagentSession && openMenu === "mode") {
       setOpenMenu(null);
     }
-  }, [isMuse, openMenu]);
+  }, [isMuseSubagentSession, openMenu]);
   const isAgyAcp = adapterId === "agy-acp";
   const isCodexOpenAi = adapterId === "codex-openai";
   const isClaudeCode = adapterId === "claude-code";
@@ -1924,8 +1948,11 @@ export const ChatComposer = memo(function ChatComposer({
   };
 
   const selectedAdapter = adapters.find((a) => a.id === adapterId);
-  const normalizedMode: PermissionMode =
-    permissionMode === "dontAsk"
+  const normalizedMode: PermissionMode = isMuse
+    ? !isMuseSubagentSession && permissionMode === "acceptEdits"
+      ? "acceptEdits"
+      : "plan"
+    : permissionMode === "dontAsk"
       ? "acceptEdits"
       : !isAgyAcp && (permissionMode === "default" || permissionMode === "auto")
         ? "acceptEdits"
@@ -1943,6 +1970,7 @@ export const ChatComposer = memo(function ChatComposer({
   }, [useLiveAgyRuntime, agyRuntime?.configOptions, agyNodeStatus?.modes]);
 
   const visibleModes = useMemo(() => {
+    if (isMuse) return MUSE_PERMISSION_MODES;
     if (!isAgyAcp) return SANDBOX_MODES;
     const normKey = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
     const advertisedByKey = new Map(advertisedAgyModes.map((o) => [normKey(o.value), o]));
@@ -1954,7 +1982,7 @@ export const ChatComposer = memo(function ChatComposer({
       const adv = item.acpValue ? advertisedByKey.get(normKey(item.acpValue)) : undefined;
       return adv?.description ? { ...item, desc: adv.description } : item;
     });
-  }, [isAgyAcp, advertisedAgyModes]);
+  }, [isMuse, isAgyAcp, advertisedAgyModes]);
 
   const activeModeMeta =
     visibleModes.find((m) => m.id === normalizedMode) ??
@@ -4807,13 +4835,13 @@ export const ChatComposer = memo(function ChatComposer({
                                 <div className="flex items-center justify-between gap-2">
                                   <span className="text-zinc-500">Remote MCP</span>
                                   <span className="font-mono text-coastal-300">
-                                    k-studio · {museStatus?.toolNames?.length ?? 18} tools
+                                    k-studio · {museStatus?.toolNames?.length ?? 24} tools
                                   </span>
                                 </div>
                                 <p className="pt-1 text-[10.5px] leading-snug text-zinc-500">
                                   {isSubagentPicker
                                     ? "Subagent Muse chạy chế độ Planner chỉ đọc (read-only), tối đa 1 lượt đồng thời / tài khoản."
-                                    : "Chế độ Planner chỉ đọc (read-only) · tối đa 1 lượt đồng thời / tài khoản · giao việc cho subagent luôn cần duyệt tay."}
+                                    : "Chọn Read-only (Planner) hoặc Sandbox (tự sửa/xoá file & chạy npm/pnpm trong Docker không mạng). Subagent tự động duyệt, tối đa acceptEdits kèm prompt guard."}
                                 </p>
                               </div>
                             </div>
@@ -5916,7 +5944,7 @@ export const ChatComposer = memo(function ChatComposer({
               </div>
 
               {/* Custom Sandbox / Permission Mode Popover */}
-              {!isMuse && (
+              {!isMuseSubagentSession && (
               <div ref={modeMenuRef} className="sm:relative shrink-0">
                 <Button
                   ref={modeTriggerRef}

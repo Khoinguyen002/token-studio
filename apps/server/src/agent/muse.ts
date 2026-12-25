@@ -74,6 +74,14 @@ import {
   StreamingRedactor,
   stripBlockedGitDiffSections,
 } from "./muse-guard.js";
+import {
+  buildMuseSandboxDockerCommand,
+  formatMuseSandboxOutput,
+  MUSE_SANDBOX_DEFAULT_TIMEOUT_SEC,
+  MuseSandboxExecArgs,
+  resolveMuseSandboxImage,
+  validateMuseSandboxArgs,
+} from "./muse-sandbox.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PYTHON_BIN = "/home/admin/tools/muse-venv/bin/python";
@@ -119,9 +127,11 @@ export const MUSE_TOOL_NAMES = [
   "node_git_diff",
   "node_git_log",
   "node_edit",
+  "node_edit_batch",
   "node_write",
   "node_mkdir",
   "node_delete",
+  "node_sandbox_exec",
 ] as const;
 
 export const MUSE_READ_ONLY_TOOL_NAMES = [
@@ -148,8 +158,6 @@ export const MUSE_SUBAGENT_TOOL_NAMES = [
 export const MUSE_SKILL_TOOL_NAMES = STUDIO_SKILLS_TOOL_NAMES;
 
 const SKILL_TOOL_DEFINITIONS = getSkillsToolDefinitions({ withLeaseToken: true });
-
-const MUSE_READ_ONLY_TOOL_SET = new Set<string>(MUSE_READ_ONLY_TOOL_NAMES);
 
 const LEASE_TOKEN_PROP = {
   type: "string",
@@ -280,7 +288,7 @@ const ALL_TOOL_DEFINITIONS = [
   },
   {
     name: "node_edit",
-    description: "Replace exact text inside a project file (requires user approval; blocks editing secret lines).",
+    description: "Replace exact text inside a project file (auto-approved in Sandbox mode; blocks editing secret lines).",
     inputSchema: withLeaseToken({
       type: "object",
       properties: {
@@ -295,8 +303,36 @@ const ALL_TOOL_DEFINITIONS = [
     }),
   },
   {
+    name: "node_edit_batch",
+    description: "Apply 1..50 sequential exact text replacements to a single project file atomically (auto-approved in Sandbox mode; blocks editing secret lines).",
+    inputSchema: withLeaseToken({
+      type: "object",
+      properties: {
+        path: { type: "string" },
+        edits: {
+          type: "array",
+          minItems: 1,
+          maxItems: 50,
+          items: {
+            type: "object",
+            properties: {
+              oldString: { type: "string" },
+              newString: { type: "string" },
+              replaceAll: { type: "boolean" },
+            },
+            required: ["oldString", "newString"],
+            additionalProperties: false,
+          },
+        },
+        expectedHash: { type: "string", description: "sha256 or opaque revision from node_read." },
+      },
+      required: ["path", "edits"],
+      additionalProperties: false,
+    }),
+  },
+  {
     name: "node_write",
-    description: "Create or overwrite a UTF-8 text file inside the project (requires user approval and atomic check).",
+    description: "Create or overwrite a UTF-8 text file inside the project (auto-approved in Sandbox mode; blocks overwriting files with redacted secrets).",
     inputSchema: withLeaseToken({
       type: "object",
       properties: {
@@ -310,7 +346,7 @@ const ALL_TOOL_DEFINITIONS = [
   },
   {
     name: "node_mkdir",
-    description: "Create a directory inside the project (requires user approval).",
+    description: "Create a directory inside the project (auto-approved in Sandbox mode).",
     inputSchema: withLeaseToken({
       type: "object",
       properties: { path: { type: "string" } },
@@ -320,7 +356,7 @@ const ALL_TOOL_DEFINITIONS = [
   },
   {
     name: "node_delete",
-    description: "Delete a single file or empty directory inside the project (requires user approval; no recursive delete).",
+    description: "Delete a single file or empty directory inside the project (auto-approved in Sandbox mode; no recursive delete).",
     inputSchema: withLeaseToken({
       type: "object",
       properties: { path: { type: "string" } },
@@ -328,11 +364,28 @@ const ALL_TOOL_DEFINITIONS = [
       additionalProperties: false,
     }),
   },
+  {
+    name: "node_sandbox_exec",
+    description:
+      "Run npm or pnpm offline inside a hardened Docker Sandbox (--network=none, .env/secrets masked, .git and node_modules/.pnpm read-only). Only available in Sandbox mode on Linux main sessions.",
+    inputSchema: withLeaseToken({
+      type: "object",
+      properties: {
+        bin: { type: "string", enum: ["npm", "pnpm"] },
+        args: {
+          type: "array",
+          minItems: 1,
+          maxItems: 32,
+          items: { type: "string" },
+        },
+        cwd: { type: "string", description: "Optional relative subdirectory inside the project." },
+        timeoutSec: { type: "integer", minimum: 5, maximum: 180 },
+      },
+      required: ["bin", "args"],
+      additionalProperties: false,
+    }),
+  },
 ];
-
-const READ_ONLY_TOOL_DEFINITIONS = ALL_TOOL_DEFINITIONS.filter((t) =>
-  MUSE_READ_ONLY_TOOL_SET.has(t.name),
-);
 
 const SUBAGENT_TOOL_DEFINITIONS = [
   {
@@ -354,7 +407,7 @@ const SUBAGENT_TOOL_DEFINITIONS = [
   {
     name: "spawn_subagent",
     description:
-      "Delegate an implementation/test task asynchronously to an execution subagent (auto-approved; returns immediately — Hub wakes you up automatically when finished). Prefer a provider's pinnedModel (pinned: true) when the user did not specify another model. Never choose adapterId='muse'.",
+      "Delegate an implementation/test task asynchronously to an execution subagent (auto-approved; returns immediately — Hub wakes you up automatically when finished). Prefer a provider's pinnedModel (pinned: true) when the user did not specify another model. Never choose adapterId='muse'. Max permissionMode is 'acceptEdits'.",
     inputSchema: withLeaseToken({
       type: "object",
       properties: {
@@ -370,7 +423,7 @@ const SUBAGENT_TOOL_DEFINITIONS = [
         thinkingLevel: { type: "string" },
         permissionMode: {
           type: "string",
-          enum: ["plan", "acceptEdits", "bypassPermissions"],
+          enum: ["plan", "acceptEdits"],
         },
       },
       required: ["role", "prompt"],
@@ -446,8 +499,6 @@ const SUBAGENT_TOOL_DEFINITIONS = [
   },
 ];
 
-const PLANNER_TOOL_DEFINITIONS = [...READ_ONLY_TOOL_DEFINITIONS, ...SUBAGENT_TOOL_DEFINITIONS];
-
 const TreeArgs = z.object({
   path: z.string().max(4096).optional(),
   maxDepth: z.number().int().min(1).max(8).optional(),
@@ -496,6 +547,16 @@ const EditArgs = z.object({
   replaceAll: z.boolean().optional(),
   expectedHash: z.string().trim().min(1).max(128).optional(),
 });
+const EditBatchOpArgs = z.object({
+  oldString: z.string().min(1).max(512_000),
+  newString: z.string().max(512_000),
+  replaceAll: z.boolean().optional(),
+});
+const EditBatchArgs = z.object({
+  path: z.string().min(1).max(4096),
+  edits: z.array(EditBatchOpArgs).min(1).max(50),
+  expectedHash: z.string().trim().min(1).max(128).optional(),
+});
 const WriteArgs = z.object({
   path: z.string().min(1).max(4096),
   content: z.string().max(512_000),
@@ -513,7 +574,7 @@ const SpawnSubagentArgs = z.object({
   model: z.string().trim().min(1).max(200).optional(),
   accountId: z.string().trim().min(1).max(120).optional(),
   thinkingLevel: z.string().trim().min(1).max(64).optional(),
-  permissionMode: z.enum(["plan", "acceptEdits", "bypassPermissions"]).optional(),
+  permissionMode: z.enum(["plan", "acceptEdits"]).optional(),
 });
 const SendToSubagentArgs = z.object({
   subagentId: z.string().trim().min(1).max(120),
@@ -1316,6 +1377,7 @@ export interface MuseSubagentBridge {
   sendToSubagent(
     ctx: {
       sessionId: string;
+      turnId?: string;
       permissionMode: PermissionMode;
       allowElevatedFromMusePlanner?: boolean;
     },
@@ -1527,6 +1589,8 @@ export interface MuseRunInput {
   emit: (e: StudioEvent) => void;
   signal: AbortSignal;
   writable: boolean;
+  autoApproveWrites?: boolean;
+  sandboxExec?: boolean;
   isSubagent?: boolean;
   redactPromptInsteadOfThrow?: boolean;
   onSlotAcquired?: () => void;
@@ -1564,6 +1628,8 @@ interface MuseLease {
   projectPath: string;
   projectName: string;
   writable: boolean;
+  autoApproveWrites: boolean;
+  sandboxExec: boolean;
   isSubagent: boolean;
   sf: Pick<SfClient, "fsRequest"> & Partial<Pick<SfClient, "exec" | "getNode">>;
   emit: (e: StudioEvent) => void;
@@ -1976,6 +2042,7 @@ export class MuseService {
       projectPath: lease.projectPath,
       projectName: lease.projectName,
       writable: lease.writable,
+      sandboxExec: lease.sandboxExec,
       expiresAt: lease.expiresAt,
       inFlightMcpCalls: lease.inFlightMcpCalls,
     };
@@ -2007,7 +2074,7 @@ export class MuseService {
       endpointUrl: this.resolveEndpointUrl(c),
       tokenFingerprint: fingerprintToken(this.token),
       toolNames: [
-        ...MUSE_READ_ONLY_TOOL_NAMES,
+        ...MUSE_TOOL_NAMES,
         ...(this.subagentManager ? MUSE_SUBAGENT_TOOL_NAMES : []),
         ...(skillsEnabled ? MUSE_SKILL_TOOL_NAMES : []),
       ],
@@ -3163,7 +3230,9 @@ export class MuseService {
           projectId: input.projectId,
           projectPath: scope.nodePath,
           projectName,
-          writable: input.writable,
+          writable: Boolean(input.writable && !input.isSubagent),
+          autoApproveWrites: Boolean(input.writable && !input.isSubagent && input.autoApproveWrites),
+          sandboxExec: Boolean(input.writable && !input.isSubagent && input.sandboxExec),
           isSubagent: Boolean(input.isSubagent),
           sf: input.sf ?? this.sfFallback!,
           emit: input.emit,
@@ -3206,12 +3275,18 @@ export class MuseService {
           const skillsHintPlanner = skillsMcpEnabled
             ? " và 3 tool đọc skills/rules (skill_list, skill_read, skill_read_file)"
             : "";
-          const modeTag = input.writable ? "" : " · mode: read-only · role: planner";
+          const modeTag = input.writable
+            ? input.sandboxExec
+              ? " · mode: sandbox (auto-edit + docker npm/pnpm)"
+              : " · mode: edit"
+            : " · mode: read-only · role: planner";
           const modeInstruction = input.writable
-            ? `Khi cần xem/tìm/sửa code trong workspace hiện tại, gọi tool của connector k-studio kèm đúng leaseToken trên${skillsHintWritable}. Nếu chỉ trò chuyện bình thường thì trả lời thẳng. Trả lời ngắn gọn bằng tiếng Việt.`
+            ? input.sandboxExec && !input.isSubagent
+              ? `Vai trò của bạn trong K Studio đang chạy ở chế độ SANDBOX (tự động duyệt sửa/tạo/xoá file trong project qua node_edit, node_edit_batch, node_write, node_mkdir, node_delete và chạy lệnh npm/pnpm offline qua node_sandbox_exec trong Docker --network=none, .env bị che, .git chỉ đọc). Dùng các tool của connector k-studio${skillsHintWritable} kèm đúng leaseToken trên để đọc/sửa/kiểm chứng trực tiếp trong project. Khi cần tác vụ có mạng (như pnpm install), toolchain ngoài Node/pnpm, hoặc git commit/push, gọi list_subagent_models rồi spawn_subagent (ưu tiên pinnedModel / pinned: true nếu user không chỉ định khác, tối đa permissionMode='acceptEdits', KHÔNG chọn adapterId='muse') rồi kết thúc lượt để Hub đánh thức khi subagent xong. KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt.`
+              : `Khi cần xem/tìm/sửa code trong workspace hiện tại, gọi tool của connector k-studio kèm đúng leaseToken trên${skillsHintWritable}. KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Nếu chỉ trò chuyện bình thường thì trả lời thẳng. Trả lời ngắn gọn bằng tiếng Việt.`
             : canOrchestrateSubagents
-              ? `Vai trò của bạn trong K Studio là Planner / Orchestrator / Reviewer CHỈ ĐỌC (không có quyền tự ghi/sửa/xoá file hay chạy lệnh shell). Dùng 8 tool đọc của connector k-studio (node_tree, node_list, node_glob, node_grep, node_read, node_git_status, node_git_diff, node_git_log)${skillsHintPlanner} kèm đúng leaseToken trên để kiểm chứng repo. Khi cần sửa code, chạy build hoặc test, gọi list_subagent_models (đã sắp theo thứ tự provider của người dùng, mỗi provider có thể có pinnedModel / model có pinned: true) rồi gọi spawn_subagent (mặc định permissionMode='acceptEdits', KHÔNG chọn adapterId='muse'). Chọn model theo thứ tự ưu tiên: (1) nếu người dùng đã chỉ định target qua /subagent hoặc nêu rõ model/provider thì truyền đúng adapterId/accountId/model/thinkingLevel đó; (2) nếu không, ƯU TIÊN dùng pinnedModel (model có pinned: true) của provider khả dụng đầu tiên có ghim model trong list_subagent_models (truyền đúng adapterId, model và accountId nếu có); (3) nếu chưa provider nào ghim model thì mới chọn model mặc định phù hợp. Sau khi spawn_subagent (tự động duyệt và chạy ngay), KẾT THÚC LƯỢT ngay (chạy bất đồng bộ) — K Studio sẽ tự đánh thức bạn kèm [SUBAGENT NOTIFICATION] khi subagent xong để bạn review lại bằng node_git_diff / node_read / read_subagent và dùng send_to_subagent nếu cần sửa tiếp hoặc close_subagent khi hoàn tất. KHÔNG gọi node_edit/node_write/node_mkdir/node_delete. KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt.`
-              : `Vai trò của bạn trong K Studio là Planner / Reviewer CHỈ ĐỌC (read-only, không có quyền ghi/sửa/xoá file hay chạy lệnh shell). Chỉ dùng 8 tool đọc của connector k-studio (node_tree, node_list, node_glob, node_grep, node_read, node_git_status, node_git_diff, node_git_log)${skillsHintPlanner} kèm đúng leaseToken trên để kiểm chứng thực tế trên repo, rồi đưa kế hoạch triển khai chi tiết (file/symbol, thay đổi đề xuất, bước verify, rủi ro) để agent khác thực thi. KHÔNG gọi node_edit/node_write/node_mkdir/node_delete. KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt.`;
+              ? `Vai trò của bạn trong K Studio là Planner / Orchestrator / Reviewer CHỈ ĐỌC (không có quyền tự ghi/sửa/xoá file hay chạy lệnh shell). Dùng 8 tool đọc của connector k-studio (node_tree, node_list, node_glob, node_grep, node_read, node_git_status, node_git_diff, node_git_log)${skillsHintPlanner} kèm đúng leaseToken trên để kiểm chứng repo. Khi cần sửa code, chạy build hoặc test, gọi list_subagent_models (đã sắp theo thứ tự provider của người dùng, mỗi provider có thể có pinnedModel / model có pinned: true) rồi gọi spawn_subagent (mặc định và tối đa permissionMode='acceptEdits', KHÔNG chọn adapterId='muse'). Chọn model theo thứ tự ưu tiên: (1) nếu người dùng đã chỉ định target qua /subagent hoặc nêu rõ model/provider thì truyền đúng adapterId/accountId/model/thinkingLevel đó; (2) nếu không, ƯU TIÊN dùng pinnedModel (model có pinned: true) của provider khả dụng đầu tiên có ghim model trong list_subagent_models (truyền đúng adapterId, model và accountId nếu có); (3) nếu chưa provider nào ghim model thì mới chọn model mặc định phù hợp. Sau khi spawn_subagent (tự động duyệt và chạy ngay), KẾT THÚC LƯỢT ngay (chạy bất đồng bộ) — K Studio sẽ tự đánh thức bạn kèm [SUBAGENT NOTIFICATION] khi subagent xong để bạn review lại bằng node_git_diff / node_read / read_subagent và dùng send_to_subagent nếu cần sửa tiếp hoặc close_subagent khi hoàn tất. KHÔNG gọi node_edit/node_edit_batch/node_write/node_mkdir/node_delete/node_sandbox_exec. KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt.`
+              : `Vai trò của bạn trong K Studio là Planner / Reviewer CHỈ ĐỌC (read-only, không có quyền ghi/sửa/xoá file hay chạy lệnh shell). Chỉ dùng 8 tool đọc của connector k-studio (node_tree, node_list, node_glob, node_grep, node_read, node_git_status, node_git_diff, node_git_log)${skillsHintPlanner} kèm đúng leaseToken trên để kiểm chứng thực tế trên repo, rồi đưa kế hoạch triển khai chi tiết (file/symbol, thay đổi đề xuất, bước verify, rủi ro) để agent khác thực thi. KHÔNG gọi node_edit/node_edit_batch/node_write/node_mkdir/node_delete/node_sandbox_exec. KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt.`;
           const hasPreambleContext = Boolean(
             sanitizedWorkspaceSkills || sanitizedHandover || sanitizedActivatedSkills,
           );
@@ -3398,18 +3473,11 @@ export class MuseService {
       );
     }
     if (rpcMethod === "tools/list") {
-      const liveLeases = [...this.activeLeases.values()].filter(
-        (l) => Date.now() <= l.expiresAt && !l.signal.aborted,
-      );
-      const singleWritable =
-        liveLeases.length === 1 && liveLeases[0]!.writable ? liveLeases[0]! : null;
-      const baseTools = singleWritable
-        ? this.subagentManager && !singleWritable.isSubagent
-          ? [...ALL_TOOL_DEFINITIONS, ...SUBAGENT_TOOL_DEFINITIONS]
-          : ALL_TOOL_DEFINITIONS
-        : this.subagentManager
-          ? PLANNER_TOOL_DEFINITIONS
-          : READ_ONLY_TOOL_DEFINITIONS;
+      // Expose a stable superset so Muse connector caching and concurrent multi-account leases
+      // never drop tools; enforce per-lease write/sandbox/subagent rights inside tools/call.
+      const baseTools = this.subagentManager
+        ? [...ALL_TOOL_DEFINITIONS, ...SUBAGENT_TOOL_DEFINITIONS]
+        : ALL_TOOL_DEFINITIONS;
       const tools = isSkillsMcpEnabled(this.getStoredConfig())
         ? [...baseTools, ...SKILL_TOOL_DEFINITIONS]
         : baseTools;
@@ -4068,18 +4136,20 @@ export class MuseService {
           }
         }
 
-        const approved = await this.enqueueApproval(
-          lease,
-          {
-            kind: "edit",
-            path: scoped.displayPath,
-            before: parsed.data.oldString,
-            text: parsed.data.newString,
-            summary: `Sửa file ${scoped.displayPath}`,
-          },
-          reqSignal,
-        );
-        if (!approved) return errOut("User denied edit");
+        if (!lease.autoApproveWrites) {
+          const approved = await this.enqueueApproval(
+            lease,
+            {
+              kind: "edit",
+              path: scoped.displayPath,
+              before: parsed.data.oldString,
+              text: parsed.data.newString,
+              summary: `Sửa file ${scoped.displayPath}`,
+            },
+            reqSignal,
+          );
+          if (!approved) return errOut("User denied edit");
+        }
         if (lease.signal.aborted) return errOut("Muse lease aborted.");
 
         const writeRes = await lease.sf.fsRequest(
@@ -4111,6 +4181,152 @@ export class MuseService {
           return mcpToolOk({ ok: true, path: scoped.displayPath, revision: nextRev, replacements: writeRes.replacements });
         }
         return mcpToolOk({ ok: true, path: scoped.displayPath, sha256: writeRes.sha256, replacements: writeRes.replacements });
+      }
+
+      case "node_edit_batch": {
+        if (!lease.writable) return errOut("plan mode: edits are disabled");
+        const parsed = EditBatchArgs.safeParse(rawArgs);
+        if (!parsed.success) return errOut("Invalid args for node_edit_batch");
+        const scoped = resolveNodeScopedPath(lease.projectPath, parsed.data.path, false);
+        if (!scoped.ok) return errOut(scoped.error);
+        if (isBlockedScopedPath(scoped)) {
+          return errOut("Editing sensitive files is blocked.");
+        }
+        for (let i = 0; i < parsed.data.edits.length; i += 1) {
+          const edit = parsed.data.edits[i]!;
+          if (containsRedactedMarker(edit.oldString) || containsRedactedMarker(edit.newString)) {
+            return errOut(`Edit #${i + 1} refused: contains [REDACTED] marker.`);
+          }
+        }
+        const curRes = await lease.sf.fsRequest(
+          lease.nodeId,
+          { op: "read", path: scoped.nodePath },
+          FS_TIMEOUT_MS,
+          combinedSignal,
+        );
+        if (!curRes.ok) return errOut(curRes.error || "Cannot read target file for edit.");
+        const curBuf = Buffer.from(curRes.content_b64 ?? "", "base64");
+        if (isLikelyBinaryBuffer(curBuf)) return errOut("Cannot edit binary file.");
+        const currentSha256 = sha256(curBuf);
+
+        if (parsed.data.expectedHash) {
+          let expectedSha = parsed.data.expectedHash;
+          if (expectedSha.startsWith("rev_")) {
+            const mapped = lease.readFilesByRev.get(expectedSha);
+            if (!mapped || mapped.path !== scoped.displayPath) {
+              return errOut("Unknown or mismatched revision handle; re-read the file first.");
+            }
+            expectedSha = mapped.sha256;
+          }
+          if (expectedSha !== currentSha256) {
+            return errOut("File hash mismatch; re-read the file first.");
+          }
+        }
+
+        let currentText: string;
+        try {
+          currentText = new TextDecoder("utf-8", { fatal: true }).decode(curBuf);
+        } catch {
+          return errOut("File is not valid UTF-8 text.");
+        }
+
+        const originalRedacted = computeRedactedLineSet(currentText, this.redactContext);
+        let workingText = currentText;
+        const approvalBefore: string[] = [];
+        const approvalAfter: string[] = [];
+        for (let i = 0; i < parsed.data.edits.length; i += 1) {
+          const edit = parsed.data.edits[i]!;
+          const spanInfo = extractLineSpansForNeedle(
+            workingText,
+            edit.oldString,
+            Boolean(edit.replaceAll),
+          );
+          if (spanInfo.count === 0) {
+            return errOut(`Edit #${i + 1}: oldString not found in target file.`);
+          }
+          if (!edit.replaceAll && spanInfo.count > 1) {
+            return errOut(
+              `Edit #${i + 1}: oldString matched multiple locations; provide more context or set replaceAll=true.`,
+            );
+          }
+          const curRedacted =
+            i === 0 ? originalRedacted : computeRedactedLineSet(workingText, this.redactContext);
+          for (const span of spanInfo.spans) {
+            for (let ln = span.startLine; ln <= span.endLine; ln += 1) {
+              if (curRedacted.has(ln)) {
+                return errOut(
+                  `Edit #${i + 1}: refusing to edit a section containing redacted secrets.`,
+                );
+              }
+            }
+          }
+          if (edit.replaceAll) {
+            workingText = workingText.split(edit.oldString).join(edit.newString);
+          } else {
+            const idx = workingText.indexOf(edit.oldString);
+            workingText = `${workingText.slice(0, idx)}${edit.newString}${workingText.slice(idx + edit.oldString.length)}`;
+          }
+          approvalBefore.push(`--- edit #${i + 1} ---\n${edit.oldString}`);
+          approvalAfter.push(`--- edit #${i + 1} ---\n${edit.newString}`);
+        }
+
+        if (!lease.autoApproveWrites) {
+          const approved = await this.enqueueApproval(
+            lease,
+            {
+              kind: "edit",
+              path: scoped.displayPath,
+              before: approvalBefore.join("\n\n"),
+              text: approvalAfter.join("\n\n"),
+              summary: `Sửa file ${scoped.displayPath} (${parsed.data.edits.length} edits)`,
+            },
+            reqSignal,
+          );
+          if (!approved) return errOut("User denied edit");
+        }
+        if (lease.signal.aborted) return errOut("Muse lease aborted.");
+
+        const writeRes = await lease.sf.fsRequest(
+          lease.nodeId,
+          {
+            op: "edit",
+            path: scoped.nodePath,
+            expected_hash: currentSha256,
+            edits: parsed.data.edits.map((e) => ({
+              old_string: e.oldString,
+              new_string: e.newString,
+              replace_all: e.replaceAll,
+            })),
+          },
+          FS_TIMEOUT_MS,
+          combinedSignal,
+        );
+        if (!writeRes.ok) return errOut(writeRes.error || "Batch edit failed or file changed.");
+        const readRec = lease.readFilesByPath.get(scoped.displayPath);
+        if (readRec?.redacted || originalRedacted.size > 0) {
+          const nextRev = `rev_${crypto.randomBytes(8).toString("hex")}`;
+          const nextSha = writeRes.sha256 ?? "";
+          if (nextSha) {
+            lease.readFilesByPath.set(scoped.displayPath, {
+              revision: nextRev,
+              sha256: nextSha,
+              redacted: true,
+            });
+            lease.readFilesByRev.set(nextRev, { path: scoped.displayPath, sha256: nextSha });
+          }
+          return mcpToolOk({
+            ok: true,
+            path: scoped.displayPath,
+            revision: nextRev,
+            replacements: writeRes.replacements,
+          });
+        }
+        return mcpToolOk({
+          ok: true,
+          path: scoped.displayPath,
+          sha256: writeRes.sha256,
+          replacements: writeRes.replacements,
+        });
       }
 
       case "node_write": {
@@ -4145,36 +4361,39 @@ export class MuseService {
           return errOut(probe.error || "Could not verify target file state.");
         }
 
-        const approved = await this.enqueueApproval(
-          lease,
-          {
-            kind: "write",
-            path: scoped.displayPath,
-            ...(existingContent !== undefined ? { before: existingContent } : {}),
-            text: parsed.data.content,
-            summary: `${exists ? "Ghi đè" : "Tạo mới"} ${scoped.displayPath}`,
-          },
-          reqSignal,
-        );
-        if (!approved) return errOut("User denied write");
-        if (lease.signal.aborted) return errOut("Muse lease aborted.");
+        if (!lease.autoApproveWrites) {
+          const approved = await this.enqueueApproval(
+            lease,
+            {
+              kind: "write",
+              path: scoped.displayPath,
+              ...(existingContent !== undefined ? { before: existingContent } : {}),
+              text: parsed.data.content,
+              summary: `${exists ? "Ghi đè" : "Tạo mới"} ${scoped.displayPath}`,
+            },
+            reqSignal,
+          );
+          if (!approved) return errOut("User denied write");
+          if (lease.signal.aborted) return errOut("Muse lease aborted.");
 
-        // Re-verify right before write to prevent TOCTOU overwrite
-        const recheck = await lease.sf.fsRequest(lease.nodeId, { op: "read", path: scoped.nodePath }, FS_TIMEOUT_MS, combinedSignal);
-        if (exists) {
-          if (!recheck.ok) return errOut("Target file changed during approval; re-read and retry.");
-          const reBuf = Buffer.from(recheck.content_b64 ?? "", "base64");
-          if (sha256(reBuf) !== preSha256) {
-            return errOut("Target file changed during approval; re-read and retry.");
-          }
-        } else {
-          if (recheck.ok) {
-            return errOut("Target file was created during approval; re-read and retry.");
-          }
-          if (!isNotFoundError(recheck.error)) {
-            return errOut(recheck.error || "Could not re-verify target file state.");
+          // Re-verify right before write to prevent TOCTOU overwrite
+          const recheck = await lease.sf.fsRequest(lease.nodeId, { op: "read", path: scoped.nodePath }, FS_TIMEOUT_MS, combinedSignal);
+          if (exists) {
+            if (!recheck.ok) return errOut("Target file changed during approval; re-read and retry.");
+            const reBuf = Buffer.from(recheck.content_b64 ?? "", "base64");
+            if (sha256(reBuf) !== preSha256) {
+              return errOut("Target file changed during approval; re-read and retry.");
+            }
+          } else {
+            if (recheck.ok) {
+              return errOut("Target file was created during approval; re-read and retry.");
+            }
+            if (!isNotFoundError(recheck.error)) {
+              return errOut(recheck.error || "Could not re-verify target file state.");
+            }
           }
         }
+        if (lease.signal.aborted) return errOut("Muse lease aborted.");
 
         const writeRes = await lease.sf.fsRequest(
           lease.nodeId,
@@ -4202,17 +4421,19 @@ export class MuseService {
         const scoped = resolveNodeScopedPath(lease.projectPath, parsed.data.path, false);
         if (!scoped.ok) return errOut(scoped.error);
         if (isBlockedScopedPath(scoped)) return errOut("Creating sensitive directories is blocked.");
-        const approved = await this.enqueueApproval(
-          lease,
-          {
-            kind: "mkdir",
-            path: scoped.displayPath,
-            text: `Tạo thư mục: ${scoped.displayPath}`,
-            summary: `Tạo thư mục ${scoped.displayPath}`,
-          },
-          reqSignal,
-        );
-        if (!approved) return errOut("User denied mkdir");
+        if (!lease.autoApproveWrites) {
+          const approved = await this.enqueueApproval(
+            lease,
+            {
+              kind: "mkdir",
+              path: scoped.displayPath,
+              text: `Tạo thư mục: ${scoped.displayPath}`,
+              summary: `Tạo thư mục ${scoped.displayPath}`,
+            },
+            reqSignal,
+          );
+          if (!approved) return errOut("User denied mkdir");
+        }
         if (lease.signal.aborted) return errOut("Muse lease aborted.");
         const r = await lease.sf.fsRequest(lease.nodeId, { op: "mkdir", path: scoped.nodePath }, FS_TIMEOUT_MS, combinedSignal);
         if (!r.ok) return errOut(r.error || "mkdir failed.");
@@ -4256,37 +4477,94 @@ export class MuseService {
           detailText = `Loại: file (${buf.length} bytes)${hasSecrets ? "\nCảnh báo: file có chứa chuỗi nhạy cảm" : ""}\nSHA-256: ${preSha256.slice(0, 16)}…`;
         }
 
-        const approved = await this.enqueueApproval(
-          lease,
-          {
-            kind: "delete",
-            path: scoped.displayPath,
-            text: detailText,
-            summary: targetKind === "empty_dir" ? `Xoá thư mục rỗng ${scoped.displayPath}` : `Xoá file ${scoped.displayPath}`,
-          },
-          reqSignal,
-        );
-        if (!approved) return errOut("User denied delete");
-        if (lease.signal.aborted) return errOut("Muse lease aborted.");
+        if (!lease.autoApproveWrites) {
+          const approved = await this.enqueueApproval(
+            lease,
+            {
+              kind: "delete",
+              path: scoped.displayPath,
+              text: detailText,
+              summary: targetKind === "empty_dir" ? `Xoá thư mục rỗng ${scoped.displayPath}` : `Xoá file ${scoped.displayPath}`,
+            },
+            reqSignal,
+          );
+          if (!approved) return errOut("User denied delete");
+          if (lease.signal.aborted) return errOut("Muse lease aborted.");
 
-        // Re-verify target right before delete
-        if (targetKind === "empty_dir") {
-          const reList = await lease.sf.fsRequest(lease.nodeId, { op: "list", path: scoped.nodePath }, FS_TIMEOUT_MS, combinedSignal);
-          if (!reList.ok || (reList.entries?.length ?? 0) > 0) {
-            return errOut("Directory changed during approval; delete aborted.");
-          }
-        } else {
-          const reRead = await lease.sf.fsRequest(lease.nodeId, { op: "read", path: scoped.nodePath }, FS_TIMEOUT_MS, combinedSignal);
-          if (!reRead.ok) return errOut("Target file changed during approval; delete aborted.");
-          const reBuf = Buffer.from(reRead.content_b64 ?? "", "base64");
-          if (sha256(reBuf) !== preSha256) {
-            return errOut("Target file changed during approval; delete aborted.");
+          // Re-verify target right before delete
+          if (targetKind === "empty_dir") {
+            const reList = await lease.sf.fsRequest(lease.nodeId, { op: "list", path: scoped.nodePath }, FS_TIMEOUT_MS, combinedSignal);
+            if (!reList.ok || (reList.entries?.length ?? 0) > 0) {
+              return errOut("Directory changed during approval; delete aborted.");
+            }
+          } else {
+            const reRead = await lease.sf.fsRequest(lease.nodeId, { op: "read", path: scoped.nodePath }, FS_TIMEOUT_MS, combinedSignal);
+            if (!reRead.ok) return errOut("Target file changed during approval; delete aborted.");
+            const reBuf = Buffer.from(reRead.content_b64 ?? "", "base64");
+            if (sha256(reBuf) !== preSha256) {
+              return errOut("Target file changed during approval; delete aborted.");
+            }
           }
         }
+        if (lease.signal.aborted) return errOut("Muse lease aborted.");
 
         const r = await lease.sf.fsRequest(lease.nodeId, { op: "delete", path: scoped.nodePath }, FS_TIMEOUT_MS, combinedSignal);
         if (!r.ok) return errOut(r.error || "delete failed.");
         return mcpToolOk({ ok: true, path: scoped.displayPath, kind: targetKind });
+      }
+
+      case "node_sandbox_exec": {
+        if (!lease.writable || !lease.sandboxExec || lease.isSubagent) {
+          return errOut("node_sandbox_exec is only available in Muse Sandbox mode on main sessions.");
+        }
+        const parsed = MuseSandboxExecArgs.safeParse(rawArgs);
+        if (!parsed.success) return errOut("Invalid args for node_sandbox_exec");
+        const argCheck = validateMuseSandboxArgs(parsed.data.bin, parsed.data.args);
+        if (!argCheck.ok) return errOut(argCheck.error);
+        const isWindows = await this.resolveIsWindows(lease);
+        if (isWindows) {
+          return errOut(
+            "node_sandbox_exec is only supported on Linux nodes with Docker; delegate via spawn_subagent on Windows.",
+          );
+        }
+        const scoped = resolveNodeScopedPath(lease.projectPath, parsed.data.cwd ?? "", true);
+        if (!scoped.ok) return errOut(scoped.error);
+        if (isBlockedScopedPath(scoped)) {
+          return errOut("Running sandbox commands inside sensitive directories is blocked.");
+        }
+        if (!lease.sf.exec) {
+          return errOut("Sandbox exec is unavailable on this transport.");
+        }
+        const timeoutSec = parsed.data.timeoutSec ?? MUSE_SANDBOX_DEFAULT_TIMEOUT_SEC;
+        const image = resolveMuseSandboxImage();
+        const containerName = `studio-muse-sbx-${crypto.randomBytes(6).toString("hex")}`;
+        const cmd = buildMuseSandboxDockerCommand({
+          containerName,
+          image,
+          bin: parsed.data.bin,
+          args: parsed.data.args,
+          subCwd: scoped.displayPath,
+          timeoutSec,
+        });
+        const execRes = await lease.sf.exec(
+          lease.nodeId,
+          cmd,
+          lease.projectPath,
+          (timeoutSec + 15) * 1000,
+          combinedSignal,
+        );
+        const formatted = formatMuseSandboxOutput(execRes.output, this.redactContext);
+        return mcpToolOk({
+          ok: execRes.exitCode === 0,
+          exitCode: execRes.exitCode,
+          timedOut: execRes.exitCode === 124,
+          image,
+          bin: parsed.data.bin,
+          cwd: scoped.displayPath || ".",
+          output: formatted.output,
+          truncated: formatted.truncated,
+          redactedCount: formatted.redactedCount,
+        });
       }
 
       case "list_subagent_models": {
@@ -4321,7 +4599,8 @@ export class MuseService {
           );
         }
         if (lease.signal.aborted) return errOut("Muse lease aborted.");
-        const requestedPerm: PermissionMode = parsed.data.permissionMode ?? "acceptEdits";
+        const requestedPerm: PermissionMode =
+          parsed.data.permissionMode === "plan" ? "plan" : "acceptEdits";
         const safeRole = this.sanitizeMsg(parsed.data.role);
         const safePrompt = this.sanitizeMsg(parsed.data.prompt);
         const safeTitle = parsed.data.title ? this.sanitizeMsg(parsed.data.title) : undefined;
@@ -4361,7 +4640,8 @@ export class MuseService {
           const res = await this.subagentManager.sendToSubagent(
             {
               sessionId: lease.sessionId,
-              permissionMode: "bypassPermissions",
+              turnId: lease.turnId,
+              permissionMode: "acceptEdits",
               allowElevatedFromMusePlanner: true,
             },
             {

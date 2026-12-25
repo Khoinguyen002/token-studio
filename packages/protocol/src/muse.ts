@@ -49,6 +49,7 @@ export const MuseLeaseSummarySchema = z.object({
   projectPath: z.string(),
   projectName: z.string(),
   writable: z.boolean(),
+  sandboxExec: z.boolean().optional(),
   expiresAt: z.number(),
   inFlightMcpCalls: z.number(),
 });

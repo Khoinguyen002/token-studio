@@ -105,6 +105,13 @@ export function summarizeToolHint(toolName: string, input: unknown): string | nu
   if (typeof obj.cmd === "string") return cleanShellCommand(obj.cmd);
   if (typeof obj.command === "string") return cleanShellCommand(obj.command);
   if (typeof obj.CommandLine === "string") return cleanShellCommand(obj.CommandLine);
+  if (
+    (obj.bin === "npm" || obj.bin === "pnpm") &&
+    Array.isArray(obj.args) &&
+    obj.args.every((a) => typeof a === "string")
+  ) {
+    return cleanShellCommand([obj.bin, ...obj.args].join(" "));
+  }
   if (typeof obj.query === "string") return obj.query;
   if (typeof obj.Query === "string") return obj.Query;
   if (typeof obj.url === "string") return obj.url;
@@ -221,6 +228,7 @@ export function getToolCategory(
     lower === "run_command" ||
     lower === "shell" ||
     lower === "node_exec" ||
+    lower === "node_sandbox_exec" ||
     lower === "run_background_command"
   ) {
     return "command";

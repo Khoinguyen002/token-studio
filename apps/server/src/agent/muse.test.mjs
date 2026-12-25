@@ -27,6 +27,11 @@ import {
 } from "../../dist/agent/muse-guard.js";
 import { appendTurnWidgetBlock, StudioEventSchema } from "@studio/protocol";
 import { sanitizeMuseWidget, MUSE_READ_ONLY_TOOL_NAMES, MUSE_SKILL_TOOL_NAMES, MUSE_SUBAGENT_TOOL_NAMES, MUSE_TOOL_NAMES, MuseService, PythonMuseWorkerTransport } from "../../dist/agent/muse.js";
+import {
+  buildMuseSandboxDockerCommand,
+  formatMuseSandboxOutput,
+  validateMuseSandboxArgs,
+} from "../../dist/agent/muse-sandbox.js";
 
 const HOST = "agent.dounus.id.vn";
 const INITIAL_TOKEN = "muse_mcp_test_token_0123456789abcdef";
@@ -390,7 +395,7 @@ test("muse-mcp: status hides token, reveal/rotate work with no-store, strict Ori
   assert.equal(badRpc.status, 400);
 
   const listJson = await (await mcpCall({ jsonrpc: "2.0", id: 2, method: "tools/list" })).json();
-  assert.deepEqual(listJson.result.tools.map((t) => t.name), [...MUSE_READ_ONLY_TOOL_NAMES, ...MUSE_SKILL_TOOL_NAMES]);
+  assert.deepEqual(listJson.result.tools.map((t) => t.name), [...MUSE_TOOL_NAMES, ...MUSE_SKILL_TOOL_NAMES]);
   assert.ok(listJson.result.tools.every((t) => t.inputSchema.required?.includes("leaseToken")));
 
   const rotated = service.rotateToken();
@@ -621,7 +626,7 @@ test("muse: 1-slot FIFO queue serializes concurrent turns, aborted waiter exits 
       await firstGate;
       const m = /leaseToken:\s*([a-f0-9]{32})/.exec(req.prompt);
       const roListJson = await (await mcpCall({ jsonrpc: "2.0", id: 98, method: "tools/list" })).json();
-      assert.deepEqual(roListJson.result.tools.map((t) => t.name), [...MUSE_READ_ONLY_TOOL_NAMES, ...MUSE_SKILL_TOOL_NAMES]);
+      assert.deepEqual(roListJson.result.tools.map((t) => t.name), [...MUSE_TOOL_NAMES, ...MUSE_SKILL_TOOL_NAMES]);
       const writeBlocked = await (
         await mcpCall({
           jsonrpc: "2.0",
@@ -1341,23 +1346,25 @@ test("muse-planner: approval-gated subagent orchestration, nested subagent block
   service.setSubagentManager(subagentBridge);
 
   const statusRes = await (await app.request("/api/muse/status", { headers: { host: HOST } })).json();
-  assert.deepEqual(statusRes.toolNames, [...MUSE_READ_ONLY_TOOL_NAMES, ...MUSE_SUBAGENT_TOOL_NAMES, ...MUSE_SKILL_TOOL_NAMES]);
+  assert.deepEqual(statusRes.toolNames, [...MUSE_TOOL_NAMES, ...MUSE_SUBAGENT_TOOL_NAMES, ...MUSE_SKILL_TOOL_NAMES]);
 
-  // Idle tools/list exposes 18 planner+subagent+skill tools (no write tools)
+  // Idle tools/list exposes stable full superset (Muse tools + subagent + skill tools)
   const idleList = await (await mcpCall({ jsonrpc: "2.0", id: 1, method: "tools/list" })).json();
   assert.deepEqual(idleList.result.tools.map((t) => t.name), [
-    ...MUSE_READ_ONLY_TOOL_NAMES,
+    ...MUSE_TOOL_NAMES,
     ...MUSE_SUBAGENT_TOOL_NAMES,
     ...MUSE_SKILL_TOOL_NAMES,
   ]);
+  const spawnSchema = idleList.result.tools.find((t) => t.name === "spawn_subagent")?.inputSchema;
+  assert.deepEqual(spawnSchema?.properties?.permissionMode?.enum, ["plan", "acceptEdits"]);
 
-  // Multi-account stable tools/list exposes the full planner+subagent+skill superset for all leases;
+  // Multi-account stable tools/list exposes the full superset for all leases;
   // subagent leases are enforced at executeTool (cannot spawn or send to nested subagents).
   setTurnHook(async (req) => {
     const lt = /leaseToken:\s*([a-f0-9]{32})/.exec(req.prompt)[1];
     const subList = await (await mcpCall({ jsonrpc: "2.0", id: 2, method: "tools/list" })).json();
     assert.deepEqual(subList.result.tools.map((t) => t.name), [
-      ...MUSE_READ_ONLY_TOOL_NAMES,
+      ...MUSE_TOOL_NAMES,
       ...MUSE_SUBAGENT_TOOL_NAMES,
       ...MUSE_SKILL_TOOL_NAMES,
     ]);
@@ -1389,7 +1396,7 @@ test("muse-planner: approval-gated subagent orchestration, nested subagent block
 
     const mainList = await (await mcpCall({ jsonrpc: "2.0", id: 4, method: "tools/list" })).json();
     assert.deepEqual(mainList.result.tools.map((t) => t.name), [
-      ...MUSE_READ_ONLY_TOOL_NAMES,
+      ...MUSE_TOOL_NAMES,
       ...MUSE_SUBAGENT_TOOL_NAMES,
       ...MUSE_SKILL_TOOL_NAMES,
     ]);
@@ -1435,6 +1442,15 @@ test("muse-planner: approval-gated subagent orchestration, nested subagent block
     assert.equal(museReject.result.isError, true);
     assert.match(museReject.result.content[0].text, /không thể spawn subagent Muse khác/i);
 
+    // Reject bypassPermissions on spawn_subagent
+    const bypassReject = await (await mcpCall({
+      jsonrpc: "2.0",
+      id: 7,
+      method: "tools/call",
+      params: { name: "spawn_subagent", arguments: { leaseToken: lt, role: "R", prompt: "p", permissionMode: "bypassPermissions" } },
+    })).json();
+    assert.equal(bypassReject.result.isError, true);
+
     // Auto-approved spawn executes immediately with default acceptEdits and allowElevatedFromMusePlanner
     const okSpawnRes = await (await mcpCall({
       jsonrpc: "2.0",
@@ -1450,7 +1466,7 @@ test("muse-planner: approval-gated subagent orchestration, nested subagent block
     assert.equal(spawnCalls[0].ctx.permissionMode, "acceptEdits");
     assert.equal(spawnCalls[0].args.permissionMode, "acceptEdits");
 
-    // Auto-approved send_to_subagent executes immediately
+    // Auto-approved send_to_subagent executes immediately with acceptEdits cap + turnId
     const okSendRes = await (await mcpCall({
       jsonrpc: "2.0",
       id: 9,
@@ -1460,6 +1476,8 @@ test("muse-planner: approval-gated subagent orchestration, nested subagent block
     assert.equal(okSendRes.result.isError, false);
     assert.equal(sendCalls.length, 1);
     assert.equal(sendCalls[0].ctx.allowElevatedFromMusePlanner, true);
+    assert.equal(sendCalls[0].ctx.permissionMode, "acceptEdits");
+    assert.equal(sendCalls[0].ctx.turnId, "t1");
 
     // read_subagent redacts secret tokens
     const readRes = await (await mcpCall({
@@ -2230,4 +2248,282 @@ test("Muse skill tools: skill_list/skill_read/skill_read_file enforce leaseToken
     await service.closeAll();
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("muse-sandbox: arg validator, hardened docker command builder, and output redactor/truncator", () => {
+  // Valid offline dev commands
+  assert.deepEqual(validateMuseSandboxArgs("pnpm", ["typecheck"]), { ok: true });
+  assert.deepEqual(validateMuseSandboxArgs("pnpm", ["--filter", "@studio/server", "test"]), { ok: true });
+  assert.deepEqual(validateMuseSandboxArgs("npm", ["run", "build", "--", "--flag"]), { ok: true });
+  assert.deepEqual(validateMuseSandboxArgs("pnpm", ["config", "get", "registry"]), { ok: true });
+
+  // Rejected unsafe args
+  assert.equal(validateMuseSandboxArgs("pnpm", ["publish"]).ok, false);
+  assert.equal(validateMuseSandboxArgs("npm", ["login"]).ok, false);
+  assert.equal(validateMuseSandboxArgs("pnpm", ["config", "set", "registry", "https://evil"]).ok, false);
+  assert.equal(validateMuseSandboxArgs("pnpm", ["test\nrm -rf /"]).ok, false);
+  assert.equal(validateMuseSandboxArgs("pnpm", ["--cwd=/etc", "test"]).ok, false);
+  assert.equal(validateMuseSandboxArgs("pnpm", ["-C", "../other", "test"]).ok, false);
+  assert.equal(validateMuseSandboxArgs("pnpm", ["-C../etc", "test"]).ok, false);
+  assert.equal(validateMuseSandboxArgs("pnpm", ["--prefix", "/var/lib", "run", "test"]).ok, false);
+  assert.equal(validateMuseSandboxArgs("pnpm", ["--cwd", "apps/server", "typecheck"]).ok, true);
+  assert.equal(validateMuseSandboxArgs("pnpm", ["--cwd", "/workspace/apps/server", "typecheck"]).ok, true);
+  assert.equal(validateMuseSandboxArgs("pnpm", ["--cwd", "/workspace/../etc", "typecheck"]).ok, false);
+
+  const cmd = buildMuseSandboxDockerCommand({
+    containerName: "studio-muse-sbx-deadbeef",
+    image: "studio-muse-sandbox:node22",
+    bin: "pnpm",
+    args: ["--filter", "@studio/server", "test"],
+    subCwd: "apps/server",
+    timeoutSec: 60,
+  });
+  assert.match(cmd, /--network=none/);
+  assert.match(cmd, /--read-only/);
+  assert.match(cmd, /--cap-drop=ALL/);
+  assert.match(cmd, /--security-opt=no-new-privileges:true/);
+  assert.match(cmd, /\.git:\/workspace\/\.git:ro/);
+  assert.match(cmd, /node_modules\/\.pnpm:\/workspace\/node_modules\/\.pnpm:ro/);
+  assert.match(cmd, /\/dev\/null:\/workspace\/\$rel:ro/);
+  assert.match(cmd, /type=tmpfs,dst=\/workspace\/\$rel,readonly,tmpfs-size=1m/);
+  assert.match(cmd, /\*'\.pem'/);
+  assert.match(cmd, /'id_rsa\.'\*/);
+  assert.match(cmd, /trap cleanup EXIT INT TERM/);
+  assert.match(cmd, /docker rm -f "\$CNAME"/);
+  assert.match(cmd, /DOCKER_USER="\$\(id -u\):\$\(id -g\)"/);
+  assert.match(cmd, /name=rootless/);
+  assert.match(cmd, /DOCKER_USER="0:0"/);
+  assert.match(cmd, /--user "\$DOCKER_USER"/);
+  assert.match(cmd, /npm_config_manage_package_manager_versions=false/);
+  assert.match(cmd, /'pnpm' '--filter' '@studio\/server' 'test'/);
+
+  // Output redaction & truncation
+  const huge = `${"A".repeat(10_000)} token=sk-proj-1234567890abcdefghijklmnop ${"Z".repeat(20_000)}`;
+  const formatted = formatMuseSandboxOutput(huge);
+  assert.equal(formatted.truncated, true);
+  assert.ok(formatted.redactedCount >= 1);
+  assert.doesNotMatch(formatted.output, /sk-proj-1234567890abcdefghijklmnop/);
+  assert.match(formatted.output, /\.\.\.\[truncated \d+ chars\]\.\.\./);
+  assert.ok(formatted.output.endsWith("Z".repeat(100)));
+});
+
+test("muse-sandbox: autoApproveWrites executes edit/batch/write/mkdir/delete without approvals & node_sandbox_exec enforces guards", async () => {
+  const { app, mcpCall, runTurn, setTurnHook, files, fsCalls, execCalls } = createTestHarness();
+  files.set("demo/multi.txt", "alpha\nbeta\ngamma\n");
+  files.set("demo/secret.ts", "const ok = 1;\nconst API_KEY = \"super_secret_value_12345\";\nconst end = 2;\n");
+
+  let capturedPrompt = "";
+  let sandboxExecCalls = 0;
+  let fakeIsWindows = false;
+  const customSf = {
+    async fsRequest(node, req) {
+      fsCalls.push({ node, req });
+      if (req.op === "read") {
+        const content = files.get(req.path);
+        if (content === undefined) return { id: req.id, ok: false, error: "no such file or directory" };
+        return { id: req.id, ok: true, content_b64: Buffer.from(content, "utf8").toString("base64") };
+      }
+      if (req.op === "write") {
+        const decoded = Buffer.from(req.content_b64, "base64").toString("utf8");
+        files.set(req.path, decoded);
+        return { id: req.id, ok: true, sha256: createHash("sha256").update(decoded).digest("hex") };
+      }
+      if (req.op === "edit") {
+        let content = files.get(req.path) ?? "";
+        let replacements = 0;
+        for (const e of req.edits ?? []) {
+          if (e.replace_all) {
+            const parts = content.split(e.old_string);
+            replacements += parts.length - 1;
+            content = parts.join(e.new_string);
+          } else {
+            const idx = content.indexOf(e.old_string);
+            if (idx === -1) return { id: req.id, ok: false, error: "old_string not found" };
+            replacements += 1;
+            content = `${content.slice(0, idx)}${e.new_string}${content.slice(idx + e.old_string.length)}`;
+          }
+        }
+        files.set(req.path, content);
+        return { id: req.id, ok: true, sha256: createHash("sha256").update(content).digest("hex"), replacements };
+      }
+      if (req.op === "mkdir") return { id: req.id, ok: true };
+      if (req.op === "list") return { id: req.id, ok: false, error: "not a directory" };
+      if (req.op === "delete") {
+        files.delete(req.path);
+        return { id: req.id, ok: true };
+      }
+      return { id: req.id, ok: false, error: "unsupported" };
+    },
+    async getNode() {
+      return { os: fakeIsWindows ? "windows" : "linux", platform: fakeIsWindows ? "windows" : "linux" };
+    },
+    async exec(_node, command) {
+      sandboxExecCalls += 1;
+      execCalls.push({ command });
+      return { exitCode: 0, output: "ok sk-proj-9999999999abcdefghij" };
+    },
+  };
+
+  setTurnHook(async (req) => {
+    capturedPrompt = req.prompt;
+    const lt = /leaseToken:\s*([a-f0-9]{32})/.exec(req.prompt)[1];
+
+    // 1. node_edit_batch succeeds without approval modal
+    const batchRes = await (await mcpCall({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: {
+        name: "node_edit_batch",
+        arguments: {
+          leaseToken: lt,
+          path: "multi.txt",
+          edits: [
+            { oldString: "alpha", newString: "ALPHA" },
+            { oldString: "gamma", newString: "GAMMA" },
+          ],
+        },
+      },
+    })).json();
+    assert.equal(batchRes.result.isError, false);
+    assert.equal(files.get("demo/multi.txt"), "ALPHA\nbeta\nGAMMA\n");
+
+    // 2. node_edit_batch refuses secret lines & [REDACTED] markers
+    const secretBatch = await (await mcpCall({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: "node_edit_batch",
+        arguments: {
+          leaseToken: lt,
+          path: "secret.ts",
+          edits: [
+            { oldString: "const ok = 1;", newString: "const ok = 2;" },
+            { oldString: "super_secret_value_12345", newString: "leaked" },
+          ],
+        },
+      },
+    })).json();
+    assert.equal(secretBatch.result.isError, true);
+    assert.match(secretBatch.result.content[0].text, /redacted secrets/i);
+    assert.match(files.get("demo/secret.ts"), /const ok = 1;/);
+
+    const markerBatch = await (await mcpCall({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: {
+        name: "node_edit_batch",
+        arguments: {
+          leaseToken: lt,
+          path: "multi.txt",
+          edits: [{ oldString: "beta", newString: "[REDACTED_SECRET]" }],
+        },
+      },
+    })).json();
+    assert.equal(markerBatch.result.isError, true);
+
+    // 3. node_write, node_mkdir, node_delete, node_edit run without queuing approvals
+    const wRes = await (await mcpCall({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: { name: "node_write", arguments: { leaseToken: lt, path: "tmp.txt", content: "hello" } },
+    })).json();
+    assert.equal(wRes.result.isError, false);
+    const eRes = await (await mcpCall({
+      jsonrpc: "2.0",
+      id: 5,
+      method: "tools/call",
+      params: { name: "node_edit", arguments: { leaseToken: lt, path: "tmp.txt", oldString: "hello", newString: "world" } },
+    })).json();
+    assert.equal(eRes.result.isError, false);
+    const mRes = await (await mcpCall({
+      jsonrpc: "2.0",
+      id: 6,
+      method: "tools/call",
+      params: { name: "node_mkdir", arguments: { leaseToken: lt, path: "sub" } },
+    })).json();
+    assert.equal(mRes.result.isError, false);
+    const dRes = await (await mcpCall({
+      jsonrpc: "2.0",
+      id: 7,
+      method: "tools/call",
+      params: { name: "node_delete", arguments: { leaseToken: lt, path: "tmp.txt" } },
+    })).json();
+    assert.equal(dRes.result.isError, false);
+    assert.equal(files.has("demo/tmp.txt"), false);
+    const pendingApp = await (await app.request("/api/muse/s1/approvals", { headers: { host: HOST } })).json();
+    assert.equal(pendingApp.approval, null);
+
+    // 4. node_sandbox_exec runs hardened docker command & redacts output
+    const sbxOk = await (await mcpCall({
+      jsonrpc: "2.0",
+      id: 8,
+      method: "tools/call",
+      params: { name: "node_sandbox_exec", arguments: { leaseToken: lt, bin: "pnpm", args: ["typecheck"], cwd: "apps" } },
+    })).json();
+    assert.equal(sbxOk.result.isError, false);
+    const sbxPayload = JSON.parse(sbxOk.result.content[0].text);
+    assert.equal(sbxPayload.ok, true);
+    assert.equal(sbxPayload.exitCode, 0);
+    assert.doesNotMatch(sbxPayload.output, /sk-proj-9999999999abcdefghij/);
+    assert.match(sbxPayload.output, /\[REDACTED_SECRET\]/);
+    assert.equal(sandboxExecCalls, 1);
+
+    // 5. Rejects non-npm/pnpm and Windows node
+    const badBin = await (await mcpCall({
+      jsonrpc: "2.0",
+      id: 9,
+      method: "tools/call",
+      params: { name: "node_sandbox_exec", arguments: { leaseToken: lt, bin: "bash", args: ["-c", "id"] } },
+    })).json();
+    assert.equal(badBin.result.isError, true);
+
+    fakeIsWindows = true;
+    const winRes = await (await mcpCall({
+      jsonrpc: "2.0",
+      id: 10,
+      method: "tools/call",
+      params: { name: "node_sandbox_exec", arguments: { leaseToken: lt, bin: "pnpm", args: ["typecheck"] } },
+    })).json();
+    assert.equal(winRes.result.isError, true);
+    assert.match(winRes.result.content[0].text, /Windows/i);
+    fakeIsWindows = false;
+
+    return { threadId: "t-sbx", text: "ok" };
+  });
+
+  await runTurn({
+    sf: customSf,
+    writable: true,
+    autoApproveWrites: true,
+    sandboxExec: true,
+  });
+  assert.match(capturedPrompt, /mode: sandbox/);
+  assert.match(capturedPrompt, /node_sandbox_exec/);
+  assert.match(capturedPrompt, /~\/USER\.md/);
+
+  // Plan mode & subagent leases strictly block edit_batch and sandbox_exec
+  setTurnHook(async (req) => {
+    const lt = /leaseToken:\s*([a-f0-9]{32})/.exec(req.prompt)[1];
+    const b1 = await (await mcpCall({
+      jsonrpc: "2.0",
+      id: 11,
+      method: "tools/call",
+      params: { name: "node_edit_batch", arguments: { leaseToken: lt, path: "multi.txt", edits: [{ oldString: "a", newString: "b" }] } },
+    })).json();
+    assert.equal(b1.result.isError, true);
+    const b2 = await (await mcpCall({
+      jsonrpc: "2.0",
+      id: 12,
+      method: "tools/call",
+      params: { name: "node_sandbox_exec", arguments: { leaseToken: lt, bin: "pnpm", args: ["test"] } },
+    })).json();
+    assert.equal(b2.result.isError, true);
+    return { threadId: "t-plan", text: "ok" };
+  });
+  await runTurn({ sf: customSf, writable: false, autoApproveWrites: false, sandboxExec: false });
+  await runTurn({ sf: customSf, writable: true, autoApproveWrites: true, sandboxExec: true, isSubagent: true });
 });

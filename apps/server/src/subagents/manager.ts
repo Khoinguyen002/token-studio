@@ -38,6 +38,7 @@ import type { ScheduleManager } from "../tasks/schedule-manager.js";
 import type { BackgroundTaskManager } from "../tasks/task-manager.js";
 import type { WakeupDispatcher } from "../tasks/wakeup-dispatcher.js";
 import { ensureScratchDir } from "../workspace/security.js";
+import { wrapMuseDelegatedPrompt } from "./muse-origin-guard.js";
 
 export const MAX_SUBAGENT_DEPTH = 1;
 export const MAX_ACTIVE_SUBAGENTS_PER_PARENT = 5;
@@ -1626,12 +1627,14 @@ export class SubagentManager {
 
       const callerSnapshot = this.sessionHost.getActiveTurnSnapshot?.(parent.id);
       const callerAdapterId = callerSnapshot?.adapterId ?? parent.adapterId;
-      const ceilingPermissionMode =
-        ctx.allowElevatedFromMusePlanner && callerAdapterId === "muse"
+      const isMuseCaller = Boolean(
+        ctx.allowElevatedFromMusePlanner && callerAdapterId === "muse",
+      );
+      const ceilingPermissionMode = isMuseCaller
+        ? capPermissionMode("acceptEdits", ctx.permissionMode)
+        : PERMISSION_RANK[ctx.permissionMode] < PERMISSION_RANK[parent.permissionMode]
           ? ctx.permissionMode
-          : PERMISSION_RANK[ctx.permissionMode] < PERMISSION_RANK[parent.permissionMode]
-            ? ctx.permissionMode
-            : parent.permissionMode;
+          : parent.permissionMode;
       const requestedPermissionMode = capPermissionMode(ceilingPermissionMode, args.permissionMode);
 
       if (callerAdapterId === "muse" && resolvedSpec.adapterId === "muse") {
@@ -1720,10 +1723,22 @@ export class SubagentManager {
         },
       );
 
+      const parentTurn = isMuseCaller ? this.repo.getTurnById(parent.id, ctx.turnId) : null;
+      const latestUserTurn = isMuseCaller
+        ? this.repo.getLatestUserTurn(parent.id, parentTurn?.seq)
+        : null;
+      const effectivePrompt = isMuseCaller
+        ? wrapMuseDelegatedPrompt({
+            trustedUserRequest: latestUserTurn?.prompt ?? null,
+            delegatedPrompt: args.prompt,
+            kind: "spawn",
+          })
+        : args.prompt;
+
       void this.sessionHost
         .runTurn({
           sessionId: subId,
-          prompt: args.prompt,
+          prompt: effectivePrompt,
           trigger: "subagent",
           adapterId: resolvedSpec.adapterId,
           accountId: resolvedSpec.accountId,
@@ -1777,6 +1792,7 @@ export class SubagentManager {
   async sendToSubagent(
     ctx: {
       sessionId: string;
+      turnId?: string;
       permissionMode: PermissionMode;
       allowElevatedFromMusePlanner?: boolean;
     },
@@ -1826,7 +1842,7 @@ export class SubagentManager {
       sub.adapterId === "muse"
         ? "plan"
         : museElevated
-          ? sub.permissionMode
+          ? capPermissionMode("acceptEdits", sub.permissionMode)
           : PERMISSION_RANK[ctx.permissionMode] < PERMISSION_RANK[sub.permissionMode]
             ? ctx.permissionMode
             : sub.permissionMode;
@@ -1870,11 +1886,24 @@ export class SubagentManager {
       );
     }
 
+    const parentTurn =
+      museElevated && ctx.turnId ? this.repo.getTurnById(ctx.sessionId, ctx.turnId) : null;
+    const latestUserTurn = museElevated
+      ? this.repo.getLatestUserTurn(ctx.sessionId, parentTurn?.seq)
+      : null;
+    const effectiveMessage = museElevated
+      ? wrapMuseDelegatedPrompt({
+          trustedUserRequest: latestUserTurn?.prompt ?? null,
+          delegatedPrompt: args.message,
+          kind: "followup",
+        })
+      : args.message;
+
     if (!isActive) {
       void this.sessionHost
         .runTurn({
           sessionId: sub.id,
-          prompt: args.message,
+          prompt: effectiveMessage,
           trigger,
           adapterId: sub.adapterId,
           accountId: sub.accountId ?? null,
@@ -1898,7 +1927,7 @@ export class SubagentManager {
 
     const item = this.sessionHost.enqueueMessage({
       sessionId: sub.id,
-      prompt: args.message,
+      prompt: effectiveMessage,
       adapterId: sub.adapterId,
       accountId: sub.accountId ?? null,
       model: sub.model,

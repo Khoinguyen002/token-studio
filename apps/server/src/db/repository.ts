@@ -975,6 +975,22 @@ export class StudioRepository {
     return row ? mapTurnRow(row) : null;
   }
 
+  getLatestUserTurn(sessionId: string, upToSeq?: number): StoredTurn | null {
+    const row =
+      upToSeq !== undefined
+        ? (this.db
+            .prepare(
+              `SELECT * FROM turns WHERE session_id = ? AND trigger = 'user' AND seq <= ? ORDER BY seq DESC LIMIT 1`,
+            )
+            .get(sessionId, upToSeq) as unknown as RawTurnRow | undefined)
+        : (this.db
+            .prepare(
+              `SELECT * FROM turns WHERE session_id = ? AND trigger = 'user' ORDER BY seq DESC LIMIT 1`,
+            )
+            .get(sessionId) as unknown as RawTurnRow | undefined);
+    return row ? mapTurnRow(row) : null;
+  }
+
   countSessionTurns(sessionId: string, excludeTurnId?: string): number {
     const row = excludeTurnId
       ? (this.db

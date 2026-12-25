@@ -1296,7 +1296,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
 
         if (event.type === "tool_call") {
           if (
-            /(node_write|node_edit|node_mkdir|node_delete|node_exec|node_push_attachment|write_to_file|replace_file_content|multi_replace_file_content|run_command|\bEdit\b|\bWrite\b|\bBash\b)/i.test(
+            /(node_write|node_edit|node_mkdir|node_delete|node_exec|node_sandbox_exec|node_push_attachment|write_to_file|replace_file_content|multi_replace_file_content|run_command|\bEdit\b|\bWrite\b|\bBash\b)/i.test(
               event.toolName,
             )
           ) {
@@ -1309,7 +1309,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
           const tracked = mutatingToolCallIdsRef.current.delete(event.toolCallId);
           if (
             tracked ||
-            /(node_write|node_edit|node_mkdir|node_delete|node_exec|node_push_attachment|write_to_file|replace_file_content|multi_replace_file_content|run_command|\bEdit\b|\bWrite\b|\bBash\b)/i.test(
+            /(node_write|node_edit|node_mkdir|node_delete|node_exec|node_sandbox_exec|node_push_attachment|write_to_file|replace_file_content|multi_replace_file_content|run_command|\bEdit\b|\bWrite\b|\bBash\b)/i.test(
               event.toolName ?? "",
             )
           ) {
