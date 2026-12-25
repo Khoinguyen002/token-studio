@@ -14,8 +14,8 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import { useEffect, useId, useRef, useState } from "react";
+
 import {
   api,
   type MuseAccountSummary,
@@ -112,7 +112,7 @@ export function MuseQuotaBox({
           aria-label="Làm mới hạn mức Muse"
           className="p-0.5 rounded text-zinc-500 hover:text-zinc-200 disabled:opacity-40"
         >
-          <RefreshCw className={loading ? "w-3 h-3 animate-spin" : "w-3 h-3"} />
+          <RefreshCw aria-hidden="true" className={loading ? "w-3 h-3 animate-spin" : "w-3 h-3"} />
         </button>
       </div>
 
@@ -137,6 +137,11 @@ export function MuseQuotaBox({
               </span>
             </div>
             <div
+              role="progressbar"
+              aria-label={quota.usageLabel || "Hạn mức tuần"}
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={remainingPct ?? 0}
               className={
                 compact
                   ? "h-1 w-full rounded-full bg-white/[0.07] overflow-hidden"
@@ -144,7 +149,7 @@ export function MuseQuotaBox({
               }
             >
               <div
-                className={`h-full rounded-full transition-all duration-300 ${quotaBarTone(remainingPct ?? 0)}`}
+                className={`h-full rounded-full transition-[width,background-color] duration-300 ease-out ${quotaBarTone(remainingPct ?? 0)}`}
                 style={{ width: `${remainingPct ?? 0}%` }}
               />
             </div>
@@ -161,6 +166,11 @@ export function MuseQuotaBox({
                 </span>
               </div>
               <div
+                role="progressbar"
+                aria-label={quota.topupLabel || "Additional tokens"}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={topupRemPct}
                 className={
                   compact
                     ? "h-1 w-full rounded-full bg-white/[0.07] overflow-hidden"
@@ -168,7 +178,7 @@ export function MuseQuotaBox({
                 }
               >
                 <div
-                  className={`h-full rounded-full transition-all duration-300 ${quotaBarTone(topupRemPct)}`}
+                  className={`h-full rounded-full transition-[width,background-color] duration-300 ease-out ${quotaBarTone(topupRemPct)}`}
                   style={{ width: `${topupRemPct}%` }}
                 />
               </div>
@@ -300,92 +310,92 @@ export function MusePanel({ sessionId }: { sessionId: string }) {
           MCP
         </span>
       )}
-      {approval &&
-        createPortal(
-          <div className="fixed inset-0 z-[999] grid place-items-center bg-black/70 p-4 sm:backdrop-blur-sm">
-            <section
-              role="dialog"
-              aria-modal="true"
-              className="flex max-h-[90dvh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-white/[0.10] bg-agy-surface text-zinc-100 shadow-2xl"
-            >
-              <div className="shrink-0 space-y-1 border-b border-white/[0.06] p-4">
-                <div className="flex items-center gap-2">
-                  <img src={museLogo} alt="" className="w-4 h-4 shrink-0" />
-                  <span
-                    className={
-                      approval.kind === "delete"
-                        ? "shrink-0 rounded-full bg-rose-500 px-2 py-0.5 text-[10px] font-semibold text-white"
-                        : approval.kind === "subagent"
-                          ? "shrink-0 rounded-full bg-coastal-500 px-2 py-0.5 text-[10px] font-semibold text-white"
-                          : "shrink-0 rounded-full bg-amber-400 px-2 py-0.5 text-[10px] font-semibold text-zinc-950"
-                    }
-                  >
-                    {approval.kind === "edit"
-                      ? "SỬA"
-                      : approval.kind === "write"
-                        ? "GHI"
-                        : approval.kind === "mkdir"
-                          ? "THƯ MỤC"
-                          : approval.kind === "subagent"
-                            ? "SUBAGENT"
-                            : "XOÁ"}
-                  </span>
-                  <b className="truncate text-sm font-semibold text-zinc-100">
-                    {approval.summary}
-                  </b>
-                </div>
-                <p className="break-all font-mono text-[11px] text-zinc-400">{approval.path}</p>
-              </div>
-
-              <div className="min-h-0 flex-1 overflow-auto p-4">
-                <div className="space-y-2 rounded-xl border border-white/[0.08] bg-agy-code p-3 font-mono text-xs">
-                  {approval.before !== undefined && (
-                    <div className="space-y-1">
-                      <div className="font-sans text-[10px] font-semibold uppercase tracking-wide text-zinc-400">
-                        Bản gốc
-                      </div>
-                      <pre className="whitespace-pre-wrap break-all text-rose-200">{approval.before}</pre>
-                    </div>
-                  )}
-                  <div className="space-y-1">
-                    <div className="font-sans text-[10px] font-semibold uppercase tracking-wide text-zinc-400">
-                      {approval.kind === "subagent"
-                        ? "Nội dung giao việc"
-                        : approval.kind === "edit" || approval.kind === "write"
-                          ? "Đề xuất"
-                          : "Chi tiết"}
-                    </div>
-                    <pre className="whitespace-pre-wrap break-all text-emerald-300">{approval.text}</pre>
-                  </div>
-                </div>
-              </div>
-
-              <div className="shrink-0 flex items-center justify-end gap-2 border-t border-white/[0.06] bg-agy-surface px-4 py-3">
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={deciding}
-                  onClick={() => void decide(false)}
-                >
-                  Từ chối
-                </Button>
-                <Button
-                  variant={approval.kind === "delete" ? "destructive" : "primary"}
-                  size="sm"
-                  disabled={deciding}
-                  onClick={() => void decide(true)}
-                >
-                  {approval.kind === "delete"
-                    ? "Xác nhận xoá"
+      {approval && (
+        <ModalShell
+          open
+          ariaLabel={`Phê duyệt Muse: ${approval.summary}`}
+          // Escape and backdrop dismissal reject the request.
+          onClose={() => { if (!deciding) void decide(false); }}
+          mobileSize="fit"
+          panelClassName="flex max-h-[90dvh] sm:max-w-xl flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-agy-surface text-zinc-100 shadow-[0_20px_48px_rgba(0,0,0,0.55)]"
+        >
+          <div className="shrink-0 space-y-1 border-b border-white/[0.06] p-4">
+            <div className="flex items-center gap-2">
+              <img width={16} height={16} src={museLogo} alt="" className="w-4 h-4 shrink-0" />
+              <span
+                className={
+                  approval.kind === "delete"
+                    ? "shrink-0 rounded-full bg-rose-500 px-2 py-0.5 text-[10px] font-semibold text-white"
                     : approval.kind === "subagent"
-                      ? "Duyệt giao việc"
-                      : "Duyệt thao tác"}
-                </Button>
+                      ? "shrink-0 rounded-full bg-coastal-500 px-2 py-0.5 text-[10px] font-semibold text-white"
+                      : "shrink-0 rounded-full bg-amber-400 px-2 py-0.5 text-[10px] font-semibold text-zinc-950"
+                }
+              >
+                {approval.kind === "edit"
+                  ? "SỬA"
+                  : approval.kind === "write"
+                    ? "GHI"
+                    : approval.kind === "mkdir"
+                      ? "THƯ MỤC"
+                      : approval.kind === "subagent"
+                        ? "SUBAGENT"
+                        : "XOÁ"}
+              </span>
+              <b className="truncate text-sm font-semibold text-zinc-100">
+                {approval.summary}
+              </b>
+            </div>
+            <p className="break-all font-mono text-[11px] text-zinc-400">{approval.path}</p>
+          </div>
+
+          <div className="min-h-0 flex-1 overflow-auto overscroll-contain p-4">
+            <div className="space-y-2 rounded-xl border border-white/[0.08] bg-agy-code p-3 font-mono text-xs">
+              {approval.before !== undefined && (
+                <div className="space-y-1">
+                  <div className="font-sans text-[10px] font-semibold uppercase tracking-wide text-zinc-400">
+                    Bản gốc
+                  </div>
+                  <pre className="whitespace-pre-wrap break-all text-rose-200">{approval.before}</pre>
+                </div>
+              )}
+              <div className="space-y-1">
+                <div className="font-sans text-[10px] font-semibold uppercase tracking-wide text-zinc-400">
+                  {approval.kind === "subagent"
+                    ? "Nội dung giao việc"
+                    : approval.kind === "edit" || approval.kind === "write"
+                      ? "Đề xuất"
+                      : "Chi tiết"}
+                </div>
+                <pre className="whitespace-pre-wrap break-all text-emerald-300">{approval.text}</pre>
               </div>
-            </section>
-          </div>,
-          document.body,
-        )}
+            </div>
+          </div>
+
+          <div className="shrink-0 flex items-center justify-end gap-2 border-t border-white/[0.06] bg-agy-surface px-4 py-3">
+            <Button
+              variant="secondary"
+              size="sm"
+                data-autofocus
+                disabled={deciding}
+              onClick={() => void decide(false)}
+            >
+              Từ chối
+            </Button>
+            <Button
+              variant={approval.kind === "delete" ? "destructive" : "primary"}
+              size="sm"
+              disabled={deciding}
+              onClick={() => void decide(true)}
+            >
+              {approval.kind === "delete"
+                ? "Xác nhận xoá"
+                : approval.kind === "subagent"
+                  ? "Duyệt giao việc"
+                  : "Duyệt thao tác"}
+            </Button>
+          </div>
+        </ModalShell>
+      )}
     </>
   );
 }
@@ -416,6 +426,39 @@ export function MuseSettingsCard({
 
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const formId = useId();
+  const [confirmation, setConfirmation] = useState<
+    "rotate" | "revoke-all" | { turnId: string } | null
+  >(null);
+  const confirmRotate = confirmation === "rotate";
+  const confirmTrigger = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    setConfirmation(null);
+  }, [busyKey, active]);
+
+  const cancelConfirmation = () => {
+    setConfirmation(null);
+    confirmTrigger.current?.focus({ preventScroll: true });
+  };
+
+  const renderConfirmation = (message: string, action: string, runAction: () => void) => (
+    <div className="flex w-full flex-wrap items-center justify-end gap-2 rounded-xl bg-agy-surface p-2 text-xs">
+      <p className="min-w-0 flex-auto text-zinc-200">{message}</p>
+      <Button
+        variant="danger"
+        size="sm"
+        disabled={busyKey !== null || loading}
+        onClick={() => {
+          setConfirmation(null);
+          runAction();
+        }}
+      >
+        {action}
+      </Button>
+      <Button autoFocus variant="secondary" size="sm" onClick={cancelConfirmation}>Huỷ</Button>
+    </div>
+  );
   const [copiedKey, setCopiedKey] = useState<"url" | "token" | "prompt" | null>(null);
   const [testResultsById, setTestResultsById] = useState<
     Record<string, { ok: boolean; text: string }>
@@ -798,13 +841,7 @@ export function MuseSettingsCard({
   };
 
   const handleRotateToken = async () => {
-    if (
-      !confirm(
-        "Xoay Bearer token dùng chung? Token cũ sẽ bị vô hiệu ngay, MỌI lease đang chạy của tất cả tài khoản Muse sẽ bị thu hồi, và bạn cần cập nhật lại trong Secure Vault của Muse.",
-      )
-    ) {
-      return;
-    }
+
     setBusyKey("rotate");
     try {
       const res = await api.museRotateToken();
@@ -844,17 +881,25 @@ export function MuseSettingsCard({
     formMode.kind === "edit" ? accounts.find((a) => a.id === formMode.accountId) : undefined;
 
   return (
-    <div className="space-y-4">
+    <div
+      className="space-y-4"
+      onKeyDown={(event) => {
+        if (event.key !== "Escape" || !confirmation) return;
+        event.preventDefault();
+        event.stopPropagation();
+        cancelConfirmation();
+      }}
+    >
       {embedded && (
         <div className="flex items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-agy-surface px-3.5 py-2.5">
           <div className="flex items-center gap-2 min-w-0 flex-wrap">
-            <img src={museLogo} alt="" className="w-4 h-4 shrink-0" />
+            <img width={16} height={16} src={museLogo} alt="" className="w-4 h-4 shrink-0" />
             <span className="text-xs font-semibold text-zinc-100">Muse</span>
             <span
               className={
                 configuredCount > 0
-                  ? "rounded-full bg-emerald-400 px-2 py-0.5 text-[10px] font-semibold text-zinc-950"
-                  : "rounded-full bg-amber-400 px-2 py-0.5 text-[10px] font-semibold text-zinc-950"
+                  ? "rounded-full tabular-nums bg-emerald-400 px-2 py-0.5 text-[10px] font-semibold text-zinc-950"
+                  : "rounded-full tabular-nums bg-amber-400 px-2 py-0.5 text-[10px] font-semibold text-zinc-950"
               }
             >
               {accounts.length > 0 ? `${accounts.length} tài khoản` : "Chưa có tài khoản"}
@@ -862,8 +907,8 @@ export function MuseSettingsCard({
             <span
               className={
                 onlineCount > 0
-                  ? "rounded-full bg-coastal-500 px-2 py-0.5 text-[10px] font-semibold text-white"
-                  : "rounded-full bg-zinc-700 px-2 py-0.5 text-[10px] font-semibold text-zinc-100"
+                  ? "rounded-full tabular-nums bg-coastal-500 px-2 py-0.5 text-[10px] font-semibold text-white"
+                  : "rounded-full tabular-nums bg-zinc-700 px-2 py-0.5 text-[10px] font-semibold text-zinc-100"
               }
             >
               {onlineCount > 0 ? `${onlineCount} WS Online` : "WS Idle"}
@@ -878,7 +923,7 @@ export function MuseSettingsCard({
               title="Làm mới hạn mức tất cả tài khoản"
               aria-label="Làm mới hạn mức tất cả tài khoản"
             >
-              <RefreshCw
+              <RefreshCw aria-hidden="true"
                 className={
                   Object.values(quotaLoadingById).some(Boolean)
                     ? "w-3.5 h-3.5 animate-spin"
@@ -909,7 +954,7 @@ export function MuseSettingsCard({
               onClick={() => void loadStatus(true)}
               title="Làm mới danh sách & hạn mức"
             >
-              <RefreshCw className={loading ? "w-3.5 h-3.5 animate-spin" : "w-3.5 h-3.5"} />
+              <RefreshCw aria-hidden="true" className={loading ? "w-3.5 h-3.5 animate-spin" : "w-3.5 h-3.5"} />
               Làm mới
             </Button>
             <Button
@@ -918,7 +963,7 @@ export function MuseSettingsCard({
               disabled={busyKey !== null}
               onClick={() => resetForm({ kind: "add" })}
             >
-              <Plus className="w-3.5 h-3.5" />
+              <Plus aria-hidden="true" className="w-3.5 h-3.5" />
               Thêm tài khoản
             </Button>
           </div>
@@ -939,13 +984,14 @@ export function MuseSettingsCard({
                 className="p-0.5 rounded text-zinc-500 hover:text-zinc-200"
                 aria-label="Đóng form"
               >
-                <X className="w-3.5 h-3.5" />
+                <X aria-hidden="true" className="w-3.5 h-3.5" />
               </button>
             </div>
 
             <div className="space-y-1">
-              <label className="text-[11px] font-medium text-zinc-300">Tên hiển thị</label>
+              <label htmlFor={`${formId}-label`} className="text-[11px] font-medium text-zinc-300">Tên hiển thị</label>
               <input
+                id={`${formId}-label`}
                 type="text"
                 value={labelInput}
                 onChange={(e) => setLabelInput(e.target.value)}
@@ -956,10 +1002,11 @@ export function MuseSettingsCard({
             </div>
 
             <div className="space-y-1">
-              <label className="text-[11px] font-medium text-zinc-300">
+              <label htmlFor={`${formId}-cookie`} className="text-[11px] font-medium text-zinc-300">
                 Cookie (<code className="font-mono text-zinc-200">hatch_sess</code> hoặc chuỗi cookie đầy đủ)
               </label>
               <textarea
+                id={`${formId}-cookie`}
                 rows={2}
                 value={cookieInput}
                 onChange={(e) => setCookieInput(e.target.value)}
@@ -978,13 +1025,14 @@ export function MuseSettingsCard({
             </div>
 
             <div className="space-y-1">
-              <label className="text-[11px] font-medium text-zinc-300">
+              <label htmlFor={`${formId}-proxy`} className="text-[11px] font-medium text-zinc-300">
                 Proxy URL{" "}
                 {formMode.kind === "edit" && editingAccount?.proxyHost
                   ? `(hiện tại: ${editingAccount.proxyHost})`
                   : "(tuỳ chọn)"}
               </label>
               <input
+                id={`${formId}-proxy`}
                 type="password"
                 value={proxyInput}
                 onChange={(e) => {
@@ -1032,7 +1080,7 @@ export function MuseSettingsCard({
                 disabled={busyKey !== null}
                 onClick={() => void handleSubmitForm()}
               >
-                <Save className="w-3.5 h-3.5" />
+                <Save aria-hidden="true" className="w-3.5 h-3.5" />
                 {formMode.kind === "add" ? "Lưu tài khoản mới" : "Lưu thay đổi"}
               </Button>
             </div>
@@ -1104,7 +1152,7 @@ export function MuseSettingsCard({
                         onClick={() => void handleTest(acc.id)}
                         title="Kiểm tra kết nối Noise-XX WS"
                       >
-                        <PlugZap
+                        <PlugZap aria-hidden="true"
                           className={
                             busyKey === `test:${acc.id}`
                               ? "w-3.5 h-3.5 animate-pulse"
@@ -1119,9 +1167,10 @@ export function MuseSettingsCard({
                           size="sm"
                           disabled={busyKey !== null}
                           onClick={() => void handleSetDefault(acc.id)}
+                          aria-label={`Đặt ${acc.label} làm mặc định`}
                           title="Đặt làm mặc định"
                         >
-                          <Star className="w-3.5 h-3.5" />
+                          <Star aria-hidden="true" className="w-3.5 h-3.5" />
                         </Button>
                       )}
                       <Button
@@ -1132,7 +1181,7 @@ export function MuseSettingsCard({
                         title="Sửa tài khoản"
                         aria-label={`Sửa ${acc.label}`}
                       >
-                        <Pencil className="w-3.5 h-3.5" />
+                        <Pencil aria-hidden="true" className="w-3.5 h-3.5" />
                       </Button>
                       {confirmDeleteId === acc.id ? (
                         <div className="flex items-center gap-1">
@@ -1162,7 +1211,7 @@ export function MuseSettingsCard({
                           title="Xoá tài khoản"
                           aria-label={`Xoá ${acc.label}`}
                         >
-                          <Trash2 className="w-3.5 h-3.5 text-rose-300" />
+                          <Trash2 aria-hidden="true" className="w-3.5 h-3.5 text-rose-300" />
                         </Button>
                       )}
                     </div>
@@ -1207,16 +1256,16 @@ export function MuseSettingsCard({
 
         <div className="space-y-1">
           <div className="flex items-center justify-between">
-            <label className="text-[11px] font-medium text-zinc-300">MCP Endpoint URL</label>
+            <span className="text-[11px] font-medium text-zinc-300">MCP Endpoint URL</span>
             <Button
               variant="ghost"
               size="sm"
               onClick={() => void copyText("url", endpointUrl, "Endpoint URL")}
             >
               {copiedKey === "url" ? (
-                <Check className="w-3.5 h-3.5 text-emerald-400" />
+                <Check aria-hidden="true" className="w-3.5 h-3.5 text-emerald-400" />
               ) : (
-                <Copy className="w-3.5 h-3.5" />
+                <Copy aria-hidden="true" className="w-3.5 h-3.5" />
               )}
               Copy URL
             </Button>
@@ -1228,9 +1277,9 @@ export function MuseSettingsCard({
 
         <div className="space-y-1">
           <div className="flex items-center justify-between gap-2 flex-wrap">
-            <label className="text-[11px] font-medium text-zinc-300">
+            <span className="text-[11px] font-medium text-zinc-300">
               Bearer Token (nhập vào Secure Vault của từng tài khoản Muse)
-            </label>
+            </span>
             <div className="flex items-center gap-1">
               <Button
                 variant="ghost"
@@ -1239,9 +1288,9 @@ export function MuseSettingsCard({
                 onClick={() => void handleRevealOrCopy(false)}
               >
                 {revealedToken ? (
-                  <EyeOff className="w-3.5 h-3.5" />
+                  <EyeOff aria-hidden="true" className="w-3.5 h-3.5" />
                 ) : (
-                  <Eye className="w-3.5 h-3.5" />
+                  <Eye aria-hidden="true" className="w-3.5 h-3.5" />
                 )}
                 {revealedToken ? "Ẩn" : "Hiện"}
               </Button>
@@ -1252,9 +1301,9 @@ export function MuseSettingsCard({
                 onClick={() => void handleRevealOrCopy(true)}
               >
                 {copiedKey === "token" ? (
-                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                  <Check aria-hidden="true" className="w-3.5 h-3.5 text-emerald-400" />
                 ) : (
-                  <Copy className="w-3.5 h-3.5" />
+                  <Copy aria-hidden="true" className="w-3.5 h-3.5" />
                 )}
                 Copy
               </Button>
@@ -1262,15 +1311,23 @@ export function MuseSettingsCard({
                 variant="danger"
                 size="sm"
                 disabled={busyKey !== null || loading}
-                onClick={() => void handleRotateToken()}
+                onClick={(event) => {
+                  confirmTrigger.current = event.currentTarget;
+                  setConfirmation("rotate");
+                }}
               >
-                <RefreshCw
+                <RefreshCw aria-hidden="true"
                   className={busyKey === "rotate" ? "w-3.5 h-3.5 animate-spin" : "w-3.5 h-3.5"}
                 />
                 Xoay
               </Button>
             </div>
           </div>
+          {confirmRotate && renderConfirmation(
+            "Xoay Bearer token dùng chung? Token cũ sẽ bị vô hiệu ngay, MỌI lease đang chạy của tất cả tài khoản Muse sẽ bị thu hồi, và bạn cần cập nhật lại trong Secure Vault của Muse.",
+            "Xoay luôn",
+            handleRotateToken,
+          )}
           <div className="break-all rounded-xl border border-white/[0.08] bg-agy-code px-3 py-2 font-mono text-xs text-zinc-200">
             {revealedToken || status?.tokenFingerprint || "—"}
           </div>
@@ -1278,18 +1335,18 @@ export function MuseSettingsCard({
 
         <div className="space-y-1">
           <div className="flex items-center justify-between">
-            <label className="text-[11px] font-medium text-zinc-300">
+            <span className="text-[11px] font-medium text-zinc-300">
               Prompt tạo Custom Connector (không chứa token)
-            </label>
+            </span>
             <Button
               variant="coastal"
               size="sm"
               onClick={() => void copyText("prompt", setupPrompt, "prompt setup")}
             >
               {copiedKey === "prompt" ? (
-                <Check className="w-3.5 h-3.5 text-emerald-300" />
+                <Check aria-hidden="true" className="w-3.5 h-3.5 text-emerald-300" />
               ) : (
-                <Copy className="w-3.5 h-3.5" />
+                <Copy aria-hidden="true" className="w-3.5 h-3.5" />
               )}
               Copy Prompt
             </Button>
@@ -1308,8 +1365,8 @@ export function MuseSettingsCard({
             <span
               className={
                 leases.length > 0
-                  ? "rounded-full bg-emerald-400 px-2 py-0.5 text-[10px] font-semibold text-zinc-950"
-                  : "rounded-full bg-zinc-700 px-2 py-0.5 text-[10px] font-semibold text-zinc-100"
+                  ? "rounded-full tabular-nums bg-emerald-400 px-2 py-0.5 text-[10px] font-semibold text-zinc-950"
+                  : "rounded-full tabular-nums bg-zinc-700 px-2 py-0.5 text-[10px] font-semibold text-zinc-100"
               }
             >
               {leases.length > 0 ? `${leases.length} đang mở` : "Đang khoá"}
@@ -1320,13 +1377,21 @@ export function MuseSettingsCard({
               variant="danger"
               size="sm"
               disabled={busyKey !== null}
-              onClick={() => void handleRevokeLease({ all: true }, "revoke:all")}
+              onClick={(event) => {
+                confirmTrigger.current = event.currentTarget;
+                setConfirmation("revoke-all");
+              }}
             >
-              <ShieldAlert className="w-3.5 h-3.5" />
+              <ShieldAlert aria-hidden="true" className="w-3.5 h-3.5" />
               Thu hồi tất cả
             </Button>
           )}
         </div>
+        {confirmation === "revoke-all" && leases.length > 1 && renderConfirmation(
+          `Thu hồi tất cả ${leases.length} lease đang mở?`,
+          "Thu hồi tất cả",
+          () => void handleRevokeLease({ all: true }, "revoke:all"),
+        )}
         {leases.length > 0 ? (
           <div className="space-y-2">
             {leases.map((lease) => (
@@ -1354,13 +1419,19 @@ export function MuseSettingsCard({
                   variant="danger"
                   size="sm"
                   disabled={busyKey !== null}
-                  onClick={() =>
-                    void handleRevokeLease({ turnId: lease.turnId }, `revoke:${lease.turnId}`)
-                  }
+                  onClick={(event) => {
+                    confirmTrigger.current = event.currentTarget;
+                    setConfirmation({ turnId: lease.turnId });
+                  }}
                 >
-                  <ShieldAlert className="w-3.5 h-3.5" />
+                  <ShieldAlert aria-hidden="true" className="w-3.5 h-3.5" />
                   Thu hồi
                 </Button>
+                {typeof confirmation === "object" && confirmation?.turnId === lease.turnId && renderConfirmation(
+                  `Thu hồi lease của lượt ${lease.turnId.slice(0, 8)}?`,
+                  "Thu hồi",
+                  () => void handleRevokeLease({ turnId: lease.turnId }, `revoke:${lease.turnId}`),
+                )}
               </div>
             ))}
           </div>
@@ -1397,17 +1468,17 @@ export function MuseSetupModal({
       onClose={onClose}
       ariaLabel="Cấu hình Muse (Multi-Account Noise-XX WS + Remote MCP)"
       mobileSize="fit"
-      panelClassName="sm:max-w-xl bg-agy-canvas border border-white/[0.10] shadow-2xl flex flex-col overflow-hidden"
+      panelClassName="sm:max-w-xl bg-agy-canvas border border-white/[0.08] shadow-[0_20px_48px_rgba(0,0,0,0.55)] flex flex-col overflow-hidden"
     >
       <div className="flex items-center justify-between gap-2 border-b border-white/[0.06] px-4 py-3">
         <div className="flex items-center gap-2 min-w-0 flex-wrap">
-          <img src={museLogo} alt="" className="w-4 h-4 shrink-0" />
+          <img width={16} height={16} src={museLogo} alt="" className="w-4 h-4 shrink-0" />
           <span className="text-sm font-semibold text-zinc-100">Muse</span>
           <span
             className={
               accCount > 0
-                ? "rounded-full bg-emerald-400 px-2 py-0.5 text-[10px] font-semibold text-zinc-950"
-                : "rounded-full bg-amber-400 px-2 py-0.5 text-[10px] font-semibold text-zinc-950"
+                ? "rounded-full tabular-nums bg-emerald-400 px-2 py-0.5 text-[10px] font-semibold text-zinc-950"
+                : "rounded-full tabular-nums bg-amber-400 px-2 py-0.5 text-[10px] font-semibold text-zinc-950"
             }
           >
             {accCount > 0 ? `${accCount} tài khoản` : "Chưa có tài khoản"}
@@ -1423,11 +1494,11 @@ export function MuseSetupModal({
           </span>
         </div>
         <Button size="icon-sm" onClick={onClose} aria-label="Đóng">
-          <X className="w-4 h-4" />
+          <X aria-hidden="true" className="w-4 h-4" />
         </Button>
       </div>
 
-      <div className="max-h-[75vh] overflow-y-auto p-4">
+      <div className="max-h-[75vh] overflow-y-auto overscroll-contain p-4">
         <MuseSettingsCard
           active={open}
           onNotify={onNotify}

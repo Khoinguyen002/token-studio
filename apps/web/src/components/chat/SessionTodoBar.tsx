@@ -1,6 +1,7 @@
-import { useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { SessionTodoItem, TodoStatus } from "@studio/protocol";
 import { sortTodosForDisplay } from "./session-todos";
+import { Button } from "../ui/Button";
 import {
   AlertTriangle,
   Ban,
@@ -58,6 +59,13 @@ export function SessionTodoBar({
   onClearTodos,
 }: SessionTodoBarProps) {
   const [expanded, setExpanded] = useState(false);
+  const panelId = useId();
+  const [confirmClear, setConfirmClear] = useState(false);
+  const clearTrigger = useRef<HTMLButtonElement>(null);
+  const cancelClear = () => {
+    setConfirmClear(false);
+    requestAnimationFrame(() => clearTrigger.current?.focus());
+  };
   const [busyId, setBusyId] = useState<string | null>(null);
   const [clearing, setClearing] = useState(false);
 
@@ -94,6 +102,10 @@ export function SessionTodoBar({
   }, [todos]);
 
   const orderedTodos = useMemo(() => sortTodosForDisplay(todos), [todos]);
+
+  useEffect(() => {
+    if (stats.open === 0) setConfirmClear(false);
+  }, [stats.open]);
 
   if (stats.open === 0) return null;
 
@@ -135,15 +147,19 @@ export function SessionTodoBar({
         <div className="flex items-center gap-2 px-3 py-1.5 min-h-[34px]">
           <button
             type="button"
-            onClick={() => setExpanded((v) => !v)}
+            onClick={() => {
+              setConfirmClear(false);
+              setExpanded((v) => !v);
+            }}
             className="flex flex-1 min-w-0 items-center gap-2 text-left hover:opacity-90 transition-opacity"
             aria-expanded={expanded}
+            aria-controls={panelId}
           >
-            <ListChecks className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+            <ListChecks aria-hidden="true" className="w-3.5 h-3.5 text-amber-300 shrink-0" />
             <span className="text-[11.5px] font-semibold text-zinc-100 shrink-0">
               Todo Checklist
             </span>
-            <span className="px-1.5 py-px rounded-full text-[10px] font-mono font-semibold shrink-0 bg-amber-400 text-zinc-950">
+            <span className="px-1.5 py-px rounded-full text-[10px] font-mono tabular-nums font-semibold shrink-0 bg-amber-400 text-zinc-950">
               {stats.done}/{stats.total}
             </span>
             {!expanded && stats.activeItem && (
@@ -152,26 +168,20 @@ export function SessionTodoBar({
                 {stats.activeItem.content}
               </span>
             )}
-          </button>
-          <button
-            type="button"
-            onClick={() => setExpanded((v) => !v)}
-            className="p-1 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] transition-colors shrink-0"
-            aria-label={expanded ? "Thu gọn checklist" : "Mở rộng checklist"}
-            title={expanded ? "Thu gọn" : "Mở rộng"}
-          >
-            {expanded ? (
-              <ChevronDown className="w-3.5 h-3.5" />
-            ) : (
-              <ChevronUp className="w-3.5 h-3.5" />
-            )}
+            <span className="ml-auto shrink-0 p-1 text-zinc-400">
+              {expanded ? (
+                <ChevronDown aria-hidden="true" className="w-3.5 h-3.5" />
+              ) : (
+                <ChevronUp aria-hidden="true" className="w-3.5 h-3.5" />
+              )}
+            </span>
           </button>
         </div>
 
         {/* Expanded list */}
         {expanded && (
-          <div className="border-t border-white/[0.06] bg-agy-sidebar">
-            <ul className="max-h-56 overflow-y-auto divide-y divide-white/[0.05]">
+          <div id={panelId} className="border-t border-white/[0.06] bg-agy-sidebar">
+            <ul className="max-h-56 overflow-y-auto overscroll-contain divide-y divide-white/[0.05]">
               {orderedTodos.map((item) => {
                 const busy = busyId === item.id;
                 const meta = statusMeta(item.status);
@@ -190,22 +200,23 @@ export function SessionTodoBar({
                       }
                       className="mt-0.5 p-0.5 rounded text-zinc-400 hover:text-zinc-100 disabled:opacity-40 shrink-0"
                       title={isDone ? "Đánh dấu chưa xong" : "Đánh dấu hoàn thành"}
-                      aria-label={isDone ? "Đánh dấu chưa xong" : "Đánh dấu hoàn thành"}
+                      aria-pressed={isDone}
+                      aria-label={`Đánh dấu hoàn thành “${item.content}”`}
                     >
                       {busy ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-300" />
+                        <Loader2 aria-hidden="true" className="w-3.5 h-3.5 animate-spin text-amber-300" />
                       ) : isDone ? (
                         <span className="flex h-3.5 w-3.5 items-center justify-center rounded-sm bg-emerald-400 text-zinc-950">
-                          <Check className="w-2.5 h-2.5 stroke-[3]" />
+                          <Check aria-hidden="true" className="w-2.5 h-2.5 stroke-[3]" />
                         </span>
                       ) : item.status === "blocked" ? (
-                        <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
+                        <AlertTriangle aria-hidden="true" className="w-3.5 h-3.5 text-amber-400" />
                       ) : isCancelled ? (
-                        <Ban className="w-3.5 h-3.5 text-zinc-500" />
+                        <Ban aria-hidden="true" className="w-3.5 h-3.5 text-zinc-500" />
                       ) : item.status === "in_progress" ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-300" />
+                        <Circle aria-hidden="true" className="w-3.5 h-3.5 fill-amber-300 text-amber-300" />
                       ) : (
-                        <Circle className="w-3.5 h-3.5 text-zinc-500" />
+                        <Circle aria-hidden="true" className="w-3.5 h-3.5 text-zinc-500" />
                       )}
                     </button>
 
@@ -236,6 +247,7 @@ export function SessionTodoBar({
                           void handleUpdate(item.id, { status: nextStatus(item.status) })
                         }
                         title="Bấm để đổi trạng thái"
+                        aria-label={`Đổi trạng thái “${item.content}” (hiện: ${meta.label})`}
                         className={`px-1.5 py-px rounded-full text-[10px] font-mono font-medium transition-opacity hover:opacity-85 disabled:opacity-40 ${meta.badgeClass}`}
                       >
                         {meta.label}
@@ -246,9 +258,9 @@ export function SessionTodoBar({
                         onClick={() => void handleDelete(item.id)}
                         title="Xóa mục"
                         aria-label="Xóa mục"
-                        className="p-1 rounded-md text-zinc-500 hover:text-rose-400 hover:bg-white/[0.06] sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 transition-all disabled:opacity-30"
+                        className="p-1 rounded-md text-zinc-500 hover:text-rose-400 hover:bg-white/[0.06] sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 group-focus-within:opacity-100 transition-[opacity,color,background-color] disabled:opacity-30"
                       >
-                        <Trash2 className="w-3 h-3" />
+                        <Trash2 aria-hidden="true" className="w-3 h-3" />
                       </button>
                     </div>
                   </li>
@@ -258,7 +270,7 @@ export function SessionTodoBar({
 
             {/* Footer: cleanup actions only */}
             <div className="flex items-center justify-end gap-1 px-3 py-1.5 border-t border-white/[0.06] bg-agy-canvas/40">
-              {stats.completedOrCancelled > 0 && (
+              {!confirmClear && stats.completedOrCancelled > 0 && (
                 <button
                   type="button"
                   disabled={clearing}
@@ -269,13 +281,35 @@ export function SessionTodoBar({
                 </button>
               )}
               <button
+                ref={clearTrigger}
+                hidden={confirmClear}
                 type="button"
                 disabled={clearing}
-                onClick={() => void handleClear("all")}
+                onClick={() => setConfirmClear(true)}
                 className="px-2 py-1 rounded-full text-[10.5px] text-rose-400 hover:text-rose-300 hover:bg-white/[0.06] transition-colors disabled:opacity-40"
               >
                 Xóa hết
               </button>
+              {confirmClear && (
+                <div
+                  className="flex items-center gap-2 text-xs text-zinc-200"
+                  onKeyDown={(event) => {
+                    if (event.key !== "Escape") return;
+                    event.preventDefault();
+                    event.stopPropagation();
+                    cancelClear();
+                  }}
+                >
+                  Xóa tất cả mục?
+                  <Button variant="danger" size="sm" onClick={() => {
+                    setConfirmClear(false);
+                    void handleClear("all");
+                  }}>
+                    Xóa hết
+                  </Button>
+                  <Button autoFocus variant="secondary" size="sm" onClick={cancelClear}>Huỷ</Button>
+                </div>
+              )}
             </div>
           </div>
         )}

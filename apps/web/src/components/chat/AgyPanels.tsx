@@ -19,7 +19,7 @@ import {
   Terminal,
   X,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { api } from "../../lib/api";
 import { cn } from "../../lib/cn";
 import { MarkdownView } from "../MarkdownView";
@@ -89,8 +89,8 @@ export function AgyPermissionCard({
 
   if (permission.decision !== "pending") {
     return (
-      <span className="inline-flex items-center gap-1.5 text-[11px] font-mono px-2.5 py-1 rounded-lg border bg-rose-500/10 border-rose-400/25 text-rose-300">
-        <X className="w-3 h-3" />
+      <span className="inline-flex items-center gap-1.5 text-[11px] font-mono px-2.5 py-1 rounded-full bg-rose-500 font-medium text-white">
+        <X aria-hidden="true" className="w-3 h-3" />
         <span className="truncate max-w-[260px]">{permission.toolName}</span>
         <span className="opacity-75">· {permission.decision}</span>
       </span>
@@ -109,14 +109,14 @@ export function AgyPermissionCard({
   return (
     <div className="w-full rounded-xl bg-agy-surface border border-amber-400/30 p-3 space-y-2.5 shadow-sm">
       <div className="flex items-start gap-2">
-        <ShieldAlert className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+        <ShieldAlert aria-hidden="true" className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
         <div className="min-w-0 flex-1">
           <div className="text-xs font-medium text-zinc-100">
             Antigravity yêu cầu quyền thực thi:{" "}
             <span className="font-mono text-amber-200">{toolLabel}</span>
           </div>
           {detail && (
-            <pre className="mt-1.5 text-[11px] font-mono text-zinc-300 bg-agy-code border border-white/[0.06] rounded-lg px-2.5 py-2 overflow-x-auto max-h-32 whitespace-pre-wrap break-all">
+            <pre className="mt-1.5 text-[11px] font-mono text-zinc-300 bg-agy-code border border-white/[0.06] rounded-lg px-2.5 py-2 overflow-x-auto overscroll-contain max-h-32 whitespace-pre-wrap break-all">
               {detail}
             </pre>
           )}
@@ -160,6 +160,7 @@ export function AgyElicitationCard({
     content?: Record<string, unknown>,
   ) => void;
 }) {
+  const formId = useId();
   const fields = elicitation.fields ?? [];
   const [values, setValues] = useState<Record<string, string | number | boolean>>(() => {
     const init: Record<string, string | number | boolean> = {};
@@ -198,7 +199,7 @@ export function AgyElicitationCard({
   return (
     <div className="rounded-xl bg-agy-surface border border-agy-secondary/35 p-3.5 space-y-3 shadow-sm">
       <div className="flex items-start gap-2">
-        <HelpCircle className="w-4 h-4 text-coastal-300 shrink-0 mt-0.5" />
+        <HelpCircle aria-hidden="true" className="w-4 h-4 text-coastal-300 shrink-0 mt-0.5" />
         <div className="min-w-0 flex-1">
           <div className="text-xs font-medium text-zinc-100">{elicitation.message}</div>
           {elicitation.mode === "url" && elicitation.url && (
@@ -206,9 +207,10 @@ export function AgyElicitationCard({
               href={elicitation.url}
               target="_blank"
               rel="noreferrer"
-              className="mt-1.5 inline-flex items-center gap-1 text-xs text-coastal-300 hover:text-coastal-200 underline"
+              aria-label={`${elicitation.url} (mở trong thẻ mới)`}
+              className="mt-1.5 inline-flex break-all items-center gap-1 text-xs text-coastal-300 hover:text-coastal-200 underline"
             >
-              <ExternalLink className="w-3 h-3" />
+              <ExternalLink aria-hidden="true" className="w-3 h-3" />
               {elicitation.url}
             </a>
           )}
@@ -217,56 +219,75 @@ export function AgyElicitationCard({
 
       {fields.length > 0 && (
         <div className="space-y-2.5 pl-6">
-          {fields.map((f) => (
-            <div key={f.name} className="space-y-1">
-              <label className="block text-[11.5px] font-medium text-zinc-300">
+          {fields.map((f, index) => {
+            const id = `${formId}-field-${index}`;
+            const fieldProps = {
+              id,
+              "aria-required": Boolean(f.required),
+              "aria-describedby": f.description ? `${id}-description` : undefined,
+            };
+            const title = (
+              <>
                 {f.title || f.name}
                 {f.required && <span className="text-amber-300 ml-0.5">*</span>}
-              </label>
-              {f.description && (
-                <p className="text-[11px] text-zinc-500">{f.description}</p>
-              )}
-              {f.type === "boolean" ? (
-                <label className="inline-flex items-center gap-2 text-xs text-zinc-200 cursor-pointer">
+              </>
+            );
+            return (
+              <div key={f.name} className="space-y-1">
+                {f.type === "boolean" ? (
+                  <span id={`${id}-label`} className="block text-[11.5px] font-medium text-zinc-300">{title}</span>
+                ) : (
+                  <label htmlFor={id} className="block text-[11.5px] font-medium text-zinc-300">{title}</label>
+                )}
+                {f.description && (
+                  <p id={`${id}-description`} className="text-[11px] text-zinc-500">{f.description}</p>
+                )}
+                {f.type === "boolean" ? (
+                  <label className="inline-flex items-center gap-2 text-xs text-zinc-200 cursor-pointer">
+                    <input
+                      aria-labelledby={`${id}-label`}
+                      {...fieldProps}
+                      type="checkbox"
+                      checked={Boolean(values[f.name])}
+                      onChange={(e) =>
+                        setValues((prev) => ({ ...prev, [f.name]: e.target.checked }))
+                      }
+                      className="rounded border-white/20 bg-agy-canvas accent-agy-accent"
+                    />
+                    <span>Bật</span>
+                  </label>
+                ) : f.type === "enum" && f.enumValues ? (
+                  <div className="relative">
+                    <select
+                      {...fieldProps}
+                      value={String(values[f.name] ?? "")}
+                      onChange={(e) =>
+                        setValues((prev) => ({ ...prev, [f.name]: e.target.value }))
+                      }
+                      className="w-full appearance-none rounded-lg bg-agy-canvas border border-white/[0.10] pl-2.5 pr-8 py-1.5 text-xs text-zinc-100 cursor-pointer focus:outline-none focus:ring-2 focus:ring-agy-accent/40 [color-scheme:dark]"
+                    >
+                      {f.enumValues.map((opt) => (
+                        <option key={opt} value={opt}>
+                          {opt}
+                        </option>
+                      ))}
+                    </select>
+                    <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400" />
+                  </div>
+                ) : (
                   <input
-                    type="checkbox"
-                    checked={Boolean(values[f.name])}
-                    onChange={(e) =>
-                      setValues((prev) => ({ ...prev, [f.name]: e.target.checked }))
-                    }
-                    className="rounded border-white/20 bg-agy-canvas accent-agy-accent"
-                  />
-                  <span>Bật</span>
-                </label>
-              ) : f.type === "enum" && f.enumValues ? (
-                <div className="relative">
-                  <select
+                    {...fieldProps}
+                    type={f.type === "number" ? "number" : "text"}
                     value={String(values[f.name] ?? "")}
                     onChange={(e) =>
                       setValues((prev) => ({ ...prev, [f.name]: e.target.value }))
                     }
-                    className="w-full appearance-none rounded-lg bg-agy-canvas border border-white/[0.10] pl-2.5 pr-8 py-1.5 text-xs text-zinc-100 cursor-pointer focus:outline-none focus:ring-2 focus:ring-agy-accent/40 [color-scheme:dark]"
-                  >
-                    {f.enumValues.map((opt) => (
-                      <option key={opt} value={opt}>
-                        {opt}
-                      </option>
-                    ))}
-                  </select>
-                  <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400" />
-                </div>
-              ) : (
-                <input
-                  type={f.type === "number" ? "number" : "text"}
-                  value={String(values[f.name] ?? "")}
-                  onChange={(e) =>
-                    setValues((prev) => ({ ...prev, [f.name]: e.target.value }))
-                  }
-                  className="w-full rounded-lg bg-agy-canvas border border-white/[0.10] px-2.5 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:ring-2 focus:ring-agy-accent/40"
-                />
-              )}
-            </div>
-          ))}
+                    className="w-full rounded-lg bg-agy-canvas border border-white/[0.10] px-2.5 py-1.5 text-xs text-zinc-100 focus:outline-none focus:ring-2 focus:ring-agy-accent/40"
+                  />
+                )}
+              </div>
+            );
+          })}
         </div>
       )}
 
@@ -361,11 +382,11 @@ export function AgyArtifactModal({
           <div className="flex items-center justify-between gap-2 px-4 py-3 border-b border-white/[0.06] bg-agy-sidebar">
             <div className="min-w-0 flex items-center gap-2">
               {artifact.kind === "image" ? (
-                <ImageIcon className="w-4 h-4 text-amber-300 shrink-0" />
+                <ImageIcon aria-hidden="true" className="w-4 h-4 text-amber-300 shrink-0" />
               ) : artifact.kind === "html" ? (
-                <FileCode2 className="w-4 h-4 text-coastal-300 shrink-0" />
+                <FileCode2 aria-hidden="true" className="w-4 h-4 text-coastal-300 shrink-0" />
               ) : (
-                <FileText className="w-4 h-4 text-amber-300 shrink-0" />
+                <FileText aria-hidden="true" className="w-4 h-4 text-amber-300 shrink-0" />
               )}
               <div className="min-w-0">
                 <div className="text-sm font-medium text-zinc-100 truncate">{artifact.name}</div>
@@ -385,19 +406,19 @@ export function AgyArtifactModal({
                 </Button>
               )}
               <Button size="icon-sm" variant="ghost" onClick={onClose} aria-label="Close artifact">
-                <X className="w-4 h-4" />
+                <X aria-hidden="true" className="w-4 h-4" />
               </Button>
             </div>
           </div>
 
-          <div className="flex-1 min-h-0 overflow-y-auto p-4">
+          <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-4">
             {loading ? (
-              <div className="flex items-center justify-center py-12 gap-2 text-xs text-zinc-400">
-                <Loader2 className="w-4 h-4 animate-spin text-agy-accent" />
-                <span>Đang tải artifact từ node...</span>
+              <div role="status" className="flex items-center justify-center py-12 gap-2 text-xs text-zinc-400">
+                <Loader2 aria-hidden="true" className="w-4 h-4 animate-spin text-agy-accent" />
+                <span>Đang tải artifact từ node…</span>
               </div>
             ) : error ? (
-              <div className="rounded-lg bg-rose-500/10 border border-rose-400/25 p-3 text-xs text-rose-200">
+              <div role="alert" className="rounded-lg bg-rose-500/10 border border-rose-400/25 p-3 text-xs text-rose-200">
                 {error}
               </div>
             ) : data?.kind === "image" ? (
@@ -502,13 +523,13 @@ export function AgyNativeMenuSection({
         onClick={onToggle}
         className="w-full flex items-center gap-2 rounded-lg px-2 py-1.5 text-left text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100 transition-colors"
       >
-        <ChevronDown
+        <ChevronDown aria-hidden="true"
           className={cn(
             "w-3 h-3 text-zinc-500 shrink-0 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
             !open && "-rotate-90",
           )}
         />
-        <Sparkles
+        <Sparkles aria-hidden="true"
           className={cn(
             "w-3.5 h-3.5 shrink-0",
             hasAny ? "text-agy-accent" : "text-zinc-500",
@@ -527,7 +548,7 @@ export function AgyNativeMenuSection({
             title="Autonomous wakeup active"
             className="inline-flex items-center gap-1 px-1.5 py-px rounded-full bg-coastal-500 text-white text-[10px] font-medium shrink-0"
           >
-            <Loader2 className="w-2.5 h-2.5 animate-spin" />
+            <Loader2 aria-hidden="true" className="w-2.5 h-2.5 animate-spin" />
             Wakeup
           </span>
         )}
@@ -535,15 +556,19 @@ export function AgyNativeMenuSection({
           <span
             title={`${runningTasks.length} background task running`}
             className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse shrink-0"
-          />
+          >
+            <span className="sr-only">{runningTasks.length} tác vụ nền đang chạy</span>
+          </span>
         )}
         {runningSubagents.length > 0 && (
           <span
             title={`${runningSubagents.length} subagent running`}
             className="w-1.5 h-1.5 rounded-full bg-coastal-400 animate-pulse shrink-0"
-          />
+          >
+            <span className="sr-only">{runningSubagents.length} tác nhân phụ đang chạy</span>
+          </span>
         )}
-        <span className="px-1.5 py-px rounded-full bg-zinc-700 text-zinc-100 text-[10px] font-mono shrink-0">
+        <span className="px-1.5 py-px rounded-full bg-zinc-700 text-zinc-100 text-[10px] font-mono tabular-nums shrink-0">
           {totalCount}
         </span>
       </button>
@@ -554,17 +579,17 @@ export function AgyNativeMenuSection({
             Chưa có hoạt động nào
           </div>
         ) : (
-          <div className="max-h-60 overflow-y-auto space-y-2 pb-1">
+          <div className="max-h-60 overflow-y-auto overscroll-contain space-y-2 pb-1">
             {wakeupActive && (
               <div className="mx-1.5 flex items-center gap-2 rounded-lg bg-coastal-900/60 border border-agy-secondary/30 px-2.5 py-1.5 text-[11px] text-coastal-200">
-                <Loader2 className="w-3 h-3 animate-spin text-coastal-300 shrink-0" />
+                <Loader2 aria-hidden="true" className="w-3 h-3 animate-spin text-coastal-300 shrink-0" />
                 <span>Autonomous wakeup đang hoạt động</span>
               </div>
             )}
 
             {tasks.length > 0 && (
               <div className="space-y-0.5">
-                <div className="px-2.5 pt-0.5 text-[10px] uppercase tracking-wider text-zinc-500">
+                <div className="px-2.5 pt-0.5 text-[10px] uppercase tracking-wider text-zinc-400 tabular-nums">
                   Background Tasks &amp; Timers ({tasks.length})
                 </div>
                 {tasks.map((t) => {
@@ -581,9 +606,9 @@ export function AgyNativeMenuSection({
                       <span className="flex-1 min-w-0 flex flex-col gap-0.5">
                         <span className="flex items-center gap-1.5 min-w-0">
                           {t.kind === "timer" ? (
-                            <Clock className="w-3 h-3 text-amber-300 shrink-0" />
+                            <Clock aria-hidden="true" className="w-3 h-3 text-amber-300 shrink-0" />
                           ) : (
-                            <Terminal className="w-3 h-3 text-zinc-400 shrink-0" />
+                            <Terminal aria-hidden="true" className="w-3 h-3 text-zinc-400 shrink-0" />
                           )}
                           <span
                             className={cn(
@@ -609,7 +634,7 @@ export function AgyNativeMenuSection({
 
             {subagents.length > 0 && (
               <div className="space-y-0.5">
-                <div className="px-2.5 pt-0.5 text-[10px] uppercase tracking-wider text-zinc-500">
+                <div className="px-2.5 pt-0.5 text-[10px] uppercase tracking-wider text-zinc-400 tabular-nums">
                   Subagents ({subagents.length})
                 </div>
                 {subagents.map((s) => {
@@ -625,7 +650,7 @@ export function AgyNativeMenuSection({
                       />
                       <span className="flex-1 min-w-0 flex flex-col gap-0.5">
                         <span className="flex items-center gap-1.5 min-w-0">
-                          <Bot className="w-3 h-3 text-coastal-300 shrink-0" />
+                          <Bot aria-hidden="true" className="w-3 h-3 text-coastal-300 shrink-0" />
                           <span
                             className={cn(
                               "truncate text-[11.5px] leading-tight font-medium",
@@ -648,7 +673,7 @@ export function AgyNativeMenuSection({
 
             {artifacts.length > 0 && (
               <div className="space-y-0.5">
-                <div className="px-2.5 pt-0.5 text-[10px] uppercase tracking-wider text-zinc-500">
+                <div className="px-2.5 pt-0.5 text-[10px] uppercase tracking-wider text-zinc-400 tabular-nums">
                   Artifacts ({artifacts.length})
                 </div>
                 {artifacts.map((art) => (
@@ -661,11 +686,11 @@ export function AgyNativeMenuSection({
                   >
                     <span className="w-6 h-6 rounded-md bg-white/[0.04] border border-white/[0.08] flex items-center justify-center shrink-0">
                       {art.kind === "image" ? (
-                        <ImageIcon className="w-3.5 h-3.5 text-amber-300" />
+                        <ImageIcon aria-hidden="true" className="w-3.5 h-3.5 text-amber-300" />
                       ) : art.kind === "html" ? (
-                        <FileCode2 className="w-3.5 h-3.5 text-coastal-300" />
+                        <FileCode2 aria-hidden="true" className="w-3.5 h-3.5 text-coastal-300" />
                       ) : (
-                        <FileText className="w-3.5 h-3.5 text-amber-300" />
+                        <FileText aria-hidden="true" className="w-3.5 h-3.5 text-amber-300" />
                       )}
                     </span>
                     <span className="flex-1 min-w-0 flex flex-col gap-0.5">

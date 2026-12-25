@@ -56,6 +56,10 @@ export interface SlashTokenInputProps {
   slashCommands: SlashCommandItem[];
   activeTriggerRange: TextRange | null;
   placeholder: string;
+  ariaLabel?: string;
+  comboboxId?: string;
+  activeDescendantId?: string;
+  expanded?: boolean;
   resetKey?: string;
   scrollClassName?: string;
   isMobile?: boolean;
@@ -533,6 +537,10 @@ export const SlashTokenInput = forwardRef<SlashTokenInputHandle, SlashTokenInput
       slashCommands,
       activeTriggerRange,
       placeholder,
+      ariaLabel,
+      comboboxId,
+      activeDescendantId,
+      expanded,
       resetKey,
       scrollClassName,
       isMobile = false,
@@ -935,7 +943,7 @@ export const SlashTokenInput = forwardRef<SlashTokenInputHandle, SlashTokenInput
     const showPlaceholder = value.length === 0 && !hasComposingText;
 
     return (
-      <div className={cn("relative overflow-y-auto [transform:translateZ(0)]", scrollClassName)}>
+      <div className={cn("relative overflow-y-auto overscroll-contain [transform:translateZ(0)]", scrollClassName)}>
         {showPlaceholder && (
           <div
             aria-hidden="true"
@@ -950,9 +958,13 @@ export const SlashTokenInput = forwardRef<SlashTokenInputHandle, SlashTokenInput
         <div
           ref={editorRef}
           contentEditable
-          role="textbox"
+          role={comboboxId ? "combobox" : "textbox"}
           aria-multiline="true"
-          aria-label={placeholder}
+          aria-label={ariaLabel ?? "Nhập tin nhắn"}
+          aria-autocomplete={comboboxId ? "list" : undefined}
+          aria-expanded={expanded}
+          aria-controls={expanded ? comboboxId : undefined}
+          aria-activedescendant={expanded ? activeDescendantId : undefined}
           enterKeyHint={enterKeyHint}
           suppressContentEditableWarning
           onBeforeInput={handleRootBeforeInput}
@@ -972,6 +984,7 @@ export const SlashTokenInput = forwardRef<SlashTokenInputHandle, SlashTokenInput
           onPaste={handleRootPaste}
           onBlur={onBlur}
           className={cn(
+            // The outer composer shell owns the :focus-within ring.
             "relative z-[1] whitespace-pre-wrap break-words text-zinc-100 caret-zinc-100 outline-none focus:outline-none",
             className,
           )}

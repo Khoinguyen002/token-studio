@@ -73,7 +73,7 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { DRAFT_SESSION_ID, type PendingUploadFile } from "../../hooks/useStudioSessions";
 import {
   formatClaudeContextShort,
@@ -379,7 +379,7 @@ function ProviderLogo({ src, className }: { src: string; className: string }) {
       />
     );
   }
-  return <img src={src} alt="" className={className} />;
+  return <img width={16} height={16} aria-hidden="true" src={src} alt="" className={className} />;
 }
 
 function InlineEffortSelect({
@@ -400,7 +400,7 @@ function InlineEffortSelect({
   return (
     <div
       className={cn(
-        "relative inline-flex items-center rounded-full border transition-colors",
+        "relative inline-flex items-center rounded-full border transition-colors focus-within:ring-2 focus-within:ring-agy-accent/40",
         selected
           ? "border-white/[0.1] bg-white/[0.06] text-coastal-300 hover:bg-white/[0.11] hover:border-white/[0.16]"
           : "border-transparent bg-transparent text-zinc-400 hover:border-white/[0.09] hover:bg-white/[0.07] hover:text-zinc-200",
@@ -427,7 +427,7 @@ function InlineEffortSelect({
           </option>
         ))}
       </select>
-      <ChevronDown className="w-3 h-3 pointer-events-none absolute right-1.5 top-1/2 -translate-y-1/2 opacity-70" />
+      <ChevronDown aria-hidden="true" className="w-3 h-3 pointer-events-none absolute right-1.5 top-1/2 -translate-y-1/2 opacity-70" />
     </div>
   );
 }
@@ -607,6 +607,14 @@ export const ChatComposer = memo(function ChatComposer({
   const editorRef = useRef<SlashTokenInputHandle | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const composerId = useId();
+  const projectMenuId = `${composerId}-project`;
+  const attachMenuId = `${composerId}-attach`;
+  const modeMenuId = `${composerId}-mode`;
+  const providerPanelId = `${composerId}-providers`;
+  const projectTriggerRef = useRef<HTMLButtonElement>(null);
+  const attachTriggerRef = useRef<HTMLButtonElement>(null);
+  const modeTriggerRef = useRef<HTMLButtonElement>(null);
   const attachMenuRef = useRef<HTMLDivElement | null>(null);
   const projectMenuRef = useRef<HTMLDivElement | null>(null);
   const modeMenuRef = useRef<HTMLDivElement | null>(null);
@@ -654,7 +662,14 @@ export const ChatComposer = memo(function ChatComposer({
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpenMenu(null);
+      if (e.key !== "Escape") return;
+      const trigger = openMenu === "project" ? projectTriggerRef.current
+        : openMenu === "attach" ? attachTriggerRef.current : modeTriggerRef.current;
+      const panelId = trigger?.getAttribute("aria-controls");
+      if (panelId && document.getElementById(panelId)?.contains(document.activeElement)) {
+        trigger?.focus({ preventScroll: true });
+      }
+      setOpenMenu(null);
     };
     window.addEventListener("pointerdown", onPointerDown, true);
     window.addEventListener("keydown", onKeyDown);
@@ -2017,6 +2032,20 @@ export const ChatComposer = memo(function ChatComposer({
   }, [slashCommands, slashTrigger]);
 
   const slashMenuOpen = Boolean(slashTrigger);
+  const slashListboxId = `${composerId}-slash`.replace(/[^a-zA-Z0-9_-]/g, "_");
+  const slashOptionId = (id: string) =>
+    `${slashListboxId}-${id.replace(/[^a-zA-Z0-9-]/gu, (char) => `_${char.codePointAt(0)}_`)}`;
+  const highlightedCommand = filteredSlashCommands[slashHighlightIdx];
+  const activeDescendantId = slashMenuOpen && highlightedCommand
+    ? slashOptionId(highlightedCommand.id)
+    : undefined;
+
+  useLayoutEffect(() => {
+    if (!activeDescendantId) return;
+    // Limit keyboard navigation to the list's own scroll container.
+    const options = { block: "nearest", container: "nearest" } as const;
+    document.getElementById(activeDescendantId)?.scrollIntoView(options);
+  }, [activeDescendantId]);
   const wasSlashOpenRef = useRef(false);
   useEffect(() => {
     if (slashMenuOpen && !wasSlashOpenRef.current) {
@@ -2142,7 +2171,7 @@ export const ChatComposer = memo(function ChatComposer({
         {slashMenuOpen && (
           <div
             ref={slashMenuRef}
-            className="agy-pop-in absolute left-0 right-0 bottom-full mb-2 rounded-2xl bg-agy-canvas/[0.98] backdrop-blur-xl border border-white/[0.12] shadow-[0_20px_56px_rgba(0,0,0,0.72)] overflow-hidden z-50"
+            className="absolute left-0 right-0 bottom-full mb-2 rounded-2xl bg-agy-canvas/[0.98] backdrop-blur-xl border border-white/[0.12] shadow-[0_20px_56px_rgba(0,0,0,0.72)] overflow-hidden z-50"
           >
             <div className="px-3 py-1.5 border-b border-white/[0.06] flex items-center justify-between text-[10.5px] text-zinc-500">
               <span className="font-medium text-zinc-400 flex items-center gap-1.5">
@@ -2151,7 +2180,7 @@ export const ChatComposer = memo(function ChatComposer({
                   {slashTrigger?.query ? ` · /${slashTrigger.query}` : ""}
                 </span>
                 {slashCommandsLoading && (
-                  <Loader2 className="w-3 h-3 animate-spin text-amber-300/80" />
+                  <Loader2 aria-hidden="true" className="w-3 h-3 animate-spin text-amber-300/80" />
                 )}
               </span>
               <span className="hidden sm:inline font-mono">
@@ -2172,7 +2201,7 @@ export const ChatComposer = memo(function ChatComposer({
               <div className="px-3.5 py-3 text-xs text-zinc-500 flex items-center justify-between gap-2">
                 <span>
                   {slashCommandsLoading && slashCommands.length === 0
-                    ? "Đang quét skills trong .agents của project..."
+                    ? "Đang quét skills trong .agents của project…"
                     : slashCommands.length === 0
                       ? "Chưa có skill (.agents/skills) hoặc MCP server nào được bật."
                       : `Không khớp lệnh nào với "/${slashTrigger?.query ?? ""}".`}
@@ -2189,21 +2218,30 @@ export const ChatComposer = memo(function ChatComposer({
                   }}
                   className="text-[11px] text-amber-200/90 hover:text-amber-100 shrink-0"
                 >
-                  Settings
+                  Cài đặt
                 </button>
               </div>
             ) : (
-              <div className="max-h-64 overflow-y-auto p-1.5 space-y-0.5">
+              <div
+                id={slashListboxId}
+                role="listbox"
+                aria-label="Lệnh slash"
+                className="max-h-64 overflow-y-auto overscroll-contain p-1.5 space-y-0.5"
+              >
                 {filteredSlashCommands.map((item, idx) => {
                   const highlighted = idx === slashHighlightIdx;
                   return (
                     <button
                       key={item.id}
+                      id={slashOptionId(item.id)}
+                      role="option"
+                      aria-selected={highlighted}
+                      tabIndex={-1}
                       type="button"
                       onMouseEnter={() => setSlashHighlightIdx(idx)}
                       onMouseDown={(e) => e.preventDefault()}
                       onClick={() => applySlashCommand(item)}
-                      className={`w-full px-2.5 py-1.5 rounded-xl text-left flex items-start gap-2.5 transition-colors ${
+                      className={`w-full px-2.5 py-1.5 rounded-xl text-left flex items-start gap-2.5 ${
                         highlighted
                           ? "bg-white/[0.08] text-zinc-50"
                           : "text-zinc-300 hover:bg-white/[0.05]"
@@ -2211,11 +2249,11 @@ export const ChatComposer = memo(function ChatComposer({
                     >
                       <span className="mt-0.5 shrink-0">
                         {item.kind === "skill" ? (
-                          <Sparkles className="w-3.5 h-3.5 text-amber-300/90" />
+                          <Sparkles aria-hidden="true" className="w-3.5 h-3.5 text-amber-300/90" />
                         ) : item.kind === "mcp" ? (
-                          <Plug className="w-3.5 h-3.5 text-amber-400/90" />
+                          <Plug aria-hidden="true" className="w-3.5 h-3.5 text-amber-400/90" />
                         ) : (
-                          <Wrench className="w-3.5 h-3.5 text-zinc-400" />
+                          <Wrench aria-hidden="true" className="w-3.5 h-3.5 text-zinc-400" />
                         )}
                       </span>
                       <div className="flex-1 min-w-0">
@@ -2258,7 +2296,7 @@ export const ChatComposer = memo(function ChatComposer({
                           </span>
                         </div>
                         {item.description && (
-                          <div className="text-[11px] text-zinc-500 truncate mt-0.5">
+                          <div className="text-[11px] text-zinc-400 truncate mt-0.5">
                             {item.description}
                           </div>
                         )}
@@ -2285,7 +2323,7 @@ export const ChatComposer = memo(function ChatComposer({
                 </span>
                 {(pendingSendNow?.phase === "draining" || pendingSendNow?.phase === "aborting") && (
                   <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-400 text-zinc-950 text-[10px] font-medium">
-                    <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                    <Loader2 aria-hidden="true" className="w-2.5 h-2.5 animate-spin" />
                     <span className="truncate max-w-44">
                       {pendingSendNow.phase === "aborting"
                         ? "Đang dừng để chèn…"
@@ -2294,7 +2332,7 @@ export const ChatComposer = memo(function ChatComposer({
                   </span>
                 )}
               </div>
-              <ChevronDown
+              <ChevronDown aria-hidden="true"
                 className={`w-3.5 h-3.5 text-zinc-500 shrink-0 transition-transform duration-150 ${
                   queueCollapsed ? "-rotate-90" : ""
                 }`}
@@ -2326,11 +2364,13 @@ export const ChatComposer = memo(function ChatComposer({
                             <button
                               key={`${c.path}-${i}`}
                               type="button"
+                              aria-label={`Xem ảnh ${c.name ?? c.path}`}
                               onClick={() => onPreviewImages?.(previewItems, i)}
                               className="w-7 h-7 rounded-md overflow-hidden border border-white/[0.12] bg-agy-surface hover:border-amber-300/45 transition-colors shrink-0"
                               title={c.name ?? "attachment"}
                             >
                               <img
+                                width={28} height={28}
                                 src={buildApiAssetUrl(c.previewUrl)}
                                 alt={c.name ?? "attachment"}
                                 className="w-full h-full object-cover"
@@ -2338,7 +2378,7 @@ export const ChatComposer = memo(function ChatComposer({
                             </button>
                           ))}
                           {images.length > 3 && (
-                            <span className="text-[10px] font-mono text-zinc-400">
+                            <span className="text-[10px] font-mono tabular-nums text-zinc-400">
                               +{images.length - 3}
                             </span>
                           )}
@@ -2347,7 +2387,7 @@ export const ChatComposer = memo(function ChatComposer({
                               className="w-7 h-7 rounded-md border border-white/[0.12] bg-agy-surface inline-flex items-center justify-center text-[10px] font-mono text-zinc-400"
                               title={`${otherFilesCount} file`}
                             >
-                              <Paperclip className="w-3 h-3" />
+                              <Paperclip aria-hidden="true" className="w-3 h-3" />
                             </span>
                           )}
                         </div>
@@ -2359,7 +2399,7 @@ export const ChatComposer = memo(function ChatComposer({
                         </div>
                         {pendingSendNow?.messageId === msg.id && (
                           <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-amber-200">
-                            <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                            <Loader2 aria-hidden="true" className="w-3 h-3 animate-spin shrink-0" />
                             <span className="truncate">
                               {pendingSendNow.phase === "aborting"
                                 ? "Đang dừng turn để chèn ngay…"
@@ -2380,10 +2420,10 @@ export const ChatComposer = memo(function ChatComposer({
                               disabled={pendingSendNow.phase === "aborting"}
                               onClick={() => onSendQueuedNow(msg.id, { force: true })}
                               title="Ngắt ngay lập tức (không đợi tool)"
-                              aria-label="Force interrupt and send now"
+                              aria-label="Ngắt ngay lập tức (không đợi tool)"
                               className="px-2 py-1 text-[11px] font-medium text-amber-200 hover:text-rose-200 hover:bg-rose-500/15 gap-1"
                             >
-                              <Zap className="w-3 h-3" />
+                              <Zap aria-hidden="true" className="w-3 h-3" />
                               <span>Cắt ngay</span>
                             </Button>
                           ) : (
@@ -2392,10 +2432,10 @@ export const ChatComposer = memo(function ChatComposer({
                               size="icon-sm"
                               onClick={() => onSendQueuedNow(msg.id)}
                               title="Gửi ngay (chờ hết tool hiện tại)"
-                              aria-label="Send now"
+                              aria-label="Gửi ngay (chờ hết tool hiện tại)"
                               className="text-zinc-400 hover:text-amber-300"
                             >
-                              <ArrowRight className="w-3.5 h-3.5" />
+                              <ArrowRight aria-hidden="true" className="w-3.5 h-3.5" />
                             </Button>
                           ))}
                         {onEditQueued && (
@@ -2404,10 +2444,10 @@ export const ChatComposer = memo(function ChatComposer({
                             size="icon-sm"
                             onClick={() => onEditQueued(msg)}
                             title="Sửa"
-                            aria-label="Edit queued message"
+                            aria-label="Sửa"
                             className="text-zinc-400 hover:text-zinc-100"
                           >
-                            <Pencil className="w-3.5 h-3.5" />
+                            <Pencil aria-hidden="true" className="w-3.5 h-3.5" />
                           </Button>
                         )}
                         {onRemoveQueued && (
@@ -2416,10 +2456,10 @@ export const ChatComposer = memo(function ChatComposer({
                             size="icon-sm"
                             onClick={() => onRemoveQueued(msg.id)}
                             title="Xoá"
-                            aria-label="Remove queued message"
+                            aria-label="Xoá"
                             className="text-zinc-400 hover:text-rose-300"
                           >
-                            <Trash2 className="w-3.5 h-3.5" />
+                            <Trash2 aria-hidden="true" className="w-3.5 h-3.5" />
                           </Button>
                         )}
                       </div>
@@ -2433,9 +2473,9 @@ export const ChatComposer = memo(function ChatComposer({
 
         {/* AGY Studio Floating Composer — outer shell with project picker + inner composer card */}
         <div
-          className={`p-0.5 sm:p-1 rounded-[20px] sm:rounded-[24px] border transition-all ${
+          className={`p-0.5 sm:p-1 rounded-[20px] sm:rounded-[24px] border transition-[border-color,background-color,box-shadow] duration-150 ${
             dragActive
-              ? "border-amber-300/60 bg-amber-300/[0.05] ring-2 ring-amber-300/15"
+              ? "border-amber-300/60 bg-amber-300/[0.05] ring-2 ring-amber-300/15 focus-within:ring-agy-accent/40 focus-within:border-amber-200"
               : "border-white/[0.11] bg-white/[0.025] focus-within:border-amber-200/35 focus-within:bg-amber-200/[0.015]"
           }`}
         >
@@ -2443,6 +2483,10 @@ export const ChatComposer = memo(function ChatComposer({
             <div className="relative p-1 sm:p-1.5 flex items-center">
               <div ref={projectMenuRef} className="min-w-0 flex-1 flex sm:relative">
                 <Button
+                  ref={projectTriggerRef}
+                  aria-haspopup="menu"
+                  aria-expanded={openMenu === "project"}
+                  aria-controls={openMenu === "project" ? projectMenuId : undefined}
                   align="start"
                   variant="ghost"
                   size="md"
@@ -2450,9 +2494,9 @@ export const ChatComposer = memo(function ChatComposer({
                   className={cn("-ml-1 max-w-full gap-1.5 sm:gap-2", openMenu === "project" && "bg-white/[0.07] text-zinc-100")}
                 >
                   {session.kind === "project" ? (
-                    <Folder className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-zinc-400 shrink-0" />
+                    <Folder aria-hidden="true" className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-zinc-400 shrink-0" />
                   ) : (
-                    <MessageSquare className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-zinc-400 shrink-0" />
+                    <MessageSquare aria-hidden="true" className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-zinc-400 shrink-0" />
                   )}
                   <span
                     className="truncate font-medium"
@@ -2460,7 +2504,7 @@ export const ChatComposer = memo(function ChatComposer({
                   >
                     {session.kind === "project" ? (session.projectName ?? "Project") : "Conversation"}
                   </span>
-                  <ChevronDown
+                  <ChevronDown aria-hidden="true"
                     className={`w-4 h-4 sm:w-3.5 sm:h-3.5 text-zinc-500 shrink-0 transition-transform duration-150 ${
                       openMenu === "project" ? "rotate-180 text-zinc-300" : ""
                     }`}
@@ -2468,9 +2512,11 @@ export const ChatComposer = memo(function ChatComposer({
                 </Button>
 
                 {openMenu === "project" && (
-                  <div className="agy-pop-in absolute left-1 bottom-full mb-2 w-60 max-w-[calc(100%-0.5rem)] sm:left-0 rounded-xl bg-agy-canvas border border-white/[0.12] shadow-[0_16px_44px_rgba(0,0,0,0.72)] p-1 z-40">
-                    <div className="max-h-60 overflow-y-auto space-y-px">
+                  <div id={projectMenuId} role="menu" aria-label="Chọn dự án" className="agy-pop-in origin-bottom-left absolute left-1 bottom-full mb-2 w-60 max-w-[calc(100%-0.5rem)] sm:left-0 rounded-xl bg-agy-canvas border border-white/[0.12] shadow-[0_12px_32px_rgba(0,0,0,0.55)] p-1 z-40">
+                    <div className="max-h-60 overflow-y-auto overscroll-contain space-y-px">
                       <Button
+                        role="menuitemradio"
+                        aria-checked={!session.projectId}
                         align="between"
                         variant="ghost"
                         size="sm"
@@ -2487,11 +2533,11 @@ export const ChatComposer = memo(function ChatComposer({
                         )}
                       >
                         <span className="inline-flex items-center gap-2 min-w-0">
-                          <MessageSquare className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-zinc-400 shrink-0" />
+                          <MessageSquare aria-hidden="true" className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-zinc-400 shrink-0" />
                           <span className="truncate">Conversation</span>
                         </span>
                         {!session.projectId && (
-                          <Check className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-amber-300 shrink-0" />
+                          <Check aria-hidden="true" className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-amber-300 shrink-0" />
                         )}
                       </Button>
 
@@ -2499,6 +2545,8 @@ export const ChatComposer = memo(function ChatComposer({
                         const selected = session.projectId === p.id;
                         return (
                           <Button
+                            role="menuitemradio"
+                            aria-checked={selected}
                             align="between"
                             key={p.id}
                             variant="ghost"
@@ -2516,11 +2564,11 @@ export const ChatComposer = memo(function ChatComposer({
                             )}
                           >
                             <span className="inline-flex items-center gap-2 min-w-0">
-                              <Folder className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-zinc-400 shrink-0" />
+                              <Folder aria-hidden="true" className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-zinc-400 shrink-0" />
                               <span className="truncate">{p.name}</span>
                             </span>
                             {selected && (
-                              <Check className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-amber-300 shrink-0" />
+                              <Check aria-hidden="true" className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-amber-300 shrink-0" />
                             )}
                           </Button>
                         );
@@ -2529,6 +2577,7 @@ export const ChatComposer = memo(function ChatComposer({
 
                     <div className="mt-1 pt-1 border-t border-white/[0.07]">
                       <Button
+                        role="menuitem"
                         align="start"
                         variant="ghost"
                         size="sm"
@@ -2539,8 +2588,8 @@ export const ChatComposer = memo(function ChatComposer({
                         }}
                         className="gap-2"
                       >
-                        <Plus className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
-                        <span>Add project...</span>
+                        <Plus aria-hidden="true" className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                        <span>Add project…</span>
                       </Button>
                     </div>
                   </div>
@@ -2606,25 +2655,23 @@ export const ChatComposer = memo(function ChatComposer({
                   return (
                     <div
                       key={item.id}
-                      role="button"
-                      tabIndex={0}
-                      onClick={() => onPreviewImages(composerPreviewImages, previewIdx)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === " ") {
-                          e.preventDefault();
-                          onPreviewImages(composerPreviewImages, previewIdx);
-                        }
-                      }}
+
                       title={`${item.name} (${formatBytes(item.size)})`}
                       className="relative group w-12 h-12 md:w-8 md:h-8 shrink-0"
                     >
-                      <div className="w-full h-full rounded-lg overflow-hidden border border-white/15 group-hover:border-amber-400/50 transition-colors bg-agy-code">
+                      <button
+                        type="button"
+                        aria-label={`Xem ảnh ${item.name}`}
+                        onClick={() => onPreviewImages(composerPreviewImages, previewIdx)}
+                        className="w-full h-full rounded-lg overflow-hidden border border-white/15 group-hover:border-amber-400/50 transition-colors bg-agy-code focus-visible:ring-2 focus-visible:ring-agy-accent/40"
+                      >
                         <img
+                          width={48} height={48}
                           src={item.previewUrl}
                           alt={item.name}
                           className="w-full h-full object-cover"
                         />
-                      </div>
+                      </button>
                       <Button
                         variant="bare"
                         size="auto"
@@ -2632,10 +2679,10 @@ export const ChatComposer = memo(function ChatComposer({
                           e.stopPropagation();
                           onRemovePendingFile(item.id);
                         }}
-                        aria-label={`Remove ${item.name}`}
-                        className="absolute -top-1 -right-1 h-[18px] w-[18px] bg-black/90 ring-1 ring-white/25 text-zinc-300 hover:text-white hover:bg-black shadow-md opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity"
+                        aria-label={`Xoá ${item.name}`}
+                        className="absolute -top-1 -right-1 h-[18px] w-[18px] bg-black/90 ring-1 ring-white/25 text-zinc-300 hover:text-white hover:bg-black shadow-md opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 group-focus-within:opacity-100 transition-opacity"
                       >
-                        <X className="w-2.5 h-2.5" strokeWidth={2.5} />
+                        <X aria-hidden="true" className="w-2.5 h-2.5" strokeWidth={2.5} />
                       </Button>
                     </div>
                   );
@@ -2645,17 +2692,17 @@ export const ChatComposer = memo(function ChatComposer({
                     key={item.id}
                     className="inline-flex items-center gap-1.5 text-[11px] font-mono px-2.5 py-1 rounded-lg bg-white/[0.04] border border-white/[0.11] text-zinc-200"
                   >
-                    <FileText className="w-3 h-3 text-amber-200/90 shrink-0" />
+                    <FileText aria-hidden="true" className="w-3 h-3 text-amber-200/90 shrink-0" />
                     <span className="truncate max-w-44">{item.name}</span>
                     <span className="text-[10px] text-zinc-500">{formatBytes(item.size)}</span>
                     <Button
                       variant="ghost"
                       size="icon-xs"
                       onClick={() => onRemovePendingFile(item.id)}
-                      aria-label={`Remove ${item.name}`}
+                      aria-label={`Xoá ${item.name}`}
                       className="-mr-1 text-zinc-400 hover:text-white"
                     >
-                      <X className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
+                      <X aria-hidden="true" className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
                     </Button>
                   </span>
                 );
@@ -2674,25 +2721,23 @@ export const ChatComposer = memo(function ChatComposer({
                   return (
                     <div
                       key={`${ctx.path}-${idx}`}
-                      role="button"
-                      tabIndex={0}
-                      onClick={() => onPreviewImages(composerPreviewImages, previewIdx)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === " ") {
-                          e.preventDefault();
-                          onPreviewImages(composerPreviewImages, previewIdx);
-                        }
-                      }}
+
                       title={`${ctx.name ?? "attachment"}${ctx.size ? ` (${formatBytes(ctx.size)})` : ""}`}
                       className="relative group w-12 h-12 md:w-8 md:h-8 shrink-0"
                     >
-                      <div className="w-full h-full rounded-lg overflow-hidden border border-white/15 group-hover:border-amber-400/50 transition-colors bg-agy-code">
+                      <button
+                        type="button"
+                        aria-label={`Xem ảnh ${ctx.name ?? ctx.path}`}
+                        onClick={() => onPreviewImages(composerPreviewImages, previewIdx)}
+                        className="w-full h-full rounded-lg overflow-hidden border border-white/15 group-hover:border-amber-400/50 transition-colors bg-agy-code focus-visible:ring-2 focus-visible:ring-agy-accent/40"
+                      >
                         <img
+                          width={48} height={48}
                           src={buildApiAssetUrl(ctx.previewUrl!)}
                           alt={ctx.name ?? "attachment"}
                           className="w-full h-full object-cover"
                         />
-                      </div>
+                      </button>
                       <Button
                         variant="bare"
                         size="auto"
@@ -2700,10 +2745,10 @@ export const ChatComposer = memo(function ChatComposer({
                           e.stopPropagation();
                           onRemoveContext(idx);
                         }}
-                        aria-label={`Remove ${ctx.name ?? ctx.path}`}
-                        className="absolute -top-1 -right-1 h-[18px] w-[18px] bg-black/90 ring-1 ring-white/25 text-zinc-300 hover:text-white hover:bg-black shadow-md opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity"
+                        aria-label={`Xoá ${ctx.name ?? ctx.path}`}
+                        className="absolute -top-1 -right-1 h-[18px] w-[18px] bg-black/90 ring-1 ring-white/25 text-zinc-300 hover:text-white hover:bg-black shadow-md opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 group-focus-within:opacity-100 transition-opacity"
                       >
-                        <X className="w-2.5 h-2.5" strokeWidth={2.5} />
+                        <X aria-hidden="true" className="w-2.5 h-2.5" strokeWidth={2.5} />
                       </Button>
                     </div>
                   );
@@ -2742,12 +2787,12 @@ export const ChatComposer = memo(function ChatComposer({
                           title={`Xem ${displayName}`}
                           className="inline-flex items-center gap-1.5 hover:text-amber-200 transition-colors min-w-0"
                         >
-                          <FileText className="w-3 h-3 text-amber-200/90 shrink-0" />
+                          <FileText aria-hidden="true" className="w-3 h-3 text-amber-200/90 shrink-0" />
                           <span className="truncate max-w-44">{displayName}</span>
                         </button>
                       ) : (
                         <>
-                          <FileText className="w-3 h-3 text-amber-200/90 shrink-0" />
+                          <FileText aria-hidden="true" className="w-3 h-3 text-amber-200/90 shrink-0" />
                           <span className="truncate max-w-44">{displayName}</span>
                         </>
                       )}
@@ -2758,10 +2803,10 @@ export const ChatComposer = memo(function ChatComposer({
                         variant="ghost"
                         size="icon-xs"
                         onClick={() => onRemoveContext(idx)}
-                        aria-label={`Remove ${displayName}`}
+                        aria-label={`Xoá ${displayName}`}
                         className="-mr-1 text-zinc-400 hover:text-white"
                       >
-                        <X className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
+                        <X aria-hidden="true" className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
                       </Button>
                     </span>
                   );
@@ -2771,7 +2816,7 @@ export const ChatComposer = memo(function ChatComposer({
                     key={`${ctx.path}-${idx}`}
                     className="inline-flex items-center gap-1.5 text-[11px] font-mono px-2.5 py-1 rounded-lg bg-white/[0.04] border border-white/[0.11] text-amber-200/90"
                   >
-                    <Paperclip className="w-3 h-3 text-zinc-400" />
+                    <Paperclip aria-hidden="true" className="w-3 h-3 text-zinc-400" />
                     <span>
                       {ctx.path}
                       {ctx.startLine ? `:${ctx.startLine}-${ctx.endLine}` : ""}
@@ -2780,10 +2825,10 @@ export const ChatComposer = memo(function ChatComposer({
                       variant="ghost"
                       size="icon-xs"
                       onClick={() => onRemoveContext(idx)}
-                      aria-label={`Remove ${ctx.path}`}
+                      aria-label={`Xoá ${ctx.path}`}
                       className="-mr-1 text-zinc-400 hover:text-white"
                     >
-                      <X className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
+                      <X aria-hidden="true" className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
                     </Button>
                   </span>
                 );
@@ -2825,7 +2870,7 @@ export const ChatComposer = memo(function ChatComposer({
                   title="Đổi model cho subagent"
                   className="inline-flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 min-h-[30px] md:min-h-[26px] text-[11px] font-medium text-zinc-200 hover:bg-white/[0.05] hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-agy-accent/40 transition-colors min-w-0"
                 >
-                  <Bot className="w-3.5 h-3.5 text-agy-accent shrink-0" />
+                  <Bot aria-hidden="true" className="w-3.5 h-3.5 text-agy-accent shrink-0" />
                   {subagentTarget.mode === "inherit" ? (
                     <>
                       <span className="truncate">Subagent: Kế thừa session chính</span>
@@ -2872,7 +2917,7 @@ export const ChatComposer = memo(function ChatComposer({
                   aria-label="Bỏ chọn model subagent"
                   className="inline-flex items-center justify-center px-2 py-1 min-h-[30px] md:min-h-[26px] border-l border-white/[0.08] text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-agy-accent/40 transition-colors shrink-0"
                 >
-                  <X className="w-3 h-3" />
+                  <X aria-hidden="true" className="w-3 h-3" />
                 </button>
               </div>
             </div>
@@ -2880,6 +2925,9 @@ export const ChatComposer = memo(function ChatComposer({
 
           <SlashTokenInput
             ref={editorRef}
+            comboboxId={slashListboxId}
+            activeDescendantId={activeDescendantId}
+            expanded={slashMenuOpen && filteredSlashCommands.length > 0}
             value={draft}
             resetKey={session.id}
             slashCommands={slashCommands}
@@ -2966,10 +3014,10 @@ export const ChatComposer = memo(function ChatComposer({
             }}
             placeholder={
               dragActive
-                ? "Thả tệp hoặc ảnh vào đây để đính kèm..."
+                ? "Thả tệp hoặc ảnh vào đây để đính kèm…"
                 : session.kind === "project"
-                  ? `Ask anything in ${session.projectName ?? "project"}...`
-                  : "Ask anything..."
+                  ? `Ask anything in ${session.projectName ?? "project"}…`
+                  : "Ask anything…"
             }
             scrollClassName="max-h-[120px] md:max-h-[200px]"
             className="block w-full px-3 pt-3.5 pb-3 sm:px-4 sm:pt-3.5 sm:pb-1.5 text-[14px] md:text-[15px] leading-snug sm:leading-relaxed min-h-[34px] sm:min-h-[44px]"
@@ -2980,18 +3028,22 @@ export const ChatComposer = memo(function ChatComposer({
               {/* Attach menu: + opens separate image / file pickers */}
               <div ref={attachMenuRef} className="relative shrink-0">
                 <Button
+                  ref={attachTriggerRef}
+                  aria-haspopup="menu"
+                  aria-expanded={openMenu === "attach"}
+                  aria-controls={openMenu === "attach" ? attachMenuId : undefined}
                   size="icon-md"
                   onClick={() => setOpenMenu((m) => (m === "attach" ? null : "attach"))}
                   title="Đính kèm ảnh hoặc file (hoặc dán bằng Cmd+V)"
-                  aria-label="Attach image or file"
-                  aria-expanded={openMenu === "attach"}
+                  aria-label="Đính kèm ảnh hoặc file (hoặc dán bằng Cmd+V)"
+
                   className={cn(
                     TOOLBAR_BTN,
                     "shrink-0",
                     openMenu === "attach" && "border-white/[0.14] bg-white/[0.09] text-zinc-100",
                   )}
                 >
-                  <Plus
+                  <Plus aria-hidden="true"
                     className={cn(
                       "w-4 h-4 transition-transform duration-150",
                       openMenu === "attach" && "rotate-45",
@@ -2999,8 +3051,9 @@ export const ChatComposer = memo(function ChatComposer({
                   />
                 </Button>
                 {openMenu === "attach" && (
-                  <div className="agy-pop-in absolute left-0 bottom-full mb-2 w-52 rounded-xl bg-agy-canvas border border-white/[0.12] shadow-[0_16px_44px_rgba(0,0,0,0.72)] p-1 z-40 space-y-px">
+                  <div id={attachMenuId} role="menu" aria-label="Đính kèm" className="agy-pop-in origin-bottom-left absolute left-0 bottom-full mb-2 w-52 rounded-xl bg-agy-canvas border border-white/[0.12] shadow-[0_12px_32px_rgba(0,0,0,0.55)] p-1 z-40 space-y-px">
                     <Button
+                      role="menuitem"
                       variant="bare"
                       size="auto"
                       fullWidth
@@ -3011,13 +3064,14 @@ export const ChatComposer = memo(function ChatComposer({
                       }}
                       className="px-2.5 py-2 text-left gap-2.5 text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
                     >
-                      <ImageIcon className="w-4 h-4 shrink-0 text-amber-200/90" />
+                      <ImageIcon aria-hidden="true" className="w-4 h-4 shrink-0 text-amber-200/90" />
                       <div className="flex-1 min-w-0 whitespace-normal">
                         <div className="text-xs font-medium leading-tight">Upload ảnh</div>
                         <div className="text-[10px] text-zinc-500 mt-0.5">Bộ chọn chỉ hiện ảnh</div>
                       </div>
                     </Button>
                     <Button
+                      role="menuitem"
                       variant="bare"
                       size="auto"
                       fullWidth
@@ -3028,7 +3082,7 @@ export const ChatComposer = memo(function ChatComposer({
                       }}
                       className="px-2.5 py-2 text-left gap-2.5 text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
                     >
-                      <FileText className="w-4 h-4 shrink-0 text-amber-200/90" />
+                      <FileText aria-hidden="true" className="w-4 h-4 shrink-0 text-amber-200/90" />
                       <div className="flex-1 min-w-0 whitespace-normal">
                         <div className="text-xs font-medium leading-tight">Upload file</div>
                         <div className="text-[10px] text-zinc-500 mt-0.5">Mọi loại tệp (kể cả ảnh)</div>
@@ -3044,7 +3098,7 @@ export const ChatComposer = memo(function ChatComposer({
                   align="start"
                   variant="ghost"
                   size="md"
-                  aria-haspopup="listbox"
+                  aria-haspopup="dialog"
                   aria-expanded={openMenu === "model"}
                   onClick={() => {
                     const opening = openMenu !== "model";
@@ -3074,7 +3128,7 @@ export const ChatComposer = memo(function ChatComposer({
                     (isMuse && sessionMuseAccount && museAccounts.length > 1)) && (
                     <span
                       className={cn(
-                        "pointer-events-none absolute -top-2 right-2 z-10 px-1.5 py-[1px] rounded-full text-[9px] leading-[12px] font-semibold shadow-sm ring-1 ring-black/40 max-w-[92px] truncate",
+                        "pointer-events-none absolute -top-2 right-2 z-10 px-1.5 py-[1px] rounded-full text-[9px] leading-[12px] font-semibold max-w-[92px] truncate",
                         isMuse
                           ? "bg-coastal-500 text-white"
                           : isClaudeCode && sessionClaudeProfile
@@ -3126,14 +3180,14 @@ export const ChatComposer = memo(function ChatComposer({
                       : true) &&
                     (activeOpenAiCompatModelMeta?.nightDiscountPercent ??
                       activeModelMeta?.nightDiscountPercent) && (
-                      <span className="text-[10px] font-mono text-amber-300/90 shrink-0">
+                      <span className="text-[10px] font-mono tabular-nums text-amber-300/90 shrink-0">
                         -
                         {activeOpenAiCompatModelMeta?.nightDiscountPercent ??
                           activeModelMeta?.nightDiscountPercent}
                         %
                       </span>
                     )}
-                  <ChevronDown
+                  <ChevronDown aria-hidden="true"
                     className={cn(
                       "w-3 h-3 text-zinc-500 shrink-0 transition-transform duration-150",
                       openMenu === "model" && "rotate-180 text-zinc-300",
@@ -3149,7 +3203,7 @@ export const ChatComposer = memo(function ChatComposer({
                     title="Cấu hình Muse Remote MCP"
                     aria-label="Cấu hình Muse Remote MCP"
                   >
-                    <Plug className="w-3.5 h-3.5 text-coastal-300" />
+                    <Plug aria-hidden="true" className="w-3.5 h-3.5 text-coastal-300" />
                   </Button>
                 )}
                 {adapterId === "muse" && isRunning && <MusePanel key={session.id} sessionId={session.id}/>}
@@ -3174,9 +3228,9 @@ export const ChatComposer = memo(function ChatComposer({
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
                         {isSubagentPicker ? (
-                          <Bot className="w-4 h-4 text-agy-accent" />
+                          <Bot aria-hidden="true" className="w-4 h-4 text-agy-accent" />
                         ) : (
-                          <Sparkles className="w-4 h-4 text-amber-400" />
+                          <Sparkles aria-hidden="true" className="w-4 h-4 text-amber-400" />
                         )}
                         <span>{isSubagentPicker ? "Chọn model cho subagent" : "Chọn model"}</span>
                       </div>
@@ -3185,7 +3239,7 @@ export const ChatComposer = memo(function ChatComposer({
                         onClick={() => setOpenMenu(null)}
                         aria-label={isSubagentPicker ? "Đóng chọn model subagent" : "Đóng chọn model"}
                       >
-                        <X className="w-5 h-5 sm:w-4 sm:h-4" />
+                        <X aria-hidden="true" className="w-5 h-5 sm:w-4 sm:h-4" />
                       </Button>
                     </div>
                     <div className="min-w-0 overflow-hidden rounded-full bg-agy-sidebar border border-white/[0.06]">
@@ -3208,11 +3262,28 @@ export const ChatComposer = memo(function ChatComposer({
                           ] as ReadonlyArray<readonly [ProviderOrderId, string, string, string]>,
                           providerOrder,
                           ([id]) => id,
-                        ).map(([id, label, logo, logoClass]) => (
+                        ).map(([id, label, logo, logoClass], index, tabs) => (
                           <button
                             key={id}
                             type="button"
                             role="tab"
+                            id={`${providerPanelId}-${id}`}
+                            aria-controls={providerPanelId}
+                            tabIndex={modelTab === id ? 0 : -1}
+                            onKeyDown={(event) => {
+                              let next: number;
+                              switch (event.key) {
+                                case "ArrowLeft": next = (index + tabs.length - 1) % tabs.length; break;
+                                case "ArrowRight": next = (index + 1) % tabs.length; break;
+                                case "Home": next = 0; break;
+                                case "End": next = tabs.length - 1; break;
+                                default: return;
+                              }
+                              event.preventDefault();
+                              const [target] = tabs[next]!;
+                              setModelTab(target);
+                              document.getElementById(`${providerPanelId}-${target}`)?.focus({ preventScroll: true });
+                            }}
                             aria-selected={modelTab === id}
                             onClick={() => {
                               setModelTab(id);
@@ -3261,21 +3332,19 @@ export const ChatComposer = memo(function ChatComposer({
                         </div>
                       )
                     ))}
-                    <div key={modelTab} className="flex min-h-0 flex-1 flex-col overflow-hidden">
+                    <div key={modelTab} role="tabpanel" id={providerPanelId} aria-labelledby={`${providerPanelId}-${modelTab}`} className="flex min-h-0 flex-1 flex-col overflow-hidden">
                       {modelTab === "codex-openai" && (
                         <>
-                        <div className="flex items-center justify-between gap-1.5 px-2 pt-1 pb-1 shrink-0">
-                          <span className="inline-flex items-center gap-1.5 min-w-0 text-[10px] font-semibold uppercase tracking-wider text-coastal-300">
-                            <ProviderLogo src={chatGptLogo} className="size-3.5 shrink-0" />
-                            <span className="truncate">Codex</span>
-                            {(activeCodexAccount?.account?.planType ??
-                              codexOpenAiStatus?.account?.planType) && (
-                              <span className="px-1.5 py-px rounded-full bg-amber-400 text-zinc-950 text-[9px] font-medium normal-case shrink-0">
-                                {activeCodexAccount?.account?.planType ??
-                                  codexOpenAiStatus?.account?.planType}
-                              </span>
-                            )}
-                          </span>
+                        <div className="flex items-center justify-end gap-1.5 px-2 pt-1 pb-1 shrink-0">
+
+                          {(activeCodexAccount?.account?.planType ??
+                            codexOpenAiStatus?.account?.planType) && (
+                            <span className="px-1.5 py-px rounded-full bg-amber-400 text-zinc-950 text-[9px] font-medium normal-case shrink-0">
+                              {activeCodexAccount?.account?.planType ??
+                                codexOpenAiStatus?.account?.planType}
+                            </span>
+                          )}
+
                           {onRefreshCodexOpenAiStatus && (
                             <button
                               type="button"
@@ -3285,9 +3354,10 @@ export const ChatComposer = memo(function ChatComposer({
                               }}
                               disabled={codexOpenAiStatusLoading}
                               title="Kiểm tra lại trạng thái & model Codex"
+                              aria-label="Kiểm tra lại trạng thái & model Codex"
                               className="p-0.5 rounded text-zinc-500 hover:text-zinc-200 disabled:opacity-50"
                             >
-                              <RefreshCw
+                              <RefreshCw aria-hidden="true"
                                 className={cn("w-3 h-3", codexOpenAiStatusLoading && "animate-spin")}
                               />
                             </button>
@@ -3297,8 +3367,8 @@ export const ChatComposer = memo(function ChatComposer({
                         <div className="min-h-0 flex-1 space-y-px overflow-y-auto overscroll-contain">
                         {codexOpenAiStatusLoading && codexOpenAiModels.length === 0 ? (
                           <div className="px-2.5 py-2 text-[11px] text-zinc-500 flex items-center gap-1.5">
-                            <Loader2 className="w-3 h-3 animate-spin" />
-                            <span>Đang tải model Codex...</span>
+                            <Loader2 aria-hidden="true" className="w-3 h-3 animate-spin" />
+                            <span>Đang tải model Codex…</span>
                           </div>
                         ) : codexOpenAiModels.length > 0 ? (
                           <>
@@ -3314,7 +3384,7 @@ export const ChatComposer = memo(function ChatComposer({
                                   className="gap-2 bg-white/[0.07] text-zinc-200"
                                 >
                                   <span className="truncate">{model}</span>
-                                  <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                                  <Check aria-hidden="true" className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                                 </Button>
                               )}
                             {visibleCodexOpenAiModels.map((m) => {
@@ -3398,7 +3468,7 @@ export const ChatComposer = memo(function ChatComposer({
                                         {rowEffortLabel}
                                       </span>
                                     ) : null}
-                                    {selected && <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
+                                    {selected && <Check aria-hidden="true" className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
                                     <button
                                       type="button"
                                       aria-pressed={pinned}
@@ -3420,7 +3490,7 @@ export const ChatComposer = memo(function ChatComposer({
                                           : "opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.06]",
                                       )}
                                     >
-                                      <Pin className={cn("w-3 h-3", pinned && "fill-current")} />
+                                      <Pin aria-hidden="true" className={cn("w-3 h-3", pinned && "fill-current")} />
                                     </button>
                                   </div>
                                 </div>
@@ -3448,7 +3518,7 @@ export const ChatComposer = memo(function ChatComposer({
                               }}
                               className="w-full justify-center text-[11px] py-1"
                             >
-                              Đăng nhập ChatGPT...
+                              Đăng nhập ChatGPT…
                             </Button>
                           </div>
                         )}
@@ -3457,16 +3527,14 @@ export const ChatComposer = memo(function ChatComposer({
                       )}
                       {modelTab === "agy-acp" && (
                         <>
-                        <div className="flex items-center justify-between gap-1.5 px-2 pt-1 pb-1 shrink-0">
-                          <span className="inline-flex items-center gap-1.5 min-w-0 text-[10px] font-semibold uppercase tracking-wider text-agy-accent">
-                            <img src={antigravityLogo} alt="" className="size-3.5 shrink-0" />
-                            <span>Antigravity</span>
-                            {(activeAgyAccount?.tier?.name ?? agyNodeStatus?.tier?.name) && (
-                              <span className="px-1.5 py-px rounded-full bg-amber-400 text-zinc-950 text-[9px] font-medium normal-case shrink-0">
-                                {activeAgyAccount?.tier?.name ?? agyNodeStatus?.tier?.name}
-                              </span>
-                            )}
-                          </span>
+                        <div className="flex items-center justify-end gap-1.5 px-2 pt-1 pb-1 shrink-0">
+
+                          {(activeAgyAccount?.tier?.name ?? agyNodeStatus?.tier?.name) && (
+                            <span className="px-1.5 py-px rounded-full bg-amber-400 text-zinc-950 text-[9px] font-medium normal-case shrink-0">
+                              {activeAgyAccount?.tier?.name ?? agyNodeStatus?.tier?.name}
+                            </span>
+                          )}
+
                           {onRefreshAgyStatus && (
                             <button
                               type="button"
@@ -3476,9 +3544,10 @@ export const ChatComposer = memo(function ChatComposer({
                               }}
                               disabled={agyNodeStatusLoading}
                               title="Kiểm tra lại trạng thái & model trên node"
+                              aria-label="Kiểm tra lại trạng thái & model trên node"
                               className="p-0.5 rounded text-zinc-500 hover:text-zinc-200 disabled:opacity-50"
                             >
-                              <RefreshCw
+                              <RefreshCw aria-hidden="true"
                                 className={cn("w-3 h-3", agyNodeStatusLoading && "animate-spin")}
                               />
                             </button>
@@ -3488,8 +3557,8 @@ export const ChatComposer = memo(function ChatComposer({
                         <div className="min-h-0 flex-1 space-y-px overflow-y-auto overscroll-contain">
                         {agyNodeStatusLoading && agyModels.length === 0 ? (
                           <div className="px-2.5 py-2 text-[11px] text-zinc-500 flex items-center gap-1.5">
-                            <Loader2 className="w-3 h-3 animate-spin" />
-                            <span>Đang kiểm tra Antigravity trên node...</span>
+                            <Loader2 aria-hidden="true" className="w-3 h-3 animate-spin" />
+                            <span>Đang kiểm tra Antigravity trên node…</span>
                           </div>
                         ) : agyModels.length > 0 ? (
                           <>
@@ -3511,7 +3580,7 @@ export const ChatComposer = memo(function ChatComposer({
                                   className="gap-2 bg-white/[0.07] text-zinc-200"
                                 >
                                   <span className="truncate">{model}</span>
-                                  <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                                  <Check aria-hidden="true" className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                                 </Button>
                               )}
                             {(() => {
@@ -3588,12 +3657,12 @@ export const ChatComposer = memo(function ChatComposer({
                                                   : "border-white/[0.08] bg-white/[0.03] text-zinc-400 hover:text-zinc-100 hover:border-white/[0.16]",
                                               )}
                                             >
-                                              <SlidersHorizontal className="w-2.5 h-2.5 shrink-0" />
+                                              <SlidersHorizontal aria-hidden="true" className="w-2.5 h-2.5 shrink-0" />
                                               <span>Config</span>
                                             </button>
                                           )}
                                           {selected && (
-                                            <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                                            <Check aria-hidden="true" className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                                           )}
                                           <button
                                             type="button"
@@ -3620,7 +3689,7 @@ export const ChatComposer = memo(function ChatComposer({
                                                 : "opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.06]",
                                             )}
                                           >
-                                            <Pin className={cn("w-3 h-3", pinned && "fill-current")} />
+                                            <Pin aria-hidden="true" className={cn("w-3 h-3", pinned && "fill-current")} />
                                           </button>
                                         </div>
                                       </div>
@@ -3718,7 +3787,7 @@ export const ChatComposer = memo(function ChatComposer({
                                         </span>
                                       ) : null}
                                       {selected && (
-                                        <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                                        <Check aria-hidden="true" className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                                       )}
                                       <button
                                         type="button"
@@ -3741,7 +3810,7 @@ export const ChatComposer = memo(function ChatComposer({
                                             : "opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.06]",
                                         )}
                                       >
-                                        <Pin className={cn("w-3 h-3", pinned && "fill-current")} />
+                                        <Pin aria-hidden="true" className={cn("w-3 h-3", pinned && "fill-current")} />
                                       </button>
                                     </div>
                                   </div>
@@ -3765,21 +3834,19 @@ export const ChatComposer = memo(function ChatComposer({
                       )}
                       {modelTab === "claude-code" && (
                         <>
-                        <div className="flex items-center justify-between gap-1.5 px-2 pt-1 pb-1 shrink-0">
-                          <span className="inline-flex items-center gap-1.5 min-w-0 text-[10px] font-semibold uppercase tracking-wider text-amber-300">
-                            <img src={claudeLogo} alt="" className="size-3.5 shrink-0" />
-                            <span className="truncate">Anthropic Compat</span>
-                            {activeClaudeProfile && (
-                              <span
-                                className={cn(
-                                  "px-1.5 py-px rounded-full text-[9px] font-semibold normal-case shrink-0",
-                                  getClaudeProviderSolidBadgeStyle(activeClaudeProfile.providerId),
-                                )}
-                              >
-                                {activeClaudeProfile.providerLabel}
-                              </span>
-                            )}
-                          </span>
+                        <div className="flex items-center justify-end gap-1.5 px-2 pt-1 pb-1 shrink-0">
+
+                          {activeClaudeProfile && (
+                            <span
+                              className={cn(
+                                "px-1.5 py-px rounded-full text-[9px] font-semibold normal-case shrink-0",
+                                getClaudeProviderSolidBadgeStyle(activeClaudeProfile.providerId),
+                              )}
+                            >
+                              {activeClaudeProfile.providerLabel}
+                            </span>
+                          )}
+
                           {onRefreshClaudeCodeStatus && (
                             <button
                               type="button"
@@ -3789,9 +3856,10 @@ export const ChatComposer = memo(function ChatComposer({
                               }}
                               disabled={claudeCodeStatusLoading}
                               title="Kiểm tra lại trạng thái & model Anthropic Compat"
+                              aria-label="Kiểm tra lại trạng thái & model Anthropic Compat"
                               className="p-0.5 rounded text-zinc-500 hover:text-zinc-200 disabled:opacity-50"
                             >
-                              <RefreshCw
+                              <RefreshCw aria-hidden="true"
                                 className={cn("w-3 h-3", claudeCodeStatusLoading && "animate-spin")}
                               />
                             </button>
@@ -3817,7 +3885,7 @@ export const ChatComposer = memo(function ChatComposer({
                               }}
                               className="w-full justify-center text-[11px] py-1"
                             >
-                              Cấu hình Anthropic Compat...
+                              Cấu hình Anthropic Compat…
                             </Button>
                           </div>
                           </div>
@@ -3843,14 +3911,14 @@ export const ChatComposer = memo(function ChatComposer({
                             {visibleClaudeCodeModels.length > 12 && (
                               <div className="px-1.5 pb-1.5 shrink-0">
                                 <div className="relative flex items-center">
-                                  <Search className="w-3 h-3 text-zinc-500 absolute left-2.5 pointer-events-none" />
+                                  <Search aria-hidden="true" className="w-3 h-3 text-zinc-500 absolute left-2.5 pointer-events-none" />
                                   <input
                                     type="text"
                                     value={claudeSearch}
                                     onChange={(e) => setClaudeSearch(e.target.value)}
                                     onClick={(e) => e.stopPropagation()}
-                                    placeholder={`Tìm trong ${visibleClaudeCodeModels.length} model...`}
-                                    className="w-full bg-agy-code border border-white/[0.08] rounded-lg pl-7 pr-2.5 py-1 text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/40"
+                                    placeholder={`Tìm trong ${visibleClaudeCodeModels.length} model…`}
+                                    className="w-full bg-agy-code border border-white/[0.08] rounded-lg pl-7 pr-2.5 py-1 text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/40"
                                   />
                                 </div>
                               </div>
@@ -3866,7 +3934,7 @@ export const ChatComposer = memo(function ChatComposer({
                                 className="gap-2 bg-white/[0.07] text-zinc-200"
                               >
                                 <span className="truncate">{model}</span>
-                                <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                                <Check aria-hidden="true" className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                               </Button>
                             )}
                             {filteredVisibleClaudeModels.length === 0 ? (
@@ -3980,7 +4048,7 @@ export const ChatComposer = memo(function ChatComposer({
                                           {rowEffortLabel}
                                         </span>
                                       ) : null}
-                                      {selected && <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
+                                      {selected && <Check aria-hidden="true" className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
                                       <button
                                         type="button"
                                         aria-pressed={pinned}
@@ -4007,7 +4075,7 @@ export const ChatComposer = memo(function ChatComposer({
                                             : "opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.06]",
                                         )}
                                       >
-                                        <Pin className={cn("w-3 h-3", pinned && "fill-current")} />
+                                        <Pin aria-hidden="true" className={cn("w-3 h-3", pinned && "fill-current")} />
                                       </button>
                                     </div>
                                   </div>
@@ -4021,23 +4089,21 @@ export const ChatComposer = memo(function ChatComposer({
                       )}
                       {modelTab === "codex" && (
                         <>
-                        <div className="flex items-center justify-between gap-1.5 px-2 pt-1 pb-1 shrink-0">
-                          <span className="inline-flex items-center gap-1.5 min-w-0 text-[10px] font-semibold uppercase tracking-wider text-emerald-300">
-                            <ProviderLogo src={chatGptLogo} className="size-3.5 shrink-0 text-emerald-300" />
-                            <span className="truncate">OpenAI Compat</span>
-                            {activeOpenAiCompatProfile && (
-                              <span
-                                className={cn(
-                                  "px-1.5 py-px rounded-full text-[9px] font-semibold normal-case shrink-0",
-                                  getOpenAiCompatProviderSolidBadgeStyle(
-                                    activeOpenAiCompatProfile.providerId,
-                                  ),
-                                )}
-                              >
-                                {activeOpenAiCompatProfile.providerLabel}
-                              </span>
-                            )}
-                          </span>
+                        <div className="flex items-center justify-end gap-1.5 px-2 pt-1 pb-1 shrink-0">
+
+                          {activeOpenAiCompatProfile && (
+                            <span
+                              className={cn(
+                                "px-1.5 py-px rounded-full text-[9px] font-semibold normal-case shrink-0",
+                                getOpenAiCompatProviderSolidBadgeStyle(
+                                  activeOpenAiCompatProfile.providerId,
+                                ),
+                              )}
+                            >
+                              {activeOpenAiCompatProfile.providerLabel}
+                            </span>
+                          )}
+
                           {onRefreshOpenAiCompatStatus && (
                             <button
                               type="button"
@@ -4047,9 +4113,10 @@ export const ChatComposer = memo(function ChatComposer({
                               }}
                               disabled={openAiCompatStatusLoading}
                               title="Kiểm tra lại trạng thái & model OpenAI Compat"
+                              aria-label="Kiểm tra lại trạng thái & model OpenAI Compat"
                               className="p-0.5 rounded text-zinc-500 hover:text-zinc-200 disabled:opacity-50"
                             >
-                              <RefreshCw
+                              <RefreshCw aria-hidden="true"
                                 className={cn("w-3 h-3", openAiCompatStatusLoading && "animate-spin")}
                               />
                             </button>
@@ -4075,7 +4142,7 @@ export const ChatComposer = memo(function ChatComposer({
                               }}
                               className="w-full justify-center text-[11px] py-1"
                             >
-                              Cấu hình OpenAI Compat...
+                              Cấu hình OpenAI Compat…
                             </Button>
                           </div>
                           </div>
@@ -4101,14 +4168,14 @@ export const ChatComposer = memo(function ChatComposer({
                             {visibleOpenAiCompatModels.length > 12 && (
                               <div className="px-1.5 pb-1.5 shrink-0">
                                 <div className="relative flex items-center">
-                                  <Search className="w-3 h-3 text-zinc-500 absolute left-2.5 pointer-events-none" />
+                                  <Search aria-hidden="true" className="w-3 h-3 text-zinc-500 absolute left-2.5 pointer-events-none" />
                                   <input
                                     type="text"
                                     value={openAiCompatSearch}
                                     onChange={(e) => setOpenAiCompatSearch(e.target.value)}
                                     onClick={(e) => e.stopPropagation()}
-                                    placeholder={`Tìm trong ${visibleOpenAiCompatModels.length} model...`}
-                                    className="w-full bg-agy-code border border-white/[0.08] rounded-lg pl-7 pr-2.5 py-1 text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-emerald-400/40"
+                                    placeholder={`Tìm trong ${visibleOpenAiCompatModels.length} model…`}
+                                    className="w-full bg-agy-code border border-white/[0.08] rounded-lg pl-7 pr-2.5 py-1 text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/40"
                                   />
                                 </div>
                               </div>
@@ -4126,7 +4193,7 @@ export const ChatComposer = memo(function ChatComposer({
                                   className="gap-2 bg-white/[0.07] text-zinc-200"
                                 >
                                   <span className="truncate">{model}</span>
-                                  <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                                  <Check aria-hidden="true" className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                                 </Button>
                               )}
                             {filteredVisibleOpenAiCompatModels.length === 0 ? (
@@ -4251,7 +4318,7 @@ export const ChatComposer = memo(function ChatComposer({
                                           {rowEffortLabel}
                                         </span>
                                       ) : null}
-                                      {selected && <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
+                                      {selected && <Check aria-hidden="true" className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
                                       <button
                                         type="button"
                                         aria-pressed={pinned}
@@ -4278,7 +4345,7 @@ export const ChatComposer = memo(function ChatComposer({
                                             : "opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.06]",
                                         )}
                                       >
-                                        <Pin className={cn("w-3 h-3", pinned && "fill-current")} />
+                                        <Pin aria-hidden="true" className={cn("w-3 h-3", pinned && "fill-current")} />
                                       </button>
                                     </div>
                                   </div>
@@ -4316,25 +4383,23 @@ export const ChatComposer = memo(function ChatComposer({
                           Boolean(museStatus?.workerConnected);
                         return (
                           <>
-                            <div className="flex items-center justify-between gap-1.5 px-2 pt-1 pb-1 shrink-0">
-                              <span className="inline-flex items-center gap-1.5 min-w-0 text-[10px] font-semibold uppercase tracking-wider text-coastal-300">
-                                <ProviderLogo src={museLogo} className="size-3.5 shrink-0" />
-                                <span className="truncate">Muse</span>
-                                <span
-                                  className={cn(
-                                    "px-1.5 py-px rounded-full text-[9px] font-semibold normal-case shrink-0",
-                                    anyMuseOnline || anyMuseConfigured
-                                      ? "bg-emerald-400 text-zinc-950"
-                                      : "bg-amber-400 text-zinc-950",
-                                  )}
-                                >
-                                  {anyMuseOnline
-                                    ? "WS Online"
-                                    : anyMuseConfigured
-                                      ? "Sẵn sàng"
-                                      : "Chưa cấu hình"}
-                                </span>
+                            <div className="flex items-center justify-end gap-1.5 px-2 pt-1 pb-1 shrink-0">
+
+                              <span
+                                className={cn(
+                                  "px-1.5 py-px rounded-full text-[9px] font-semibold normal-case shrink-0",
+                                  anyMuseOnline || anyMuseConfigured
+                                    ? "bg-emerald-400 text-zinc-950"
+                                    : "bg-amber-400 text-zinc-950",
+                                )}
+                              >
+                                {anyMuseOnline
+                                  ? "WS Online"
+                                  : anyMuseConfigured
+                                    ? "Sẵn sàng"
+                                    : "Chưa cấu hình"}
                               </span>
+
                               <button
                                 type="button"
                                 onClick={(e) => {
@@ -4344,9 +4409,10 @@ export const ChatComposer = memo(function ChatComposer({
                                 }}
                                 disabled={museStatusLoading || selectedQuotaLoading}
                                 title="Kiểm tra lại trạng thái & hạn mức Muse"
+                                aria-label="Kiểm tra lại trạng thái & hạn mức Muse"
                                 className="p-0.5 rounded text-zinc-500 hover:text-zinc-200 disabled:opacity-50"
                               >
-                                <RefreshCw
+                                <RefreshCw aria-hidden="true"
                                   className={cn(
                                     "w-3 h-3",
                                     (museStatusLoading || selectedQuotaLoading) && "animate-spin",
@@ -4411,7 +4477,7 @@ export const ChatComposer = memo(function ChatComposer({
                                     <span className="text-[10.5px] font-mono text-zinc-500">
                                       {isSubagentPicker ? "Read-only · 1 slot/acc" : "Noise-XX WS · MCP"}
                                     </span>
-                                    {museSelected && <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
+                                    {museSelected && <Check aria-hidden="true" className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
                                   </span>
                                 </Button>
                               </div>
@@ -4502,7 +4568,7 @@ export const ChatComposer = memo(function ChatComposer({
                                               </span>
                                             )}
                                             {isSelectedAcc && (
-                                              <Check className="w-3 h-3 text-amber-400 shrink-0" />
+                                              <Check aria-hidden="true" className="w-3 h-3 text-amber-400 shrink-0" />
                                             )}
                                           </span>
                                         </button>
@@ -4594,7 +4660,7 @@ export const ChatComposer = memo(function ChatComposer({
                                 title="Thêm hoặc quản lý Anthropic Compat profile"
                                 className="inline-flex items-center gap-0.5 text-[10px] text-coastal-300 hover:text-coastal-200"
                               >
-                                <Plus className="w-3 h-3" />
+                                <Plus aria-hidden="true" className="w-3 h-3" />
                                 <span>Thêm</span>
                               </button>
                             </div>
@@ -4650,7 +4716,7 @@ export const ChatComposer = memo(function ChatComposer({
                                       >
                                         {syncAgo ?? "—"}
                                       </span>
-                                      {isSel && <Check className="w-3 h-3 text-amber-300 shrink-0" />}
+                                      {isSel && <Check aria-hidden="true" className="w-3 h-3 text-amber-300 shrink-0" />}
                                     </span>
                                   </button>
                                 );
@@ -4691,9 +4757,10 @@ export const ChatComposer = memo(function ChatComposer({
                                     }}
                                     disabled={claudeCodeQuotaLoading}
                                     title={`Làm mới số dư (${activeClaudeProfile.label})`}
+                                    aria-label={`Làm mới số dư (${activeClaudeProfile.label})`}
                                     className="p-0.5 rounded text-zinc-500 hover:text-zinc-200 disabled:opacity-50 shrink-0"
                                   >
-                                    <RefreshCw
+                                    <RefreshCw aria-hidden="true"
                                       className={cn(
                                         "w-3 h-3",
                                         claudeCodeQuotaLoading && "animate-spin",
@@ -4707,8 +4774,8 @@ export const ChatComposer = memo(function ChatComposer({
                             <div className="min-h-0 overflow-y-auto overscroll-contain">
                               {claudeCodeQuotaLoading && !displayedClaudeQuota ? (
                                 <div className="px-1 py-1 text-[10.5px] text-zinc-500 flex items-center gap-1.5">
-                                  <Loader2 className="w-3 h-3 animate-spin" />
-                                  <span>Đang tải số dư...</span>
+                                  <Loader2 aria-hidden="true" className="w-3 h-3 animate-spin" />
+                                  <span>Đang tải số dư…</span>
                                 </div>
                               ) : displayedClaudeQuota?.unsupported ? (
                                 <div className="px-1 py-1 text-[10.5px] text-zinc-500">
@@ -4786,9 +4853,16 @@ export const ChatComposer = memo(function ChatComposer({
                                         </div>
                                       )}
                                       {pct !== null && (
-                                        <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
+                                        <div
+                                          role="progressbar"
+                                          aria-label="Số dư Anthropic Compat"
+                                          aria-valuemin={0}
+                                          aria-valuemax={100}
+                                          aria-valuenow={pct}
+                                          className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden"
+                                        >
                                           <div
-                                            className={cn("h-full rounded-full transition-all", barTone)}
+                                            className={cn("h-full rounded-full transition-[width,background-color] duration-300 ease-out", barTone)}
                                             style={{ width: `${pct}%` }}
                                           />
                                         </div>
@@ -4845,7 +4919,7 @@ export const ChatComposer = memo(function ChatComposer({
                                 title="Thêm hoặc quản lý OpenAI Compat profile"
                                 className="inline-flex items-center gap-0.5 text-[10px] text-emerald-300 hover:text-emerald-200"
                               >
-                                <Plus className="w-3 h-3" />
+                                <Plus aria-hidden="true" className="w-3 h-3" />
                                 <span>Thêm</span>
                               </button>
                             </div>
@@ -4901,7 +4975,7 @@ export const ChatComposer = memo(function ChatComposer({
                                       >
                                         {syncAgo ?? "—"}
                                       </span>
-                                      {isSel && <Check className="w-3 h-3 text-amber-300 shrink-0" />}
+                                      {isSel && <Check aria-hidden="true" className="w-3 h-3 text-amber-300 shrink-0" />}
                                     </span>
                                   </button>
                                 );
@@ -4951,9 +5025,10 @@ export const ChatComposer = memo(function ChatComposer({
                                     }}
                                     disabled={openAiCompatQuotaLoading}
                                     title={`Làm mới số dư (${activeOpenAiCompatProfile.label})`}
+                                    aria-label={`Làm mới số dư (${activeOpenAiCompatProfile.label})`}
                                     className="p-0.5 rounded text-zinc-500 hover:text-zinc-200 disabled:opacity-50 shrink-0"
                                   >
-                                    <RefreshCw
+                                    <RefreshCw aria-hidden="true"
                                       className={cn(
                                         "w-3 h-3",
                                         openAiCompatQuotaLoading && "animate-spin",
@@ -4967,8 +5042,8 @@ export const ChatComposer = memo(function ChatComposer({
                             <div className="min-h-0 overflow-y-auto overscroll-contain">
                               {openAiCompatQuotaLoading && !displayedOpenAiCompatQuota ? (
                                 <div className="px-1 py-1 text-[10.5px] text-zinc-500 flex items-center gap-1.5">
-                                  <Loader2 className="w-3 h-3 animate-spin" />
-                                  <span>Đang tải số dư...</span>
+                                  <Loader2 aria-hidden="true" className="w-3 h-3 animate-spin" />
+                                  <span>Đang tải số dư…</span>
                                 </div>
                               ) : displayedOpenAiCompatQuota?.unsupported ? (
                                 <div className="px-1 py-1 text-[10.5px] text-zinc-500">
@@ -5045,9 +5120,16 @@ export const ChatComposer = memo(function ChatComposer({
                                         </div>
                                       )}
                                       {pct !== null && (
-                                        <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
+                                        <div
+                                          role="progressbar"
+                                          aria-label="Số dư OpenAI Compat"
+                                          aria-valuemin={0}
+                                          aria-valuemax={100}
+                                          aria-valuenow={pct}
+                                          className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden"
+                                        >
                                           <div
-                                            className={cn("h-full rounded-full transition-all", barTone)}
+                                            className={cn("h-full rounded-full transition-[width,background-color] duration-300 ease-out", barTone)}
                                             style={{ width: `${pct}%` }}
                                           />
                                         </div>
@@ -5107,7 +5189,7 @@ export const ChatComposer = memo(function ChatComposer({
                                 title="Thêm hoặc quản lý tài khoản ChatGPT"
                                 className="inline-flex items-center gap-0.5 text-[10px] text-coastal-300 hover:text-coastal-200"
                               >
-                                <Plus className="w-3 h-3" />
+                                <Plus aria-hidden="true" className="w-3 h-3" />
                                 <span>Thêm</span>
                               </button>
                             </div>
@@ -5151,7 +5233,7 @@ export const ChatComposer = memo(function ChatComposer({
                                         {shortAccountLabel(acc.label, acc.account?.email, acc.id)}
                                       </span>
                                       {acc.account?.planType && (
-                                        <span className="text-[9px] px-1 rounded bg-amber-950/60 border border-amber-400/20 text-amber-200 shrink-0">
+                                        <span className="text-[9px] px-1 rounded-full bg-amber-400 text-zinc-950 font-medium shrink-0">
                                           {acc.account.planType}
                                         </span>
                                       )}
@@ -5167,7 +5249,7 @@ export const ChatComposer = memo(function ChatComposer({
                                       >
                                         {syncAgo ?? "—"}
                                       </span>
-                                      {isSel && <Check className="w-3 h-3 text-amber-300 shrink-0" />}
+                                      {isSel && <Check aria-hidden="true" className="w-3 h-3 text-amber-300 shrink-0" />}
                                     </span>
                                   </button>
                                 );
@@ -5211,9 +5293,10 @@ export const ChatComposer = memo(function ChatComposer({
                                   }}
                                   disabled={codexOpenAiQuotaLoading}
                                   title="Làm mới quota ChatGPT"
+                                  aria-label="Làm mới quota ChatGPT"
                                   className="p-0.5 rounded text-zinc-500 hover:text-zinc-200 disabled:opacity-50 shrink-0"
                                 >
-                                  <RefreshCw
+                                  <RefreshCw aria-hidden="true"
                                     className={cn(
                                       "w-3 h-3",
                                       codexOpenAiQuotaLoading && "animate-spin",
@@ -5227,8 +5310,8 @@ export const ChatComposer = memo(function ChatComposer({
                           <div className="min-h-0 overflow-y-auto overscroll-contain">
                           {codexOpenAiQuotaLoading && !displayedCodexQuota?.available ? (
                             <div className="px-1 py-1 text-[10.5px] text-zinc-500 flex items-center gap-1.5">
-                              <Loader2 className="w-3 h-3 animate-spin" />
-                              <span>Đang tải quota...</span>
+                              <Loader2 aria-hidden="true" className="w-3 h-3 animate-spin" />
+                              <span>Đang tải quota…</span>
                             </div>
                           ) : displayedCodexQuota?.available &&
                             displayedCodexQuota.buckets.length > 0 ? (
@@ -5271,10 +5354,17 @@ export const ChatComposer = memo(function ChatComposer({
                                             <span className={pctTone}>{w.remainingPercent > 0 && rem === 0 ? "<1" : rem}%</span>
                                           </div>
                                         </div>
-                                        <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
+                                        <div
+                                          role="progressbar"
+                                          aria-label={w.label}
+                                          aria-valuemin={0}
+                                          aria-valuemax={100}
+                                          aria-valuenow={rem}
+                                          className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden"
+                                        >
                                           <div
                                             className={cn(
-                                              "h-full rounded-full transition-all",
+                                              "h-full rounded-full transition-[width,background-color] duration-300 ease-out",
                                               barTone,
                                             )}
                                             style={{ width: `${rem}%` }}
@@ -5329,7 +5419,7 @@ export const ChatComposer = memo(function ChatComposer({
                                 title="Thêm hoặc quản lý tài khoản Antigravity"
                                 className="inline-flex items-center gap-0.5 text-[10px] text-agy-accent hover:text-amber-200"
                               >
-                                <Plus className="w-3 h-3" />
+                                <Plus aria-hidden="true" className="w-3 h-3" />
                                 <span>Thêm</span>
                               </button>
                             </div>
@@ -5389,7 +5479,7 @@ export const ChatComposer = memo(function ChatComposer({
                                       >
                                         {syncAgo ?? "—"}
                                       </span>
-                                      {isSel && <Check className="w-3 h-3 text-amber-300 shrink-0" />}
+                                      {isSel && <Check aria-hidden="true" className="w-3 h-3 text-amber-300 shrink-0" />}
                                     </span>
                                   </button>
                                 );
@@ -5433,9 +5523,10 @@ export const ChatComposer = memo(function ChatComposer({
                                   }}
                                   disabled={agyQuotaLoading}
                                   title="Làm mới quota"
+                                  aria-label="Làm mới quota"
                                   className="p-0.5 rounded text-zinc-500 hover:text-zinc-200 disabled:opacity-50 shrink-0"
                                 >
-                                  <RefreshCw
+                                  <RefreshCw aria-hidden="true"
                                     className={cn("w-3 h-3", agyQuotaLoading && "animate-spin")}
                                   />
                                 </button>
@@ -5446,8 +5537,8 @@ export const ChatComposer = memo(function ChatComposer({
                           <div className="min-h-0 overflow-y-auto overscroll-contain">
                           {agyQuotaLoading && !displayedAgyQuota ? (
                             <div className="px-1 py-1.5 text-[11px] text-zinc-500 flex items-center gap-1.5">
-                              <Loader2 className="w-3 h-3 animate-spin shrink-0" />
-                              <span>Đang tải quota...</span>
+                              <Loader2 aria-hidden="true" className="w-3 h-3 animate-spin shrink-0" />
+                              <span>Đang tải quota…</span>
                             </div>
                           ) : displayedAgyQuota && !displayedAgyQuota.available ? (
                             <div className="px-1.5 py-1.5 rounded-lg bg-agy-surface border border-white/[0.06] text-[10.5px] text-zinc-400 space-y-1">
@@ -5520,10 +5611,17 @@ export const ChatComposer = memo(function ChatComposer({
                                                   : "—"}
                                             </span>
                                           </div>
-                                          <div className="h-1 w-full rounded-full bg-white/[0.07] overflow-hidden">
+                                          <div
+                                            role="progressbar"
+                                            aria-label={shortQuotaWindowLabel(bucket)}
+                                            aria-valuemin={0}
+                                            aria-valuemax={100}
+                                            aria-valuenow={barWidth}
+                                            className="h-1 w-full rounded-full bg-white/[0.07] overflow-hidden"
+                                          >
                                             <div
                                               className={cn(
-                                                "h-full rounded-full transition-all duration-300",
+                                                "h-full rounded-full transition-[width,background-color] duration-300 ease-out",
                                                 barTone,
                                               )}
                                               style={{ width: `${barWidth}%` }}
@@ -5572,11 +5670,11 @@ export const ChatComposer = memo(function ChatComposer({
                         className="gap-2 text-zinc-300"
                       >
                         <span className="inline-flex items-center gap-2">
-                          <Bot className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-zinc-400" />
+                          <Bot aria-hidden="true" className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-zinc-400" />
                           <span>Kế thừa session chính ({activeModelLabel})</span>
                         </span>
                         {(!subagentTarget || subagentTarget.mode === "inherit") && (
-                          <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                          <Check aria-hidden="true" className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                         )}
                       </Button>
                     ) : modelTab === "muse" ? (
@@ -5591,7 +5689,7 @@ export const ChatComposer = memo(function ChatComposer({
                         }}
                         className="gap-2"
                       >
-                        <Plug className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-coastal-300" />
+                        <Plug aria-hidden="true" className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-coastal-300" />
                         <span>Cấu hình Muse (Cookie / Proxy / MCP)</span>
                       </Button>
                     ) : (
@@ -5606,7 +5704,7 @@ export const ChatComposer = memo(function ChatComposer({
                         }}
                         className="gap-2"
                       >
-                        <SlidersHorizontal className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                        <SlidersHorizontal aria-hidden="true" className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
                         <span>Quản lý model hiển thị</span>
                       </Button>
                     )}
@@ -5618,27 +5716,33 @@ export const ChatComposer = memo(function ChatComposer({
               {!isMuse && (
               <div ref={modeMenuRef} className="sm:relative shrink-0">
                 <Button
+                  ref={modeTriggerRef}
+                  aria-haspopup="menu"
+                  aria-expanded={openMenu === "mode"}
+                  aria-controls={openMenu === "mode" ? modeMenuId : undefined}
                   variant="ghost"
                   size="md"
                   onClick={() => setOpenMenu((m) => (m === "mode" ? null : "mode"))}
-                  title={`Mode: ${activeModeMeta.label}`}
-                  aria-label={`Permission mode: ${activeModeMeta.label}`}
+                  title={`Chế độ cấp quyền: ${activeModeMeta.label}`}
+                  aria-label={`Chế độ cấp quyền: ${activeModeMeta.label}`}
                   className={cn(
                     "gap-1 sm:gap-1.5 sm:px-2.5",
                     openMenu === "mode" && "bg-white/[0.09] text-zinc-100",
                   )}
                 >
-                  <ActiveModeIcon className={`w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0 ${activeModeMeta.tone}`} />
+                  <ActiveModeIcon aria-hidden="true" className={`w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0 ${activeModeMeta.tone}`} />
                   <span className="hidden sm:inline">{activeModeMeta.label}</span>
                 </Button>
 
                 {openMenu === "mode" && (
-                  <div className="agy-pop-in absolute left-2 bottom-full mb-2 w-80 max-w-[calc(100%-1rem)] sm:left-0 sm:max-w-[calc(100vw-2rem)] rounded-xl bg-agy-canvas border border-white/[0.12] shadow-[0_16px_44px_rgba(0,0,0,0.72)] p-1 z-40 space-y-px">
+                  <div id={modeMenuId} role="menu" aria-label="Chế độ cấp quyền" className="agy-pop-in origin-bottom-left absolute left-2 bottom-full mb-2 w-80 max-w-[calc(100%-1rem)] sm:left-0 sm:max-w-[calc(100vw-2rem)] rounded-xl bg-agy-canvas border border-white/[0.12] shadow-[0_12px_32px_rgba(0,0,0,0.55)] p-1 z-40 space-y-px">
                     {visibleModes.map((item) => {
                       const Icon = item.icon;
                       const selected = item.id === normalizedMode;
                       return (
                         <Button
+                          role="menuitemradio"
+                          aria-checked={selected}
                           key={item.id}
                           variant="bare"
                           size="auto"
@@ -5655,15 +5759,15 @@ export const ChatComposer = memo(function ChatComposer({
                               : "text-zinc-300 hover:bg-white/[0.05]"
                           }`}
                         >
-                          <Icon className={`w-4 h-4 sm:w-3.5 sm:h-3.5 mt-0.5 self-start shrink-0 ${item.tone}`} />
+                          <Icon aria-hidden="true" className={`w-4 h-4 sm:w-3.5 sm:h-3.5 mt-0.5 self-start shrink-0 ${item.tone}`} />
                           <div className="flex-1 min-w-0 whitespace-normal">
                             <div className="text-sm sm:text-xs font-medium leading-tight">{item.label}</div>
-                            <div className="text-[11.5px] sm:text-[10.5px] text-zinc-500 mt-0.5 leading-snug">
+                            <div className="text-[11.5px] sm:text-[10.5px] text-zinc-400 mt-0.5 leading-snug">
                               {item.desc}
                             </div>
                           </div>
                           {selected && (
-                            <Check className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-amber-400 shrink-0 mt-0.5 self-start" />
+                            <Check aria-hidden="true" className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-amber-400 shrink-0 mt-0.5 self-start" />
                           )}
                         </Button>
                       );
@@ -5682,12 +5786,12 @@ export const ChatComposer = memo(function ChatComposer({
                   disabled={!canSend}
                   onClick={handleSubmit}
                   title="Xếp hàng (Enter) — tự gửi khi turn hiện tại xong"
-                  aria-label="Queue message"
+                  aria-label="Xếp hàng (Enter) — tự gửi khi turn hiện tại xong"
                 >
                   {isSubmitting ? (
-                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <Loader2 aria-hidden="true" className="w-4 h-4 animate-spin" />
                   ) : (
-                    <ListPlus className="w-4.5 h-4.5 sm:w-4 sm:h-4" />
+                    <ListPlus aria-hidden="true" className="w-4.5 h-4.5 sm:w-4 sm:h-4" />
                   )}
                 </Button>
               )}
@@ -5696,11 +5800,11 @@ export const ChatComposer = memo(function ChatComposer({
                   variant="bare"
                   size="icon-md"
                   onClick={onAbort}
-                  title="Stop generation"
-                  aria-label="Stop generation"
+                  title="Dừng phản hồi"
+                  aria-label="Dừng phản hồi"
                   className="bg-white/[0.07] hover:bg-rose-500/15 border border-white/[0.09] hover:border-rose-400/30 text-rose-400 hover:text-rose-300"
                 >
-                  <Square className="w-3 h-3 sm:w-2.5 sm:h-2.5 fill-current" />
+                  <Square aria-hidden="true" className="w-3 h-3 sm:w-2.5 sm:h-2.5 fill-current" />
                 </Button>
               ) : (
                 <Button
@@ -5708,13 +5812,13 @@ export const ChatComposer = memo(function ChatComposer({
                   size="icon-md"
                   disabled={!canSend}
                   onClick={handleSubmit}
-                  title="Send (Enter)"
-                  aria-label="Send message"
+                  title="Gửi (Enter)"
+                  aria-label="Gửi (Enter)"
                 >
                   {isSubmitting ? (
-                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <Loader2 aria-hidden="true" className="w-4 h-4 animate-spin" />
                   ) : (
-                    <ArrowUp className="w-4.5 h-4.5 sm:w-4 sm:h-4 stroke-[2.25]" />
+                    <ArrowUp aria-hidden="true" className="w-4.5 h-4.5 sm:w-4 sm:h-4 stroke-[2.25]" />
                   )}
                 </Button>
               )}
