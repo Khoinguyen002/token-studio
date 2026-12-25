@@ -13,6 +13,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { cn } from "../lib/cn";
 import { isMarkdownFile } from "../lib/media";
 import { MarkdownView } from "./MarkdownView";
+import { InlineConfirm, handleTabListKeyDown } from "./ui/InlineConfirm";
 import { TabRail } from "./ui/TabRail";
 import { Button } from "./ui/Button";
 
@@ -29,6 +30,7 @@ export interface OpenTab {
 }
 
 interface CodeWorkspaceProps {
+  visible?: boolean;
   workDir: string;
   renderSideBySide?: boolean;
   tabs: OpenTab[];
@@ -58,7 +60,7 @@ const defineAgyTheme: BeforeMount = (monaco) => {
       "editor.lineHighlightBackground": "#16161b",
       "editor.selectionBackground": "#3a352c",
       "editorCursor.foreground": "#cabca5",
-      "editorLineNumber.foreground": "#52525b",
+      "editorLineNumber.foreground": "#71717a",
       "editorLineNumber.activeForeground": "#f4f4f5",
     },
   });
@@ -85,6 +87,7 @@ const defineAgyTheme: BeforeMount = (monaco) => {
 };
 
 export function CodeWorkspace({
+  visible = true,
   workDir,
   renderSideBySide = true,
   tabs,
@@ -115,6 +118,16 @@ export function CodeWorkspace({
   const showPreview = Boolean(
     activeTab && isMarkdownTab && !activeTab.showDiff && previewPaths[activeTab.path],
   );
+
+  const [pending, setPending] = useState<{
+    action: "close" | "reload" | "overwrite";
+    path: string;
+    trigger: HTMLButtonElement;
+  } | null>(null);
+  useEffect(() => {
+    setPending(null);
+  }, [workDir, activePath, visible, showPreview, activeTab?.showDiff, activeTab?.externalChanged, activeTab?.content]);
+  const prefersReducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
   const applyRevealToEditor = (
     editor: MonacoEditorInstance,
@@ -254,7 +267,7 @@ export function CodeWorkspace({
   return (
     <div className="h-full flex flex-col bg-agy-canvas min-w-0">
       {/* Tabs + Actions */}
-      <div className="h-11 sm:h-9 border-b border-white/[0.06] flex items-center justify-between bg-agy-sidebar shrink-0">
+      <div onKeyDown={handleTabListKeyDown} className="h-11 sm:h-9 border-b border-white/[0.06] flex items-center justify-between bg-agy-sidebar shrink-0">
         <TabRail
           role="tablist"
           ariaLabel="Open files"
@@ -262,36 +275,52 @@ export function CodeWorkspace({
           indicator="underline"
           className="min-w-0 gap-0"
         >
-          {tabs.map((tab) => {
+          {tabs.map((tab, index) => {
             const tabDirty = tab.content !== tab.savedContent;
             const active = tab.path === activePath;
             const name = tab.path.split("/").pop() ?? tab.path;
             return (
               <div
                 key={tab.path}
-                role="tab"
-                aria-selected={active}
-                data-tab-path={tab.path}
-                onClick={() => onSelectTab(tab.path)}
-                className={`group h-11 sm:h-9 px-3 flex items-center gap-2 border-r border-white/[0.06] text-xs font-mono cursor-pointer select-none shrink-0 transition-colors ${
+                className={`group h-11 sm:h-9 pr-2 flex items-center border-r border-white/[0.06] text-xs font-mono cursor-pointer select-none shrink-0 transition-colors ${
                   active
                     ? "bg-agy-canvas text-zinc-100"
                     : "bg-agy-sidebar text-zinc-400 hover:bg-white/[0.03] hover:text-zinc-200"
                 }`}
               >
-                <span className="truncate max-w-40 sm:max-w-52" title={tab.path}>
-                  {name}
-                </span>
-                {tabDirty && <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />}
+                <button
+                  type="button"
+                  role="tab"
+                  id={`${instanceId}-file-${index}`}
+                  aria-controls={`${instanceId}-content`}
+                  aria-selected={active}
+                  tabIndex={active ? 0 : -1}
+                  data-tab-path={tab.path}
+                  onClick={() => onSelectTab(tab.path)}
+                  className="flex h-full items-center gap-2 pl-3 pr-2 cursor-pointer"
+                >
+                  <span className="truncate max-w-40 sm:max-w-52" title={tab.path}>
+                    {name}
+                  </span>
+                  {tabDirty && (
+                    <span className="w-1.5 h-1.5 rounded-full bg-amber-400">
+                      <span className="sr-only"> chưa lưu</span>
+                    </span>
+                  )}
+                </button>
                 <Button
-                  size="icon-xs"
+                  size="icon-2xs"
+                  aria-label={`Đóng ${name}`}
                   onClick={(e) => {
-                    e.stopPropagation();
-                    onCloseTab(tab.path);
+                    if (tabDirty) setPending({ action: "close", path: tab.path, trigger: e.currentTarget });
+                    else {
+                      setPending(null);
+                      onCloseTab(tab.path);
+                    }
                   }}
                   className="opacity-80 hover:text-zinc-100 sm:opacity-60 sm:group-hover:opacity-100"
                 >
-                  <X className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
+                  <X aria-hidden="true" className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
                 </Button>
               </div>
             );
@@ -311,6 +340,8 @@ export function CodeWorkspace({
                     void onToggleDiff(activeTab.path);
                   }
                 }}
+                aria-label={showPreview ? "Editor" : "Preview Markdown"}
+                aria-pressed={showPreview}
                 title={showPreview ? "Quay lại Editor" : "Xem trước Markdown"}
                 className={cn(
                   "gap-1 border transition-colors",
@@ -320,9 +351,9 @@ export function CodeWorkspace({
                 )}
               >
                 {showPreview ? (
-                  <Code2 className="w-4 h-4 sm:w-3 sm:h-3" />
+                  <Code2 aria-hidden="true" className="w-4 h-4 sm:w-3 sm:h-3" />
                 ) : (
-                  <Eye className="w-4 h-4 sm:w-3 sm:h-3" />
+                  <Eye aria-hidden="true" className="w-4 h-4 sm:w-3 sm:h-3" />
                 )}
                 <span className="hidden sm:inline">{showPreview ? "Editor" : "Preview"}</span>
               </Button>
@@ -338,6 +369,8 @@ export function CodeWorkspace({
                 void onToggleDiff(activeTab.path);
               }}
               title="Toggle Git HEAD Diff"
+              aria-label="Diff với Git HEAD"
+              aria-pressed={Boolean(activeTab.showDiff)}
               className={cn(
                 "gap-1 border transition-colors",
                 activeTab.showDiff
@@ -345,7 +378,7 @@ export function CodeWorkspace({
                   : "border-white/[0.08] bg-agy-surface text-zinc-300 hover:bg-agy-elevated",
               )}
             >
-              <Columns2 className="w-4 h-4 sm:w-3 sm:h-3" />
+              <Columns2 aria-hidden="true" className="w-4 h-4 sm:w-3 sm:h-3" />
               <span className="hidden sm:inline">Diff</span>
             </Button>
             )}
@@ -355,14 +388,15 @@ export function CodeWorkspace({
               disabled={!isDirty}
               onClick={() => void onSaveTab(activeTab.path)}
               title="Save (Cmd/Ctrl+S)"
+              aria-label="Save"
               className={cn(
                 "gap-1 border transition-colors",
                 isDirty
                   ? "border-amber-400/35 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30"
-                  : "border-white/[0.06] bg-agy-surface text-zinc-600",
+                  : "border-white/[0.06] bg-agy-surface text-zinc-500",
               )}
             >
-              <Save className="w-4 h-4 sm:w-3 sm:h-3" />
+              <Save aria-hidden="true" className="w-4 h-4 sm:w-3 sm:h-3" />
               <span className="hidden sm:inline">Save</span>
             </Button>
           </div>
@@ -371,9 +405,9 @@ export function CodeWorkspace({
 
       {/* External disk conflict banner */}
       {activeTab?.externalChanged && (
-        <div className="px-3 py-1.5 bg-amber-500/12 border-b border-amber-400/25 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-200 shrink-0">
+        <div role="alert" className="px-3 py-1.5 bg-amber-500/12 border-b border-amber-400/25 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-200 shrink-0">
           <div className="flex items-center gap-2">
-            <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            <AlertTriangle aria-hidden="true" className="w-3.5 h-3.5 text-amber-400 shrink-0" />
             <span>
               File thay đổi trên disk (có thể do Agent vừa sửa) trong khi tab còn nội dung chưa lưu.
             </span>
@@ -382,16 +416,16 @@ export function CodeWorkspace({
             <Button
               variant="bare"
               size="sm"
-              onClick={() => void onReloadTab(activeTab.path)}
+              onClick={(e) => setPending({ action: "reload", path: activeTab.path, trigger: e.currentTarget })}
               className="gap-1 bg-amber-500/20 text-amber-100 hover:bg-amber-500/30"
             >
-              <RefreshCw className="w-3 h-3" />
+              <RefreshCw aria-hidden="true" className="w-3 h-3" />
               <span>Reload Disk</span>
             </Button>
             <Button
               size="sm"
               variant="subtle"
-              onClick={() => void onSaveTab(activeTab.path, true)}
+              onClick={(e) => setPending({ action: "overwrite", path: activeTab.path, trigger: e.currentTarget })}
             >
               Overwrite Disk
             </Button>
@@ -399,11 +433,38 @@ export function CodeWorkspace({
         </div>
       )}
 
+      {pending && (
+        <InlineConfirm
+          key={pending.action + pending.path}
+          className="mx-2.5 my-2 shrink-0"
+          danger
+          message={pending.action === "overwrite"
+            ? `Ghi đè ${pending.path} trên đĩa?`
+            : `Bỏ thay đổi chưa lưu và ${pending.action === "close" ? "đóng" : "tải lại"} ${pending.path}?`}
+          confirmLabel={{ close: "Đóng file", reload: "Tải lại", overwrite: "Ghi đè" }[pending.action]}
+          onCancel={() => {
+            setPending(null);
+            pending.trigger.focus();
+          }}
+          onConfirm={() => {
+            setPending(null);
+            if (pending.action === "close") onCloseTab(pending.path);
+            else if (pending.action === "reload") void onReloadTab(pending.path);
+            else void onSaveTab(pending.path, true);
+          }}
+        />
+      )}
+
       {/* Monaco Editor / DiffEditor / Markdown Preview */}
-      <div className="flex-1 min-h-0">
+      <div
+        role="tabpanel"
+        id={`${instanceId}-content`}
+        aria-labelledby={activeTab ? `${instanceId}-file-${tabs.indexOf(activeTab)}` : undefined}
+        className="flex-1 min-h-0"
+      >
         {activeTab &&
           (showPreview ? (
-            <div className="h-full overflow-auto bg-agy-canvas">
+            <div role="region" aria-label={`Markdown ${activeTab.path}`} tabIndex={0} className="h-full overflow-auto overscroll-contain bg-agy-canvas">
               <div className="max-w-3xl mx-auto px-4 py-4 sm:px-8 sm:py-6">
                 <MarkdownView content={activeTab.content} />
               </div>
@@ -445,6 +506,9 @@ export function CodeWorkspace({
               }}
               options={{
                 readOnly: true,
+                automaticLayout: true,
+                wordWrap: "on",
+                ariaLabel: `Diff ${activeTab.path}`,
                 minimap: { enabled: false },
                 fontSize: 13,
                 fontFamily: '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
@@ -483,7 +547,7 @@ export function CodeWorkspace({
                 lineHeight: 20,
                 tabSize: 2,
                 wordWrap: "on",
-                smoothScrolling: true,
+                smoothScrolling: !prefersReducedMotion,
                 scrollBeyondLastLine: false,
                 automaticLayout: true,
                 renderValidationDecorations: "off",

@@ -139,13 +139,13 @@ function PdfPageCanvas({
       className="relative mx-auto rounded-md border border-white/[0.1] bg-white shadow-[0_8px_28px_rgba(0,0,0,0.45)] overflow-hidden flex items-center justify-center"
     >
       {renderError ? (
-        <div className="p-4 text-xs text-rose-300 bg-agy-code w-full h-full flex items-center justify-center">
+        <div role="alert" className="p-4 text-xs text-rose-300 bg-agy-code w-full h-full flex items-center justify-center">
           Không vẽ được trang {pageNumber}: {renderError}
         </div>
       ) : (
-        <canvas ref={canvasRef} className="block" />
+        <canvas role="img" aria-label={`Trang ${pageNumber}`} ref={canvasRef} className="block" />
       )}
-      <span className="pointer-events-none absolute bottom-1.5 right-2 rounded px-1.5 py-0.5 text-[10px] font-mono bg-black/65 text-zinc-200">
+      <span aria-hidden="true" className="pointer-events-none absolute bottom-1.5 right-2 rounded-full px-1.5 py-0.5 text-[10px] font-mono font-medium bg-zinc-950 text-zinc-100 tabular-nums">
         {pageNumber}
       </span>
     </div>
@@ -292,7 +292,10 @@ export default function PdfPreview({
       const clamped = Math.min(Math.max(1, nextPage), Math.max(1, numPages));
       const el = pageRefs.current.get(clamped);
       if (el) {
-        el.scrollIntoView({ behavior: "smooth", block: "start" });
+        el.scrollIntoView({
+          behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+          block: "start",
+        });
         setCurrentPage(clamped);
       }
     },
@@ -314,7 +317,7 @@ export default function PdfPreview({
             aria-label="Trang trước"
             title="Trang trước"
           >
-            <ChevronLeft className="w-3.5 h-3.5" />
+            <ChevronLeft aria-hidden="true" className="w-3.5 h-3.5" />
           </Button>
           <span className="px-1.5 text-[11px] font-mono text-zinc-300 tabular-nums">
             {numPages > 0 ? `Trang ${currentPage} / ${numPages}` : "PDF"}
@@ -327,7 +330,7 @@ export default function PdfPreview({
             aria-label="Trang sau"
             title="Trang sau"
           >
-            <ChevronRight className="w-3.5 h-3.5" />
+            <ChevronRight aria-hidden="true" className="w-3.5 h-3.5" />
           </Button>
         </div>
 
@@ -340,7 +343,7 @@ export default function PdfPreview({
             aria-label="Thu nhỏ"
             title="Thu nhỏ"
           >
-            <ZoomOut className="w-3.5 h-3.5" />
+            <ZoomOut aria-hidden="true" className="w-3.5 h-3.5" />
           </Button>
           <Button
             size="auto"
@@ -348,7 +351,8 @@ export default function PdfPreview({
             disabled={loading}
             onClick={() => setZoomFactor(1)}
             title="Vừa chiều rộng"
-            className="h-6 px-2 text-[11px] font-mono"
+            aria-label={`Vừa chiều rộng (${Math.round(zoomFactor * 100)}%)`}
+            className="h-6 px-2 text-[11px] font-mono tabular-nums"
           >
             {Math.round(zoomFactor * 100)}%
           </Button>
@@ -360,21 +364,21 @@ export default function PdfPreview({
             aria-label="Phóng to"
             title="Phóng to"
           >
-            <ZoomIn className="w-3.5 h-3.5" />
+            <ZoomIn aria-hidden="true" className="w-3.5 h-3.5" />
           </Button>
         </div>
       </div>
 
-      <div ref={setScrollContainerRef} className="flex-1 min-h-0 overflow-auto bg-agy-code p-3 sm:p-4">
+      <div ref={setScrollContainerRef} role="region" aria-label={name} tabIndex={0} className="flex-1 min-h-0 overflow-auto overscroll-contain bg-agy-code p-3 sm:p-4">
         {loading ? (
-          <div className="h-full flex flex-col items-center justify-center gap-2 text-xs text-zinc-400">
-            <Loader2 className="w-5 h-5 animate-spin text-agy-accent" />
-            <span>Đang tải tài liệu PDF...</span>
+          <div role="status" aria-busy="true" className="h-full flex flex-col items-center justify-center gap-2 text-xs text-zinc-400">
+            <Loader2 aria-hidden="true" className="w-5 h-5 animate-spin text-agy-accent" />
+            <span>Đang tải tài liệu PDF…</span>
           </div>
         ) : error ? (
-          <div className="h-full flex items-center justify-center p-4">
+          <div role="alert" className="h-full flex items-center justify-center p-4">
             <div className="max-w-md w-full rounded-xl border border-rose-400/25 bg-rose-500/10 p-5 text-center space-y-2.5 text-xs">
-              <FileWarning className="w-7 h-7 text-rose-300 mx-auto" />
+              <FileWarning aria-hidden="true" className="w-7 h-7 text-rose-300 mx-auto" />
               <p className="font-medium text-rose-200">Không xem được file PDF này</p>
               <p className="text-rose-200/80 break-words">{error}</p>
               <div className="flex items-center justify-center gap-3 pt-1">
@@ -393,7 +397,7 @@ export default function PdfPreview({
                   rel="noopener noreferrer"
                   className="inline-flex items-center gap-1 text-coastal-300 hover:text-coastal-200 underline underline-offset-2"
                 >
-                  <ExternalLink className="w-3 h-3" />
+                  <ExternalLink aria-hidden="true" className="w-3 h-3" />
                   Mở tab mới
                 </a>
               </div>

@@ -1,5 +1,5 @@
 import { RefreshCw } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useId, useState } from "react";
 import type { GitLogEntry } from "@studio/protocol";
 import { api } from "../lib/api";
 import { Button } from "./ui/Button";
@@ -208,6 +208,7 @@ interface GitGraphProps {
 }
 
 export function GitGraph({ sessionId, workDir, refreshNonce = 0 }: GitGraphProps) {
+  const graphId = useId();
   const [commits, setCommits] = useState<GitLogEntry[]>([]);
   const [isGitRepo, setIsGitRepo] = useState(true);
   const [loading, setLoading] = useState(true);
@@ -237,7 +238,7 @@ export function GitGraph({ sessionId, workDir, refreshNonce = 0 }: GitGraphProps
   return (
     <div className="h-full min-h-0 flex flex-col">
       <div className="shrink-0 flex items-center justify-between gap-2 px-3 py-2 text-xs text-zinc-400 border-b border-white/[0.06]">
-        <span className="font-mono truncate">
+        <span className="font-mono tabular-nums truncate">
           {isGitRepo ? `Commit graph · ${commits.length} commits` : "Not a git repository"}
         </span>
         <Button
@@ -245,16 +246,17 @@ export function GitGraph({ sessionId, workDir, refreshNonce = 0 }: GitGraphProps
           size="sm"
           onClick={() => void load()}
           disabled={loading}
+          aria-busy={loading}
           className="gap-1.5 shrink-0"
         >
-          <RefreshCw className={`w-3 h-3 ${loading ? "animate-spin" : ""}`} />
+          <RefreshCw aria-hidden="true" className={`w-3 h-3 ${loading ? "animate-spin" : ""}`} />
           <span>Refresh</span>
         </Button>
       </div>
 
-      <div className="flex-1 min-h-0 overflow-auto p-3">
+      <div className="flex-1 min-h-0 overflow-auto overscroll-contain p-3">
         {error ? (
-          <div className="py-12 text-center text-xs text-rose-300">
+          <div role="alert" className="py-12 text-center text-xs text-rose-300">
             Failed to load git log: {error}
           </div>
         ) : !isGitRepo ? (
@@ -262,39 +264,57 @@ export function GitGraph({ sessionId, workDir, refreshNonce = 0 }: GitGraphProps
             This workspace is not a git repository.
           </div>
         ) : commits.length === 0 ? (
-          <div className="py-12 text-center text-xs text-zinc-500">
-            {loading ? "Loading commits..." : "No commits yet."}
+          <div role="status" className="py-12 text-center text-xs text-zinc-500">
+            {loading ? "Loading commits…" : "No commits yet."}
           </div>
         ) : (
-          <div className="space-y-0">
+          <ul className="space-y-0">
             {commits.map((commit, i) => {
               const row = rows[i];
               if (!row) return null;
+              const authored = new Date(commit.authoredAt * 1000);
+              const detailsId = `${graphId}-${commit.sha}`;
               return (
-                <div
+                <li
                   key={commit.sha}
                   className="flex items-center gap-2 rounded-md hover:bg-white/[0.04] transition-colors"
                   style={{ height: ROW_H }}
-                  title={`${commit.sha}\n${commit.authorName} · ${new Date(commit.authoredAt * 1000).toLocaleString()}\n\n${commit.subject}`}
+                  title={`${commit.sha}\n${commit.authorName} · ${authored.toLocaleString()}\n\n${commit.subject}`}
                 >
                   <RowGraph row={row} width={graphWidth} />
-                  <span className="shrink-0 font-mono text-[11px] text-amber-300/90">
-                    {commit.shortSha}
-                  </span>
+                  <button
+                    type="button"
+                    popoverTarget={detailsId}
+                    className="shrink-0 h-6 cursor-pointer font-mono text-[11px] text-amber-300 underline decoration-amber-300/40 underline-offset-2 hover:text-amber-100"
+                  >
+                    <span aria-hidden="true">{commit.shortSha}</span>
+                    <span className="sr-only">
+                      {commit.sha} · {commit.authorName} · {authored.toLocaleString()}
+                    </span>
+                  </button>
+                  <div
+                    id={detailsId}
+                    popover="auto"
+                    className="m-auto w-80 max-w-[90vw] rounded-xl border border-white/[0.1] bg-agy-elevated p-3 text-xs text-zinc-200 shadow-xl break-words"
+                  >
+                    <p>{commit.subject}</p>
+                    <p className="my-2 font-mono text-amber-200">{commit.sha}</p>
+                    {commit.authorName} · <time dateTime={authored.toISOString()}>{authored.toLocaleString()}</time>
+                  </div>
                   {commit.refs.map((ref) => (
                     <RefBadge key={ref} label={ref} />
                   ))}
                   <span className="min-w-0 flex-1 truncate text-xs text-zinc-200">
                     {commit.subject}
                   </span>
-                  <span className="ml-auto shrink-0 text-[10px] text-zinc-500">
+                  <time dateTime={authored.toISOString()} aria-hidden="true" className="ml-auto shrink-0 text-[10px] text-zinc-500">
                     <span className="hidden md:inline">{commit.authorName} · </span>
                     {relativeTime(commit.authoredAt)}
-                  </span>
-                </div>
+                  </time>
+                </li>
               );
             })}
-          </div>
+          </ul>
         )}
       </div>
     </div>

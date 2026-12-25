@@ -14,11 +14,12 @@ import {
   Terminal as TerminalIcon,
   X,
 } from "lucide-react";
-import { Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useId, useRef, useState } from "react";
 import { api, getClientToken } from "../lib/api";
 import { lazyWithRetry } from "../lib/lazyWithRetry";
 import { workspacePreviewKindFromName } from "../lib/media";
 import { ImagePreviewModal, type ImagePreviewState } from "./chat/ImagePreviewModal";
+import { handleTabListKeyDown } from "./ui/InlineConfirm";
 import { TabRail } from "./ui/TabRail";
 import type { OpenTab } from "./CodeWorkspace";
 import { FileExplorer } from "./FileExplorer";
@@ -41,7 +42,7 @@ const SubagentsDrawer = lazyWithRetry(() =>
 
 function DrawerPaneFallback({ label }: { label: string }) {
   return (
-    <div className="h-full w-full flex items-center justify-center bg-agy-canvas text-xs text-zinc-500">
+    <div role="status" className="h-full w-full flex items-center justify-center bg-agy-canvas text-xs text-zinc-500">
       <span className="agy-shimmer-text font-medium">{label}</span>
     </div>
   );
@@ -123,6 +124,7 @@ export function AuxiliaryDrawer({
   onToast,
 }: AuxiliaryDrawerProps) {
   const [uncontrolledTab, setUncontrolledTab] = useState<DrawerTab>(initialTab);
+  const panelId = useId();
   const activeTab = controlledTab ?? uncontrolledTab;
   const setActiveTab = useCallback(
     (nextTab: DrawerTab) => {
@@ -560,7 +562,7 @@ export function AuxiliaryDrawer({
       {/* Auxiliary Tabs Header */}
       <div className="shrink-0 border-b border-white/[0.06] select-none bg-agy-sidebar pt-[env(safe-area-inset-top,0px)]">
         <div className="min-h-14 sm:min-h-0 sm:h-12 px-2.5 sm:px-3 py-1.5 sm:py-0 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5 min-w-0">
+          <div onKeyDown={handleTabListKeyDown} className="flex items-center gap-2.5 min-w-0">
             {fullScreen && (
               <div className="flex items-center gap-2 pr-2.5 mr-0.5 border-r border-white/[0.08] min-w-0">
                 <img
@@ -574,7 +576,7 @@ export function AuxiliaryDrawer({
                 </span>
                 {gitBranch && (
                   <span className="hidden md:inline-flex items-center gap-1 text-[11px] font-mono text-zinc-500 shrink-0">
-                    <GitBranch className="w-3 h-3" />
+                    <GitBranch aria-hidden="true" className="w-3 h-3" />
                     {gitBranch}
                   </span>
                 )}
@@ -592,6 +594,9 @@ export function AuxiliaryDrawer({
               size="auto"
               role="tab"
               aria-selected={activeTab === "editor"}
+              id={`${panelId}-editor-tab`}
+              aria-controls={`${panelId}-editor-panel`}
+              tabIndex={activeTab === "editor" ? 0 : -1}
               onClick={() => setActiveTab("editor")}
               className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 shrink-0 text-xs gap-1.5 ${
                 activeTab === "editor"
@@ -599,7 +604,7 @@ export function AuxiliaryDrawer({
                   : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.05]"
               }`}
             >
-              <FileCode2 className="w-3.5 h-3.5" />
+              <FileCode2 aria-hidden="true" className="w-3.5 h-3.5" />
               <span>Editor</span>
             </Button>
 
@@ -608,6 +613,9 @@ export function AuxiliaryDrawer({
               size="auto"
               role="tab"
               aria-selected={activeTab === "terminal"}
+              id={`${panelId}-terminal-tab`}
+              aria-controls={`${panelId}-terminal-panel`}
+              tabIndex={activeTab === "terminal" ? 0 : -1}
               onClick={() => setActiveTab("terminal")}
               className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 shrink-0 text-xs gap-1.5 ${
                 activeTab === "terminal"
@@ -615,7 +623,7 @@ export function AuxiliaryDrawer({
                   : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.05]"
               }`}
             >
-              <TerminalIcon className="w-3.5 h-3.5" />
+              <TerminalIcon aria-hidden="true" className="w-3.5 h-3.5" />
               <span>Terminal</span>
             </Button>
 
@@ -624,6 +632,9 @@ export function AuxiliaryDrawer({
               size="auto"
               role="tab"
               aria-selected={activeTab === "subagents"}
+              id={`${panelId}-subagents-tab`}
+              aria-controls={`${panelId}-subagents-panel`}
+              tabIndex={activeTab === "subagents" ? 0 : -1}
               onClick={() => setActiveTab("subagents")}
               className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 shrink-0 text-xs gap-1.5 ${
                 activeTab === "subagents"
@@ -631,18 +642,19 @@ export function AuxiliaryDrawer({
                   : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.05]"
               }`}
             >
-              <Bot className="w-3.5 h-3.5" />
+              <Bot aria-hidden="true" className="w-3.5 h-3.5" />
               <span>Subagents</span>
               {subagents.length > 0 && (
                 <span
                   className={cn(
-                    "px-1.5 py-px rounded-full text-[10px] font-mono font-medium",
+                    "px-1.5 py-px rounded-full text-[10px] font-mono font-medium tabular-nums",
                     runningSubagentCount > 0
                       ? "bg-amber-400 text-zinc-950"
                       : "bg-zinc-700 text-zinc-100",
                   )}
                 >
                   {runningSubagentCount > 0 ? runningSubagentCount : subagents.length}
+                  <span className="sr-only">{runningSubagentCount > 0 ? " đang chạy" : " tổng cộng"}</span>
                 </span>
               )}
             </Button>
@@ -652,6 +664,9 @@ export function AuxiliaryDrawer({
               size="auto"
               role="tab"
               aria-selected={activeTab === "git"}
+              id={`${panelId}-git-tab`}
+              aria-controls={`${panelId}-git-panel`}
+              tabIndex={activeTab === "git" ? 0 : -1}
               onClick={() => setActiveTab("git")}
               className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 shrink-0 text-xs gap-1.5 ${
                 activeTab === "git"
@@ -659,11 +674,11 @@ export function AuxiliaryDrawer({
                   : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.05]"
               }`}
             >
-              <GitBranch className="w-3.5 h-3.5" />
+              <GitBranch aria-hidden="true" className="w-3.5 h-3.5" />
               <span>Git</span>
               {gitEntries.length > 0 && (
-                <span className="px-1.5 py-px rounded-full bg-amber-400 text-zinc-950 text-[10px] font-mono font-medium">
-                  {gitEntries.length}
+                <span className="px-1.5 py-px rounded-full bg-amber-400 text-zinc-950 text-[10px] font-mono font-medium tabular-nums">
+                  {gitEntries.length}<span className="sr-only"> thay đổi</span>
                 </span>
               )}
             </Button>
@@ -677,13 +692,15 @@ export function AuxiliaryDrawer({
                 size="icon-md"
                 onClick={() => setShowTree((v) => !v)}
                 title="Toggle File Tree"
+                aria-label="Toggle File Tree"
+                aria-pressed={showTree}
                 className={cn(
                   TOOLBAR_BTN,
                   "transition-colors",
                   showTree && "border-white/[0.12] bg-agy-elevated text-zinc-100",
                 )}
               >
-                <FolderTree className="w-4.5 h-4.5 sm:w-3.5 sm:h-3.5" />
+                <FolderTree aria-hidden="true" className="w-4.5 h-4.5 sm:w-3.5 sm:h-3.5" />
               </Button>
             )}
             {!fullScreen && (
@@ -694,7 +711,7 @@ export function AuxiliaryDrawer({
                 aria-label="Open Workspace in new tab"
                 className={TOOLBAR_BTN}
               >
-                <ExternalLink className="w-4.5 h-4.5 sm:w-3.5 sm:h-3.5" />
+                <ExternalLink aria-hidden="true" className="w-4.5 h-4.5 sm:w-3.5 sm:h-3.5" />
               </Button>
             )}
             {!fullScreen && onClose && (
@@ -702,9 +719,10 @@ export function AuxiliaryDrawer({
                 size="icon-md"
                 onClick={onClose}
                 title="Close Workspace Drawer"
+                aria-label="Close Workspace Drawer"
                 className={TOOLBAR_BTN}
               >
-                <X className="w-4.5 h-4.5 sm:w-3.5 sm:h-3.5" />
+                <X aria-hidden="true" className="w-4.5 h-4.5 sm:w-3.5 sm:h-3.5" />
               </Button>
             )}
           </div>
@@ -712,7 +730,12 @@ export function AuxiliaryDrawer({
       </div>
 
       {/* Body: Editor */}
-      <div className={`flex-1 min-h-0 flex ${activeTab === "editor" ? "" : "hidden"}`}>
+      <div
+        role="tabpanel"
+        id={`${panelId}-editor-panel`}
+        aria-labelledby={`${panelId}-editor-tab`}
+        className={`flex-1 min-h-0 flex ${activeTab === "editor" ? "" : "hidden"}`}
+      >
         {showTree && (
           <div
             className={cn(
@@ -731,8 +754,9 @@ export function AuxiliaryDrawer({
           </div>
         )}
         <div className={`flex-1 min-w-0 min-h-0 ${showTree ? "hidden md:block" : "block"}`}>
-          <Suspense fallback={<DrawerPaneFallback label="Loading editor" />}>
+          <Suspense fallback={<DrawerPaneFallback label="Loading editor…" />}>
             <CodeWorkspace
+              visible={visible && activeTab === "editor"}
               workDir={workDir}
               renderSideBySide={
                 fullScreen ? drawerWidth >= 820 : drawerWidth >= 720 && !showTree
@@ -764,9 +788,14 @@ export function AuxiliaryDrawer({
       </div>
 
       {/* Body: Terminal (mounts on first open, then stays mounted with hidden so PTY survives tab switching) */}
-      <div className={`flex-1 min-h-0 ${activeTab === "terminal" ? "" : "hidden"}`}>
+      <div
+        role="tabpanel"
+        id={`${panelId}-terminal-panel`}
+        aria-labelledby={`${panelId}-terminal-tab`}
+        className={`flex-1 min-h-0 ${activeTab === "terminal" ? "" : "hidden"}`}
+      >
         {terminalMounted && (
-          <Suspense fallback={<DrawerPaneFallback label="Loading terminal" />}>
+          <Suspense fallback={<DrawerPaneFallback label="Loading terminal…" />}>
             <TerminalDrawer
               sessionId={sessionId}
               nodeId={nodeId}
@@ -779,10 +808,16 @@ export function AuxiliaryDrawer({
       </div>
 
       {/* Body: Subagents (mounts on first open, then stays mounted cleanly across tab switches) */}
-      <div className={`flex-1 min-h-0 flex flex-col ${activeTab === "subagents" ? "" : "hidden"}`}>
+      <div
+        role="tabpanel"
+        id={`${panelId}-subagents-panel`}
+        aria-labelledby={`${panelId}-subagents-tab`}
+        className={`flex-1 min-h-0 flex flex-col ${activeTab === "subagents" ? "" : "hidden"}`}
+      >
         {subagentsMounted && (
-          <Suspense fallback={<DrawerPaneFallback label="Loading subagents" />}>
+          <Suspense fallback={<DrawerPaneFallback label="Loading subagents…" />}>
             <SubagentsDrawer
+              visible={visible && activeTab === "subagents"}
               key={sessionId}
               parentSessionId={sessionId}
               subagents={subagents}
@@ -802,10 +837,13 @@ export function AuxiliaryDrawer({
 
       {/* Body: Git (working-tree changes + commit history merged) */}
       <div
+        role="tabpanel"
+        id={`${panelId}-git-panel`}
+        aria-labelledby={`${panelId}-git-tab`}
         className={`flex-1 min-h-0 flex flex-col ${activeTab === "git" ? "" : "hidden"}`}
       >
         {/* Working tree changes */}
-        <div className="shrink-0 max-h-[45%] overflow-y-auto p-3 space-y-2 border-b border-white/[0.06]">
+        <div className="shrink-0 max-h-[45%] overflow-y-auto overscroll-contain p-3 space-y-2 border-b border-white/[0.06]">
           <div className="flex items-center justify-between text-xs text-zinc-400">
             <span className="font-mono">
               {gitBranch ? `Branch: ${gitBranch}` : "Not a git repository"}
@@ -832,7 +870,12 @@ export function AuxiliaryDrawer({
                   className="gap-2 border border-white/[0.07] bg-agy-surface/80 font-mono text-left transition-colors hover:bg-agy-elevated"
                 >
                   <span className="truncate text-zinc-200">{entry.path}</span>
-                  <span className="px-1.5 py-0.5 rounded-full bg-amber-400 text-zinc-950 text-[10px] font-mono font-medium shrink-0">
+                  <span className={cn(
+                    "px-1.5 py-0.5 rounded-full text-[10px] font-mono font-medium shrink-0",
+                    entry.status.includes("D") ? "bg-rose-500 text-white"
+                      : /[?A]/.test(entry.status) ? "bg-emerald-400 text-zinc-950"
+                      : "bg-amber-400 text-zinc-950",
+                  )}>
                     {entry.status}
                   </span>
                 </Button>
@@ -844,7 +887,7 @@ export function AuxiliaryDrawer({
         {/* Commit history (graph) */}
         <div className="flex-1 min-h-0">
           {gitMounted && (
-            <Suspense fallback={<DrawerPaneFallback label="Loading git history" />}>
+            <Suspense fallback={<DrawerPaneFallback label="Loading git history…" />}>
               <GitGraphView sessionId={sessionId} workDir={workDir} refreshNonce={refreshNonce} />
             </Suspense>
           )}

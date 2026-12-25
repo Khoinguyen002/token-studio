@@ -16,7 +16,7 @@ import {
   Square,
   Zap,
 } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { applyEventToTurn } from "../hooks/useStudioSessions";
 import { api } from "../lib/api";
 import { cn } from "../lib/cn";
@@ -30,9 +30,11 @@ import {
 import type { OpenFileOptions } from "./chat/formatters";
 import { TurnItem } from "./chat/TurnItem";
 import type { NotifyFn } from "./ToastViewport";
+import { InlineConfirm } from "./ui/InlineConfirm";
 import { Button } from "./ui/Button";
 
 interface SubagentsDrawerProps {
+  visible?: boolean;
   parentSessionId: string;
   subagents: SubagentSummary[];
   selectedSubagentId?: string | null;
@@ -158,6 +160,7 @@ function statusLabel(status: SubagentSummary["status"]): string {
 }
 
 export function SubagentsDrawer({
+  visible = true,
   parentSessionId,
   subagents,
   selectedSubagentId = null,
@@ -508,6 +511,17 @@ export function SubagentsDrawer({
     return false;
   }, [selectedSummary, detail]);
 
+  const hintId = useId();
+  const agentName = selectedSummary?.role || selectedSummary?.title || effectiveId;
+  const [pending, setPending] = useState<{
+    action: "stop" | "archive" | "cut";
+    trigger: HTMLButtonElement;
+  } | null>(null);
+  useEffect(() => setPending(null), [effectiveId, visible, isSelectedActive, selectedSummary?.closed]);
+  useEffect(() => {
+    setPending((prev) => prev?.action === "cut" ? null : prev);
+  }, [pendingSendNow?.messageId, pendingSendNow?.phase]);
+
   const handleCopyId = () => {
     if (!effectiveId) return;
     void navigator.clipboard
@@ -618,7 +632,7 @@ export function SubagentsDrawer({
     return (
       <div className="h-full flex flex-col items-center justify-center p-6 text-center bg-agy-canvas">
         <div className="w-10 h-10 rounded-xl bg-amber-500/12 border border-amber-400/25 flex items-center justify-center mb-3">
-          <Bot className="w-5 h-5 text-amber-300" />
+          <Bot aria-hidden="true" className="w-5 h-5 text-amber-300" />
         </div>
         <p className="text-xs font-medium text-zinc-200">Chưa có Subagent nào trong phiên này</p>
         <p className="mt-1.5 text-[11px] text-zinc-500 max-w-xs leading-relaxed">
@@ -633,7 +647,7 @@ export function SubagentsDrawer({
     <div className="h-full min-h-0 flex flex-col bg-agy-canvas">
       {/* Top Subagent Selector Pills */}
       <div className="shrink-0 px-2.5 py-2 border-b border-white/[0.06] bg-agy-sidebar/75 flex items-center gap-1.5">
-        <div className="flex-1 min-w-0 flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+        <div className="flex-1 min-w-0 flex items-center gap-1.5 overflow-x-auto overscroll-x-contain no-scrollbar">
           {(showArchived || openSubagents.length === 0
             ? [...openSubagents, ...archivedSubagents]
             : openSubagents
@@ -642,6 +656,7 @@ export function SubagentsDrawer({
             return (
               <button
                 key={sub.id}
+                aria-pressed={active}
                 type="button"
                 onClick={() => {
                   setInternalSelectedId(sub.id);
@@ -659,6 +674,7 @@ export function SubagentsDrawer({
                 <span className={cn("w-1.5 h-1.5 rounded-full shrink-0", statusDotClass(sub.status))} />
                 <span className="text-[11px] font-medium truncate">
                   {sub.role || sub.title}
+                  <span className="sr-only"> {statusLabel(sub.closed ? "closed" : sub.status)}</span>
                 </span>
                 <span className="text-[10px] font-mono text-zinc-500 truncate max-w-[72px]">
                   {sub.model}
@@ -679,8 +695,8 @@ export function SubagentsDrawer({
                   : "bg-agy-surface/50 border-white/[0.07] text-zinc-500 hover:text-zinc-300 hover:border-white/[0.14]",
               )}
             >
-              <Archive className="w-3 h-3 shrink-0" />
-              <span>Lưu trữ ({archivedSubagents.length})</span>
+              <Archive aria-hidden="true" className="w-3 h-3 shrink-0" />
+              <span className="tabular-nums">Lưu trữ ({archivedSubagents.length})</span>
             </button>
           )}
         </div>
@@ -695,7 +711,7 @@ export function SubagentsDrawer({
           aria-label="Refresh subagents"
           className="text-zinc-400 hover:text-zinc-100 shrink-0"
         >
-          <RefreshCw className="w-3.5 h-3.5" />
+          <RefreshCw aria-hidden="true" className="w-3.5 h-3.5" />
         </Button>
       </div>
 
@@ -722,7 +738,7 @@ export function SubagentsDrawer({
                 <span className="w-1.5 h-1.5 rounded-full bg-current opacity-80" />
                 {statusLabel(selectedSummary.status)}
               </span>
-              <span className="px-1.5 py-px rounded-full bg-zinc-700 text-zinc-100 text-[10px] font-mono">
+              <span className="px-1.5 py-px rounded-full bg-zinc-700 text-zinc-100 text-[10px] font-mono font-medium">
                 {providerDisplayName(normalizeDisplayAdapter(selectedSummary.adapterId))} ·{" "}
                 {selectedSummary.model}
               </span>
@@ -739,29 +755,32 @@ export function SubagentsDrawer({
               variant="ghost"
               size="sm"
               onClick={handleCopyId}
+              aria-label={`Copy ID ${selectedSummary.id.slice(0, 8)} · ${agentName}`}
               title={`Copy Subagent ID: ${selectedSummary.id}`}
               className="gap-1 text-[10.5px] font-mono text-zinc-400 hover:text-zinc-100 px-2 py-1"
             >
               {copiedId ? (
-                <Check className="w-3 h-3 text-emerald-400" />
+                <Check aria-hidden="true" className="w-3 h-3 text-emerald-400" />
               ) : (
-                <Copy className="w-3 h-3" />
+                <Copy aria-hidden="true" className="w-3 h-3" />
               )}
               <span>{selectedSummary.id.slice(0, 8)}</span>
             </Button>
+            <span className="sr-only" aria-live="polite">{copiedId ? "Đã sao chép ID" : ""}</span>
             {isSelectedActive ? (
               <Button
                 variant="destructive"
                 size="sm"
                 disabled={stopping}
-                onClick={() => void handleStop()}
+                aria-label={`Stop ${agentName}`}
+                onClick={(e) => setPending({ action: "stop", trigger: e.currentTarget })}
                 title="Dừng subagent này"
                 className="gap-1 px-2 py-1 text-[11px]"
               >
                 {stopping ? (
-                  <Loader2 className="w-3 h-3 animate-spin" />
+                  <Loader2 aria-hidden="true" className="w-3 h-3 animate-spin" />
                 ) : (
-                  <Square className="w-3 h-3 fill-current" />
+                  <Square aria-hidden="true" className="w-3 h-3 fill-current" />
                 )}
                 <span>Stop</span>
               </Button>
@@ -772,14 +791,15 @@ export function SubagentsDrawer({
                   variant="secondary"
                   size="sm"
                   disabled={closing}
-                  onClick={() => void handleCloseSubagent()}
+                  aria-label={`Lưu trữ ${agentName}`}
+                  onClick={(e) => setPending({ action: "archive", trigger: e.currentTarget })}
                   title="Lưu trữ subagent (chỉ giữ lịch sử đọc)"
                   className="gap-1 px-2 py-1 text-[11px]"
                 >
                   {closing ? (
-                    <Loader2 className="w-3 h-3 animate-spin" />
+                    <Loader2 aria-hidden="true" className="w-3 h-3 animate-spin" />
                   ) : (
-                    <Archive className="w-3 h-3" />
+                    <Archive aria-hidden="true" className="w-3 h-3" />
                   )}
                   <span>Lưu trữ</span>
                 </Button>
@@ -787,6 +807,30 @@ export function SubagentsDrawer({
             )}
           </div>
         </div>
+      )}
+
+      {pending && selectedSummary && (
+        <InlineConfirm
+          key={pending.action}
+          className="mx-2.5 my-2 shrink-0"
+          danger
+          message={pending.action === "archive"
+            ? `Lưu trữ ${agentName}? Hội thoại sẽ chỉ còn quyền đọc.`
+            : pending.action === "cut"
+              ? `Cắt ngay ${agentName} mà không đợi tool hoàn tất?`
+              : `Dừng ${agentName}?`}
+          confirmLabel={{ stop: "Dừng", archive: "Lưu trữ", cut: "Cắt ngay" }[pending.action]}
+          onCancel={() => {
+            setPending(null);
+            pending.trigger.focus();
+          }}
+          onConfirm={() => {
+            setPending(null);
+            if (pending.action === "stop") void handleStop();
+            else if (pending.action === "archive") void handleCloseSubagent();
+            else void handleForceCut();
+          }}
+        />
       )}
 
       {/* Turns Body */}
@@ -801,8 +845,8 @@ export function SubagentsDrawer({
         >
           {loading && !detail ? (
             <div className="h-full flex items-center justify-center text-xs text-zinc-500 gap-2">
-              <Loader2 className="w-4 h-4 animate-spin text-amber-300" />
-              <span>Đang tải hội thoại subagent...</span>
+              <Loader2 aria-hidden="true" className="w-4 h-4 animate-spin text-amber-300" />
+              <span>Đang tải hội thoại subagent…</span>
             </div>
           ) : detail && detail.turns.length > 0 ? (
             detail.turns.map((turn, idx) => {
@@ -854,7 +898,7 @@ export function SubagentsDrawer({
             {isSelectedActive && (
               <div className="flex items-center justify-between gap-2 px-0.5 text-[10.5px]">
                 <span className="text-zinc-500">Subagent đang chạy — cách chèn:</span>
-                <div className="inline-flex items-center p-0.5 rounded-md bg-agy-canvas border border-white/[0.08]">
+                <div role="group" aria-label="Chế độ gửi" className="inline-flex items-center p-0.5 rounded-md bg-agy-canvas border border-white/[0.08]">
                   {(
                     [
                       { id: "graceful", label: "Đợi hết bước" },
@@ -864,6 +908,7 @@ export function SubagentsDrawer({
                   ).map((opt) => (
                     <button
                       key={opt.id}
+                      aria-pressed={sendMode === opt.id}
                       type="button"
                       onClick={() => setSendMode(opt.id)}
                       className={cn(
@@ -880,9 +925,9 @@ export function SubagentsDrawer({
               </div>
             )}
             {pendingSendNow && isSelectedActive && (
-              <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-amber-500/12 border border-amber-400/25 text-[11px] text-amber-200">
+              <div role="status" className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-amber-500/12 border border-amber-400/25 text-[11px] text-amber-200">
                 <div className="flex items-center gap-1.5 min-w-0">
-                  <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                  <Loader2 aria-hidden="true" className="w-3 h-3 animate-spin shrink-0" />
                   <span className="truncate">
                     {pendingSendNow.phase === "aborting"
                       ? "Đang dừng turn để chèn ngay…"
@@ -895,17 +940,21 @@ export function SubagentsDrawer({
                   variant="ghost"
                   size="sm"
                   disabled={forcingCut || pendingSendNow.phase === "aborting"}
-                  onClick={() => void handleForceCut()}
+                  aria-label={`Cắt ngay ${agentName}`}
+                  onClick={(e) => setPending({ action: "cut", trigger: e.currentTarget })}
                   title="Ngắt ngay lập tức (không đợi tool)"
                   className="px-2 py-0.5 text-[10.5px] font-medium text-amber-200 hover:text-rose-200 hover:bg-rose-500/15 gap-1 shrink-0"
                 >
-                  <Zap className="w-3 h-3" />
+                  <Zap aria-hidden="true" className="w-3 h-3" />
                   <span>Cắt ngay</span>
                 </Button>
               </div>
             )}
             <div className="flex items-end gap-1.5">
+              <span id={hintId} className="sr-only">Enter để gửi, Shift+Enter để xuống dòng.</span>
               <textarea
+                aria-label="Tin nhắn cho subagent"
+                aria-describedby={hintId}
                 rows={2}
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
@@ -917,10 +966,10 @@ export function SubagentsDrawer({
                 }}
                 placeholder={
                   isSelectedActive
-                    ? "Nhắn thêm / điều hướng subagent... (Enter để gửi)"
-                    : "Gửi chỉ thị tiếp theo cho subagent... (Enter để gửi)"
+                    ? "Nhắn thêm / điều hướng subagent… (Enter để gửi)"
+                    : "Gửi chỉ thị tiếp theo cho subagent… (Enter để gửi)"
                 }
-                className="flex-1 min-w-0 resize-none rounded-xl bg-agy-canvas border border-white/[0.1] px-2.5 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-200/40"
+                className="flex-1 min-w-0 resize-none rounded-xl bg-agy-canvas border border-white/[0.1] px-2.5 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-200/40"
               />
               <Button
                 variant="primary"
@@ -936,11 +985,11 @@ export function SubagentsDrawer({
                 className="shrink-0 rounded-xl"
               >
                 {sending ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <Loader2 aria-hidden="true" className="w-4 h-4 animate-spin" />
                 ) : isSelectedActive && sendMode === "force" ? (
-                  <Zap className="w-4 h-4" />
+                  <Zap aria-hidden="true" className="w-4 h-4" />
                 ) : (
-                  <ArrowUp className="w-4 h-4" />
+                  <ArrowUp aria-hidden="true" className="w-4 h-4" />
                 )}
               </Button>
             </div>

@@ -9,7 +9,7 @@ import {
   HardDrive,
   RefreshCw,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { Button } from "./ui/Button";
 
 interface FileExplorerProps {
@@ -21,11 +21,15 @@ interface FileExplorerProps {
   onCreateFile: (relPath: string) => Promise<void>;
 }
 
+const statusNames: Record<string, string> = {
+  M: "Modified", A: "Added", D: "Deleted", "?": "Untracked", R: "Renamed",
+  C: "Copied", U: "Unmerged", T: "Type changed", "!": "Ignored",
+};
+
 function statusBadgeColor(status: string): string {
-  if (status.includes("?")) return "text-emerald-400";
-  if (status.includes("A")) return "text-emerald-400";
-  if (status.includes("D")) return "text-rose-400";
-  return "text-amber-400";
+  if (status.includes("D")) return "bg-rose-500 text-white";
+  if (/[?A]/.test(status)) return "bg-emerald-400 text-zinc-950";
+  return "bg-amber-400 text-zinc-950";
 }
 
 export function FileExplorer({
@@ -37,6 +41,7 @@ export function FileExplorer({
   onCreateFile,
 }: FileExplorerProps) {
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set(["packages", "apps", "src"]));
+  const newFileRef = useRef<HTMLButtonElement>(null);
   const [creating, setCreating] = useState(false);
   const [newPath, setNewPath] = useState("");
 
@@ -81,6 +86,7 @@ export function FileExplorer({
             size="auto"
             fullWidth
             align="between"
+            aria-current={isActive ? "page" : undefined}
             aria-expanded={isDir ? isOpen : undefined}
             onClick={() => (isDir ? toggleDir(node.path) : onOpenFile(node.path))}
             style={{ paddingLeft: `${depth * 12 + 8}px` }}
@@ -94,29 +100,30 @@ export function FileExplorer({
               {isDir ? (
                 <>
                   {isOpen ? (
-                    <ChevronDown className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                    <ChevronDown aria-hidden="true" className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
                   ) : (
-                    <ChevronRight className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                    <ChevronRight aria-hidden="true" className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
                   )}
                   {isDrive ? (
-                    <HardDrive className="w-3.5 h-3.5 text-coastal-300 shrink-0" />
+                    <HardDrive aria-hidden="true" className="w-3.5 h-3.5 text-coastal-300 shrink-0" />
                   ) : isOpen ? (
-                    <FolderOpen className="w-3.5 h-3.5 text-amber-400/80 shrink-0" />
+                    <FolderOpen aria-hidden="true" className="w-3.5 h-3.5 text-amber-400/80 shrink-0" />
                   ) : (
-                    <Folder className="w-3.5 h-3.5 text-amber-400/70 shrink-0" />
+                    <Folder aria-hidden="true" className="w-3.5 h-3.5 text-amber-400/70 shrink-0" />
                   )}
                 </>
               ) : (
                 <>
                   <span className="w-3.5 shrink-0" />
-                  <FileCode2 className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                  <FileCode2 aria-hidden="true" className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
                 </>
               )}
               <span className="truncate font-mono text-[12px]">{node.name}</span>
             </span>
 
             {gitStatus && (
-              <span className={`text-[10px] font-mono font-semibold ml-2 ${statusBadgeColor(gitStatus)}`}>
+              <span role="img" aria-label={Array.from(new Set(gitStatus.trim())).map((s) => statusNames[s] ?? s).join(", ")}
+                className={`shrink-0 rounded-full px-1.5 py-px text-[10px] font-mono font-semibold ml-2 ${statusBadgeColor(gitStatus)}`}>
                 {gitStatus}
               </span>
             )}
@@ -140,11 +147,14 @@ export function FileExplorer({
             size="icon-sm"
             onClick={() => setCreating((v) => !v)}
             title="New File"
+            ref={newFileRef}
+            aria-label="New File"
+            aria-expanded={creating}
           >
-            <FilePlus className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+            <FilePlus aria-hidden="true" className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
           </Button>
-          <Button size="icon-sm" onClick={onRefresh} title="Refresh Tree">
-            <RefreshCw className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+          <Button size="icon-sm" onClick={onRefresh} title="Refresh Tree" aria-label="Refresh Tree">
+            <RefreshCw aria-hidden="true" className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
           </Button>
         </div>
       </div>
@@ -153,19 +163,27 @@ export function FileExplorer({
         <div className="p-2 border-b border-white/[0.06] bg-agy-surface/60">
           <input
             autoFocus
+            aria-label="Tên file mới"
+            spellCheck={false}
+            autoComplete="off"
             value={newPath}
             onChange={(e) => setNewPath(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Enter") void submitNewFile();
-              if (e.key === "Escape") setCreating(false);
+              if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                setCreating(false);
+                newFileRef.current?.focus();
+              }
             }}
             placeholder="src/example.ts"
-            className="w-full bg-agy-canvas border border-amber-400/50 rounded-md px-2 py-1.5 sm:py-1 text-xs font-mono text-zinc-100 focus:outline-none"
+            className="w-full bg-agy-canvas border border-amber-400/50 rounded-md px-2 py-1.5 sm:py-1 text-xs font-mono text-zinc-100 focus:outline-none focus:ring-2 focus:ring-agy-accent/40"
           />
         </div>
       )}
 
-      <div className="flex-1 overflow-y-auto p-1.5">
+      <div role="region" aria-label="Cây thư mục" className="flex-1 overflow-y-auto overscroll-contain p-1.5">
         {tree.length === 0 ? (
           <div className="text-xs text-zinc-500 px-2 py-4 text-center">
             Workspace empty

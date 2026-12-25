@@ -21,6 +21,7 @@ import { api } from "../lib/api";
 import { cn } from "../lib/cn";
 import { ModalShell } from "./ModalShell";
 import type { NotifyFn } from "./ToastViewport";
+import { InlineConfirm } from "./ui/InlineConfirm";
 import { Button } from "./ui/Button";
 
 interface TasksDrawerProps {
@@ -105,6 +106,15 @@ export function TasksDrawer({
   const [logLoading, setLogLoading] = useState(false);
   const [stdinValue, setStdinValue] = useState("");
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
+  const [pending, setPending] = useState<{
+    action: "kill" | "cancel";
+    id: string;
+    trigger: HTMLButtonElement;
+  } | null>(null);
+  useEffect(() => setPending(null), [open, sessionId, selectedTaskId]);
+  const canConfirm = pending && (pending.action === "kill"
+    ? tasks.some((task) => task.id === pending.id && task.status === "running")
+    : schedules.some((job) => job.id === pending.id && job.status === "active"));
   const nextOffsetRef = useRef<number>(0);
   const logPreRef = useRef<HTMLPreElement | null>(null);
   const stickBottomRef = useRef(true);
@@ -291,11 +301,11 @@ export function TasksDrawer({
       {/* Header */}
       <div className="shrink-0 px-4 py-3 border-b border-white/[0.08] flex items-center justify-between gap-3">
         <div className="flex items-center gap-2.5 min-w-0">
-          <Activity className="w-4 h-4 text-amber-400 shrink-0" />
+          <Activity aria-hidden="true" className="w-4 h-4 text-amber-400 shrink-0" />
           <h2 className="text-sm font-semibold text-zinc-100 truncate">
             Background Tasks &amp; Schedules
           </h2>
-          <span className="px-2 py-0.5 rounded-full bg-zinc-700 text-zinc-100 text-[11px] font-mono whitespace-nowrap shrink-0">
+          <span className="px-2 py-0.5 rounded-full bg-zinc-700 text-zinc-100 text-[11px] font-mono font-medium tabular-nums whitespace-nowrap shrink-0">
             {runningCount} running · {activeSchedCount} scheduled
           </span>
         </div>
@@ -308,9 +318,10 @@ export function TasksDrawer({
               if (selectedTaskId) void loadInitialLog(selectedTaskId);
             }}
             title="Refresh"
+            aria-label="Refresh"
             className="gap-1.5 text-xs text-zinc-300"
           >
-            <RefreshCw className="w-3.5 h-3.5" />
+            <RefreshCw aria-hidden="true" className="w-3.5 h-3.5" />
             <span className="hidden sm:inline">Refresh</span>
           </Button>
           <Button
@@ -320,7 +331,7 @@ export function TasksDrawer({
             aria-label="Close"
             className="text-zinc-400 hover:text-zinc-100"
           >
-            <X className="w-4 h-4" />
+            <X aria-hidden="true" className="w-4 h-4" />
           </Button>
         </div>
       </div>
@@ -329,7 +340,7 @@ export function TasksDrawer({
       {wakeupPaused && (
         <div className="shrink-0 px-4 py-2.5 bg-amber-500/10 border-b border-amber-400/25 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-xs text-amber-200 min-w-0">
-            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+            <AlertTriangle aria-hidden="true" className="w-4 h-4 text-amber-400 shrink-0" />
             <span className="truncate">
               {wakeupPaused.reason} ({wakeupPaused.pendingCount} pending event
               {wakeupPaused.pendingCount === 1 ? "" : "s"})
@@ -349,10 +360,37 @@ export function TasksDrawer({
             disabled={busyActionId === "resume-wakeup"}
             className="gap-1.5 px-2.5 py-1 rounded-lg bg-amber-400/20 hover:bg-amber-400/30 border border-amber-400/40 text-amber-100 text-xs font-medium"
           >
-            <Play className="w-3 h-3" />
+            <Play aria-hidden="true" className="w-3 h-3" />
             Resume auto-wakeup
           </Button>
         </div>
+      )}
+
+      {pending && canConfirm && (
+        <InlineConfirm
+          key={`${pending.action}:${pending.id}`}
+          className="mx-3 my-2 shrink-0"
+          danger
+          message={pending.action === "kill" ? `Kill task ${pending.id}?` : `Cancel schedule ${pending.id}?`}
+          confirmLabel={pending.action === "kill" ? "Kill task" : "Cancel schedule"}
+          onCancel={() => {
+            setPending(null);
+            pending.trigger.focus();
+          }}
+          onConfirm={async () => {
+            const { action, id } = pending;
+            setPending(null);
+            setBusyActionId(`${action}:${id}`);
+            try {
+              if (action === "kill") await onKillTask(id);
+              else await onCancelSchedule(id);
+            } catch (err) {
+              onToast(err instanceof Error ? err.message : `Failed to ${action} ${id}`, "error");
+            } finally {
+              setBusyActionId(null);
+            }
+          }}
+        />
       )}
 
       {/* Body: Left lists + Right live log */}
@@ -360,27 +398,27 @@ export function TasksDrawer({
         {/* Lists column */}
         <div
           className={cn(
-            "shrink-0 border-b md:border-b-0 md:border-r border-white/[0.08] overflow-y-auto p-3 space-y-4 md:w-[44%] md:flex-none",
+            "shrink-0 border-b md:border-b-0 md:border-r border-white/[0.08] overflow-y-auto overscroll-contain p-3 space-y-4 md:w-[44%] md:flex-none",
             selectedTask ? "hidden md:block" : "flex-1 min-h-0 block",
           )}
         >
           {/* Tasks Section */}
           <section className="space-y-2">
             <div className="flex items-center justify-between px-1">
-              <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+              <h3 className="text-[11px] font-semibold uppercase tracking-wider tabular-nums text-zinc-400">
                 Tasks ({tasks.length})
-              </span>
+              </h3>
             </div>
             {tasks.length === 0 ? (
               <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-4 text-center text-xs text-zinc-500">
                 No background tasks in this session yet.
               </div>
             ) : (
-              <div className="space-y-1.5">
+              <ul className="space-y-1.5">
                 {tasks.map((t) => {
                   const isSelected = t.id === selectedTaskId;
                   return (
-                    <div
+                    <li
                       key={t.id}
                       className={cn(
                         "rounded-xl border p-2.5 transition-colors space-y-1.5",
@@ -389,26 +427,46 @@ export function TasksDrawer({
                           : "bg-agy-canvas/70 border-white/[0.07] hover:bg-white/[0.04]",
                       )}
                     >
-                      <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-start gap-2">
                         <button
                           type="button"
+                          aria-pressed={isSelected}
                           onClick={() => selectTask(t.id)}
-                          className="flex-1 flex items-center gap-1.5 min-w-0 text-left cursor-pointer"
+                          className="flex-1 min-w-0 text-left space-y-1 cursor-pointer"
                         >
-                          <span
-                            className={cn(
-                              "inline-flex items-center gap-1.5 text-[10px] font-mono font-medium px-1.5 py-px rounded-full uppercase",
-                              taskStatusMeta(t.status).cls,
-                            )}
-                          >
-                            <span className="w-1.5 h-1.5 rounded-full bg-current opacity-80" />
-                            {t.status}
+                          <span className="flex items-center gap-1.5 min-w-0">
+                            <span
+                              className={cn(
+                                "inline-flex items-center gap-1.5 text-[10px] font-mono font-medium px-1.5 py-px rounded-full uppercase",
+                                taskStatusMeta(t.status).cls,
+                              )}
+                            >
+                              <span className="w-1.5 h-1.5 rounded-full bg-current opacity-80" />
+                              {t.status}
+                            </span>
+                            <span className="px-1.5 py-px rounded-full bg-zinc-700 text-zinc-100 text-[10px] font-mono font-medium">
+                              {t.tty ? "PTY" : t.kind === "daemon" ? "Daemon" : "Cmd"}
+                            </span>
+                            <span className="text-[11px] font-mono text-zinc-500 truncate">
+                              {t.id}
+                            </span>
                           </span>
-                          <span className="px-1.5 py-px rounded-full bg-zinc-700 text-zinc-100 text-[10px] font-mono">
-                            {t.tty ? "PTY" : t.kind === "daemon" ? "Daemon" : "Cmd"}
+                          <span className="block text-xs font-medium text-zinc-100 truncate">
+                            {t.summary}
                           </span>
-                          <span className="text-[11px] font-mono text-zinc-500 truncate">
-                            {t.id}
+                          <span className="block text-[11px] font-mono text-zinc-400 truncate">
+                            $ {t.command}
+                          </span>
+                          <span className="flex flex-wrap items-center gap-2 text-[10.5px] font-mono tabular-nums text-zinc-500">
+                            {t.pid ? <span>PID {t.pid}</span> : null}
+                            {t.exitCode !== undefined && t.exitCode !== null ? (
+                              <span>exit {t.exitCode}</span>
+                            ) : null}
+                            <span>{formatDurationMs(t.startedAt, t.finishedAt)}</span>
+                            <span>{formatBytes(t.logBytes)}</span>
+                            {t.patternMatched ? (
+                              <span className="text-emerald-300">pattern matched</span>
+                            ) : null}
                           </span>
                         </button>
                         {t.status === "running" && (
@@ -416,70 +474,38 @@ export function TasksDrawer({
                             variant="bare"
                             size="auto"
                             disabled={busyActionId === `kill:${t.id}`}
-                            onClick={() => {
-                              setBusyActionId(`kill:${t.id}`);
-                              void onKillTask(t.id)
-                                .catch((err) =>
-                                  onToast(
-                                    err instanceof Error ? err.message : "Failed to kill task",
-                                    "error",
-                                  ),
-                                )
-                                .finally(() => setBusyActionId(null));
-                            }}
+                            aria-label={`Kill task ${t.summary} (${t.id})`}
+                            onClick={(e) => setPending({ action: "kill", id: t.id, trigger: e.currentTarget })}
                             className="shrink-0 px-2 py-0.5 rounded-md bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/30 text-rose-200 text-[11px] gap-1"
                             title="Kill task"
                           >
-                            <Square className="w-2.5 h-2.5" />
+                            <Square aria-hidden="true" className="w-2.5 h-2.5" />
                             Kill
                           </Button>
                         )}
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => selectTask(t.id)}
-                        className="w-full text-left space-y-1 cursor-pointer"
-                      >
-                        <div className="text-xs font-medium text-zinc-100 truncate">
-                          {t.summary}
-                        </div>
-                        <div className="text-[11px] font-mono text-zinc-400 truncate">
-                          $ {t.command}
-                        </div>
-                        <div className="flex flex-wrap items-center gap-2 text-[10.5px] font-mono text-zinc-500">
-                          {t.pid ? <span>PID {t.pid}</span> : null}
-                          {t.exitCode !== undefined && t.exitCode !== null ? (
-                            <span>exit {t.exitCode}</span>
-                          ) : null}
-                          <span>{formatDurationMs(t.startedAt, t.finishedAt)}</span>
-                          <span>{formatBytes(t.logBytes)}</span>
-                          {t.patternMatched ? (
-                            <span className="text-emerald-300">pattern matched</span>
-                          ) : null}
-                        </div>
-                      </button>
-                    </div>
+                    </li>
                   );
                 })}
-              </div>
+              </ul>
             )}
           </section>
 
           {/* Schedules Section */}
           <section className="space-y-2">
             <div className="flex items-center justify-between px-1">
-              <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+              <h3 className="text-[11px] font-semibold uppercase tracking-wider tabular-nums text-zinc-400">
                 Schedules ({schedules.length})
-              </span>
+              </h3>
             </div>
             {schedules.length === 0 ? (
               <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-3 text-center text-xs text-zinc-500">
                 No timers or cron jobs in this session.
               </div>
             ) : (
-              <div className="space-y-1.5">
+              <ul className="space-y-1.5">
                 {schedules.map((j) => (
-                  <div
+                  <li
                     key={j.id}
                     className="rounded-xl border border-white/[0.07] bg-agy-canvas/70 p-2.5 space-y-1.5"
                   >
@@ -494,8 +520,8 @@ export function TasksDrawer({
                           <span className="w-1.5 h-1.5 rounded-full bg-current opacity-80" />
                           {j.status}
                         </span>
-                        <span className="inline-flex items-center gap-1 px-1.5 py-px rounded-full bg-zinc-700 text-zinc-100 text-[10px] font-mono">
-                          <Clock className="w-2.5 h-2.5" />
+                        <span className="inline-flex items-center gap-1 px-1.5 py-px rounded-full bg-zinc-700 text-zinc-100 text-[10px] font-mono font-medium">
+                          <Clock aria-hidden="true" className="w-2.5 h-2.5" />
                           {j.kind}
                         </span>
                         <span className="text-[11px] font-mono text-zinc-500 truncate">
@@ -507,27 +533,18 @@ export function TasksDrawer({
                           variant="bare"
                           size="auto"
                           disabled={busyActionId === `cancel:${j.id}`}
-                          onClick={() => {
-                            setBusyActionId(`cancel:${j.id}`);
-                            void onCancelSchedule(j.id)
-                              .catch((err) =>
-                                onToast(
-                                  err instanceof Error ? err.message : "Failed to cancel schedule",
-                                  "error",
-                                ),
-                              )
-                              .finally(() => setBusyActionId(null));
-                          }}
+                          aria-label={`Cancel schedule ${j.id}`}
+                          onClick={(e) => setPending({ action: "cancel", id: j.id, trigger: e.currentTarget })}
                           className="px-2 py-0.5 rounded-md bg-white/[0.06] hover:bg-rose-500/20 border border-white/[0.08] hover:border-rose-400/30 text-zinc-300 hover:text-rose-200 text-[11px] gap-1"
                           title="Cancel schedule"
                         >
-                          <Trash2 className="w-2.5 h-2.5" />
+                          <Trash2 aria-hidden="true" className="w-2.5 h-2.5" />
                           Cancel
                         </Button>
                       )}
                     </div>
                     <div className="text-xs text-zinc-200 line-clamp-2">{j.prompt}</div>
-                    <div className="flex flex-wrap items-center gap-2 text-[10.5px] font-mono text-zinc-500">
+                    <div className="flex flex-wrap items-center gap-2 text-[10.5px] font-mono tabular-nums text-zinc-500">
                       {j.cronExpr ? <span>cron: {j.cronExpr}</span> : null}
                       {j.fireAt ? (
                         <span>next: {new Date(j.fireAt).toLocaleTimeString()}</span>
@@ -540,9 +557,9 @@ export function TasksDrawer({
                         <span>cancelOn: {j.cancelOn}</span>
                       ) : null}
                     </div>
-                  </div>
+                  </li>
                 ))}
-              </div>
+              </ul>
             )}
           </section>
         </div>
@@ -556,7 +573,7 @@ export function TasksDrawer({
         >
           {!selectedTask ? (
             <div className="flex-1 flex flex-col items-center justify-center text-zinc-500 text-xs gap-2 p-6">
-              <Terminal className="w-6 h-6 text-zinc-600" />
+              <Terminal aria-hidden="true" className="w-6 h-6 text-zinc-500" />
               <span>Select a task to inspect its live output and send stdin.</span>
             </div>
           ) : (
@@ -570,7 +587,7 @@ export function TasksDrawer({
                     aria-label="Back to task list"
                     className="md:hidden text-zinc-400 hover:text-zinc-100 shrink-0 -ml-1"
                   >
-                    <ChevronLeft className="w-4 h-4" />
+                    <ChevronLeft aria-hidden="true" className="w-4 h-4" />
                   </Button>
                   <div className="min-w-0">
                     <div className="text-xs font-medium text-zinc-100 truncate">
@@ -581,22 +598,25 @@ export function TasksDrawer({
                     </div>
                   </div>
                 </div>
-                <span className="text-[11px] font-mono text-zinc-400 shrink-0">
+                <span className="text-[11px] font-mono tabular-nums text-zinc-400 shrink-0">
                   {formatBytes(selectedTask.logBytes)}
                 </span>
               </div>
 
               <pre
                 ref={logPreRef}
+                tabIndex={0}
+                role="region"
+                aria-label={`Output ${selectedTask.summary} (${selectedTask.id})`}
                 onScroll={(e) => {
                   const el = e.currentTarget;
                   stickBottomRef.current =
                     el.scrollHeight - el.scrollTop - el.clientHeight < 48;
                 }}
-                className="flex-1 min-h-0 overflow-auto p-3.5 text-[12px] leading-relaxed font-mono text-zinc-200 whitespace-pre-wrap break-words"
+                className="flex-1 min-h-0 overflow-auto overscroll-contain p-3.5 text-[12px] leading-relaxed font-mono text-zinc-200 whitespace-pre-wrap break-words"
               >
                 {logLoading && !logText
-                  ? "Loading output..."
+                  ? "Loading output…"
                   : logText || "(no output yet)"}
               </pre>
 
@@ -610,10 +630,13 @@ export function TasksDrawer({
                   className="shrink-0 p-2.5 border-t border-white/[0.08] bg-agy-surface/60 flex items-center gap-2"
                 >
                   <input
+                    aria-label={`Stdin ${selectedTask.summary}`}
+                    spellCheck={false}
+                    autoComplete="off"
                     value={stdinValue}
                     onChange={(e) => setStdinValue(e.target.value)}
-                    placeholder="Send stdin to running task (Enter adds newline)..."
-                    className="flex-1 min-w-0 rounded-lg bg-agy-canvas border border-white/[0.1] px-2.5 py-1.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
+                    placeholder="Send stdin to running task (Enter adds newline)…"
+                    className="flex-1 min-w-0 rounded-lg bg-agy-canvas border border-white/[0.1] px-2.5 py-1.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50"
                   />
                   <Button
                     type="submit"
@@ -622,7 +645,7 @@ export function TasksDrawer({
                     disabled={!stdinValue || busyActionId === `input:${selectedTask.id}`}
                     className="gap-1 text-xs shrink-0"
                   >
-                    <CornerDownLeft className="w-3 h-3" />
+                    <CornerDownLeft aria-hidden="true" className="w-3 h-3" />
                     Send
                   </Button>
                   <Button
@@ -632,6 +655,7 @@ export function TasksDrawer({
                     disabled={busyActionId === `input:${selectedTask.id}`}
                     onClick={() => void handleSend("\x03", false)}
                     title="Send Ctrl-C (SIGINT)"
+                    aria-label={`Send Ctrl-C (SIGINT) to ${selectedTask.summary} (${selectedTask.id})`}
                     className="px-2.5 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/30 text-rose-200 text-xs font-mono shrink-0"
                   >
                     Ctrl-C

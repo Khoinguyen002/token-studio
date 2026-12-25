@@ -3,6 +3,7 @@ import { Terminal as XTerm } from "@xterm/xterm";
 import { ClipboardPaste, RotateCw, Terminal as TerminalIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { buildWsUrl } from "../lib/api";
+import { InlineConfirm } from "./ui/InlineConfirm";
 import { Button } from "./ui/Button";
 
 interface TerminalDrawerProps {
@@ -69,7 +70,7 @@ export function TerminalDrawer({
     if (!el) return;
 
     const term = new XTerm({
-      cursorBlink: true,
+      cursorBlink: !window.matchMedia("(prefers-reduced-motion: reduce)").matches,
       fontSize: 12,
       fontFamily: '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
       theme: {
@@ -200,45 +201,74 @@ export function TerminalDrawer({
     };
   }, [workspaceRoot, directNodeKey, directDirKey, sessionNonce]);
 
-  const handleToolbarPaste = () => {
-    void navigator.clipboard
-      ?.readText()
-      .then((text) => {
-        if (text && termRef.current) {
-          termRef.current.paste(text);
-          termRef.current.focus();
-        }
-      })
-      .catch(() => {});
+  const [restartTrigger, setRestartTrigger] = useState<HTMLButtonElement | null>(null);
+  const [pasteError, setPasteError] = useState(false);
+  useEffect(() => {
+    setRestartTrigger(null);
+    setPasteError(false);
+  }, [visible, workspaceRoot, directNodeKey, directDirKey, sessionNonce]);
+
+  const handleToolbarPaste = async () => {
+    const term = termRef.current;
+    setPasteError(false);
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text && term === termRef.current) term?.paste(text);
+    } catch {
+      if (term === termRef.current) setPasteError(true);
+    } finally {
+      if (term === termRef.current) term?.focus();
+    }
   };
 
   return (
     <div className="h-full flex flex-col bg-agy-sidebar">
       <div className="h-11 sm:h-9 px-3 border-b border-white/[0.06] flex items-center justify-between shrink-0 select-none">
         <div className="flex items-center gap-2 text-xs text-zinc-300 min-w-0" title={workspaceRoot}>
-          <TerminalIcon className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+          <TerminalIcon aria-hidden="true" className="w-3.5 h-3.5 text-amber-400 shrink-0" />
           <span className="font-medium truncate">{title || "Terminal"}</span>
           <span
             className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-              connected ? "bg-emerald-400" : "bg-zinc-600"
+              connected ? "bg-emerald-400" : "bg-rose-500"
             }`}
           />
+          <span role="status" className="sr-only">{connected ? "Đã kết nối" : "Chưa kết nối"}</span>
         </div>
         <div className="flex items-center gap-1 shrink-0">
           <Button
             size="icon-sm"
             onClick={handleToolbarPaste}
             title="Paste from clipboard"
+            aria-label="Paste from clipboard"
             className="shrink-0"
           >
-            <ClipboardPaste className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+            <ClipboardPaste aria-hidden="true" className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
           </Button>
-          <Button size="icon-sm" onClick={() => setSessionNonce((n) => n + 1)} title="Restart Shell" className="shrink-0">
-            <RotateCw className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+          <Button size="icon-sm" onClick={(e) => setRestartTrigger(e.currentTarget)} aria-label="Restart Shell" title="Restart Shell" className="shrink-0">
+            <RotateCw aria-hidden="true" className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
           </Button>
         </div>
       </div>
-      <div ref={containerRef} className="flex-1 min-h-0 p-2 overflow-hidden" />
+      {pasteError && (
+        <div role="status" className="px-3 py-1 text-xs text-rose-300">Không đọc được clipboard. Thử dán bằng bàn phím.</div>
+      )}
+      {restartTrigger && (
+        <InlineConfirm
+          className="mx-2.5 my-2 shrink-0"
+          danger
+          message="Khởi động lại shell và dừng phiên terminal hiện tại?"
+          confirmLabel="Khởi động lại"
+          onCancel={() => {
+            setRestartTrigger(null);
+            restartTrigger.focus();
+          }}
+          onConfirm={() => {
+            setRestartTrigger(null);
+            setSessionNonce((n) => n + 1);
+          }}
+        />
+      )}
+      <div ref={containerRef} role="region" aria-label={title || "Terminal"} className="flex-1 min-h-0 p-2 overflow-hidden overscroll-contain" />
     </div>
   );
 }

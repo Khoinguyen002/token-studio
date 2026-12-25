@@ -1,5 +1,6 @@
 import { ExternalLink, FileSpreadsheet, FileWarning, Loader2, Search, X } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
+import { handleTabListKeyDown } from "../../ui/InlineConfirm";
 import { cn } from "../../../lib/cn";
 import {
   indexToColLetters,
@@ -19,6 +20,7 @@ export default function SpreadsheetPreview({
   name: string;
   mimeType?: string;
 }) {
+  const viewId = useId();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [workbook, setWorkbook] = useState<ParsedWorkbook | null>(null);
@@ -90,18 +92,18 @@ export default function SpreadsheetPreview({
 
   if (loading) {
     return (
-      <div className="w-full h-full flex flex-col items-center justify-center gap-2 bg-agy-code text-xs text-zinc-400">
-        <Loader2 className="w-5 h-5 animate-spin text-agy-accent" />
-        <span>Đang đọc dữ liệu bảng tính...</span>
+      <div role="status" aria-busy="true" className="w-full h-full flex flex-col items-center justify-center gap-2 bg-agy-code text-xs text-zinc-400">
+        <Loader2 aria-hidden="true" className="w-5 h-5 animate-spin text-agy-accent" />
+        <span>Đang đọc dữ liệu bảng tính…</span>
       </div>
     );
   }
 
   if (error) {
     return (
-      <div className="w-full h-full flex items-center justify-center bg-agy-code p-4">
+      <div role="alert" className="w-full h-full flex items-center justify-center bg-agy-code p-4">
         <div className="max-w-md w-full rounded-xl border border-rose-400/25 bg-rose-500/10 p-5 text-center space-y-2.5 text-xs">
-          <FileWarning className="w-7 h-7 text-rose-300 mx-auto" />
+          <FileWarning aria-hidden="true" className="w-7 h-7 text-rose-300 mx-auto" />
           <p className="font-medium text-rose-200">Không xem được file bảng tính này</p>
           <p className="text-rose-200/80 break-words">{error}</p>
           <div className="flex items-center justify-center gap-3 pt-1">
@@ -120,7 +122,7 @@ export default function SpreadsheetPreview({
               rel="noopener noreferrer"
               className="inline-flex items-center gap-1 text-coastal-300 hover:text-coastal-200 underline underline-offset-2"
             >
-              <ExternalLink className="w-3 h-3" />
+              <ExternalLink aria-hidden="true" className="w-3 h-3" />
               Mở tab mới
             </a>
           </div>
@@ -132,7 +134,7 @@ export default function SpreadsheetPreview({
   if (!activeSheet) {
     return (
       <div className="w-full h-full flex flex-col items-center justify-center gap-2 bg-agy-code text-xs text-zinc-400">
-        <FileSpreadsheet className="w-6 h-6 text-zinc-500" />
+        <FileSpreadsheet aria-hidden="true" className="w-6 h-6 text-zinc-500" />
         <span>Workbook không có sheet nào.</span>
       </div>
     );
@@ -143,13 +145,23 @@ export default function SpreadsheetPreview({
   return (
     <div className="flex flex-col w-full h-full min-h-0 bg-agy-canvas text-zinc-200">
       <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b border-white/[0.08] bg-agy-sidebar shrink-0">
-        <div className="flex items-center gap-1 overflow-x-auto min-w-0 max-w-full">
+        <div
+          role="tablist"
+          aria-label="Trang tính"
+          onKeyDown={handleTabListKeyDown}
+          className="flex items-center gap-1 overflow-x-auto overscroll-x-contain min-w-0 max-w-full"
+        >
           {sheets.map((sheet, idx) => {
             const active = idx === safeIdx;
             return (
               <button
                 key={`${sheet.name}-${idx}`}
                 type="button"
+                role="tab"
+                id={`${viewId}-sheet-${idx}`}
+                aria-selected={active}
+                aria-controls={`${viewId}-panel`}
+                tabIndex={active ? 0 : -1}
                 onClick={() => setActiveSheetIdx(idx)}
                 className={cn(
                   "px-2.5 py-1 rounded-md text-[11.5px] font-medium whitespace-nowrap border transition-colors",
@@ -164,15 +176,24 @@ export default function SpreadsheetPreview({
           })}
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2">
           <div className="relative flex items-center">
-            <Search className="w-3 h-3 text-zinc-500 absolute left-2 pointer-events-none" />
+            <Search aria-hidden="true" className="w-3 h-3 text-zinc-500 absolute left-2 pointer-events-none" />
+            <label className="sr-only" htmlFor={viewId}>Tìm kiếm trong sheet</label>
             <input
+              id={viewId}
+              spellCheck={false}
+              autoComplete="off"
+              onKeyDown={(e) => {
+                if (e.key !== "Escape" || !searchQuery) return;
+                e.preventDefault();
+                e.stopPropagation();
+                setSearchQuery("");
+              }}
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Tìm ô..."
-              aria-label="Tìm kiếm trong sheet"
+              placeholder="Tìm ô…"
               className="h-7 w-36 sm:w-44 rounded-md bg-agy-canvas border border-white/[0.1] pl-6 pr-6 text-[11.5px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40"
             />
             {searchQuery && (
@@ -180,17 +201,15 @@ export default function SpreadsheetPreview({
                 type="button"
                 onClick={() => setSearchQuery("")}
                 aria-label="Xoá tìm kiếm"
-                className="absolute right-1.5 text-zinc-500 hover:text-zinc-200"
+                className="absolute right-0 p-1.5 text-zinc-500 hover:text-zinc-200"
               >
-                <X className="w-3 h-3" />
+                <X aria-hidden="true" className="w-3 h-3" />
               </button>
             )}
           </div>
-          {trimmedQuery && (
-            <span className="text-[10.5px] font-mono text-amber-200/90 shrink-0">
-              {matchCount} ô khớp
-            </span>
-          )}
+          <span aria-live="polite" className="text-[10.5px] font-mono tabular-nums text-amber-200/90 shrink-0">
+            {trimmedQuery ? `${matchCount} ô khớp` : ""}
+          </span>
           <span className="text-[11px] font-mono text-zinc-500 shrink-0 tabular-nums">
             {activeSheet.totalRows} dòng · {activeSheet.totalCols} cột
           </span>
@@ -203,63 +222,71 @@ export default function SpreadsheetPreview({
         </div>
       )}
 
-      {activeSheet.rows.length === 0 || colCount === 0 ? (
-        <div className="flex-1 flex items-center justify-center bg-agy-code text-xs text-zinc-500">
-          Sheet trống (không có dữ liệu).
-        </div>
-      ) : (
-        <div className="flex-1 min-h-0 overflow-auto bg-agy-code">
-          <table className="border-separate border-spacing-0 text-xs text-zinc-200 min-w-full">
-            <thead>
-              <tr>
-                <th className="sticky top-0 left-0 z-30 w-11 min-w-11 bg-agy-sidebar border-r border-b border-white/[0.1] px-2 py-1 text-center font-mono text-[10.5px] text-zinc-500 select-none">
-                  #
-                </th>
-                {Array.from({ length: colCount }, (_, colIdx) => (
-                  <th
-                    key={colIdx}
-                    className="sticky top-0 z-20 bg-agy-sidebar border-r border-b border-white/[0.1] px-2.5 py-1 text-center font-mono text-[10.5px] font-medium text-zinc-400 select-none whitespace-nowrap"
-                  >
-                    {indexToColLetters(colIdx)}
+      <div
+        role="tabpanel"
+        id={`${viewId}-panel`}
+        aria-labelledby={`${viewId}-sheet-${safeIdx}`}
+        className="flex flex-col flex-1 min-h-0"
+      >
+        {activeSheet.rows.length === 0 || colCount === 0 ? (
+          <div className="flex-1 flex items-center justify-center bg-agy-code text-xs text-zinc-500">
+            Sheet trống (không có dữ liệu).
+          </div>
+        ) : (
+          <div role="region" aria-label={activeSheet.name} tabIndex={0} className="flex-1 min-h-0 overflow-auto overscroll-contain bg-agy-code">
+            <table aria-label={`${name} · ${activeSheet.name}`} className="border-separate border-spacing-0 text-xs text-zinc-200 min-w-full">
+              <thead>
+                <tr>
+                  <th scope="col" className="sticky top-0 left-0 z-30 w-11 min-w-11 bg-agy-sidebar border-r border-b border-white/[0.1] px-2 py-1 text-center font-mono text-[10.5px] text-zinc-500 select-none">
+                    #
                   </th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {activeSheet.rows.map((row, rIdx) => (
-                <tr key={rIdx} className="hover:bg-white/[0.025]">
-                  <th className="sticky left-0 z-10 bg-agy-sidebar border-r border-b border-white/[0.08] px-2 py-1 text-center font-mono text-[10.5px] font-normal text-zinc-500 select-none">
-                    {rIdx + 1}
-                  </th>
-                  {row.map((cell, cIdx) => {
-                    if (cell.skipped) return null;
-                    const isMatch =
-                      Boolean(trimmedQuery) &&
-                      cell.value.toLowerCase().includes(trimmedQuery);
-                    return (
-                      <td
-                        key={cIdx}
-                        rowSpan={cell.rowSpan}
-                        colSpan={cell.colSpan}
-                        className={cn(
-                          "border-r border-b border-white/[0.08] px-2.5 py-1 align-top text-[12px] leading-snug whitespace-pre-wrap break-words max-w-[340px]",
-                          isMatch
-                            ? "bg-amber-500/20 text-amber-100"
-                            : cell.value.startsWith("=")
-                              ? "text-coastal-300 font-mono text-[11px]"
-                              : "text-zinc-200",
-                        )}
-                      >
-                        {cell.value}
-                      </td>
-                    );
-                  })}
+                  {Array.from({ length: colCount }, (_, colIdx) => (
+                    <th
+                      scope="col"
+                      key={colIdx}
+                      className="sticky top-0 z-20 bg-agy-sidebar border-r border-b border-white/[0.1] px-2.5 py-1 text-center font-mono text-[10.5px] font-medium text-zinc-400 select-none whitespace-nowrap"
+                    >
+                      {indexToColLetters(colIdx)}
+                    </th>
+                  ))}
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
+              </thead>
+              <tbody>
+                {activeSheet.rows.map((row, rIdx) => (
+                  <tr key={rIdx} className="hover:bg-white/[0.025]">
+                    <th scope="row" className="sticky left-0 z-10 bg-agy-sidebar border-r border-b border-white/[0.08] px-2 py-1 text-center font-mono text-[10.5px] font-normal text-zinc-500 select-none">
+                      {rIdx + 1}
+                    </th>
+                    {row.map((cell, cIdx) => {
+                      if (cell.skipped) return null;
+                      const isMatch =
+                        Boolean(trimmedQuery) &&
+                        cell.value.toLowerCase().includes(trimmedQuery);
+                      return (
+                        <td
+                          key={cIdx}
+                          rowSpan={cell.rowSpan}
+                          colSpan={cell.colSpan}
+                          className={cn(
+                            "border-r border-b border-white/[0.08] px-2.5 py-1 align-top tabular-nums text-[12px] leading-snug whitespace-pre-wrap break-words max-w-[340px]",
+                            isMatch
+                              ? "bg-amber-500/20 text-amber-100 font-semibold underline underline-offset-2"
+                              : cell.value.startsWith("=")
+                                ? "text-coastal-300 font-mono text-[11px]"
+                                : "text-zinc-200",
+                          )}
+                        >
+                          {cell.value}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
     </div>
   );
 }

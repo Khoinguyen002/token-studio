@@ -118,7 +118,7 @@ export default function DocxPreview({
       `}</style>
 
       <div className="flex items-center justify-between gap-2 px-3 py-1.5 border-b border-white/[0.08] bg-agy-sidebar shrink-0">
-        <span className="text-[11px] font-mono text-zinc-400">Word Document (.docx)</span>
+        <span className="text-[11px] font-mono text-zinc-400 truncate" title={name}>{name}</span>
         <div className="flex items-center gap-1">
           <Button
             size="icon-2xs"
@@ -128,7 +128,7 @@ export default function DocxPreview({
             aria-label="Thu nhỏ"
             title="Thu nhỏ"
           >
-            <ZoomOut className="w-3.5 h-3.5" />
+            <ZoomOut aria-hidden="true" className="w-3.5 h-3.5" />
           </Button>
           <Button
             size="auto"
@@ -136,7 +136,8 @@ export default function DocxPreview({
             disabled={loading}
             onClick={() => setZoomMultiplier(1)}
             title="Vừa chiều rộng"
-            className="h-6 px-2 text-[11px] font-mono"
+            aria-label={`Vừa chiều rộng (${Math.round(zoomMultiplier * 100)}%)`}
+            className="h-6 px-2 text-[11px] font-mono tabular-nums"
           >
             {Math.round(zoomMultiplier * 100)}%
           </Button>
@@ -148,22 +149,22 @@ export default function DocxPreview({
             aria-label="Phóng to"
             title="Phóng to"
           >
-            <ZoomIn className="w-3.5 h-3.5" />
+            <ZoomIn aria-hidden="true" className="w-3.5 h-3.5" />
           </Button>
         </div>
       </div>
 
-      <div ref={scrollRef} className="flex-1 min-h-0 overflow-auto bg-agy-code relative">
+      <div ref={scrollRef} role="region" aria-label={name} tabIndex={0} className="flex-1 min-h-0 overflow-auto overscroll-contain bg-agy-code relative">
         {loading && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-xs text-zinc-400 z-10 bg-agy-code">
-            <Loader2 className="w-5 h-5 animate-spin text-agy-accent" />
-            <span>Đang dựng tài liệu Word...</span>
+          <div role="status" aria-busy="true" className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-xs text-zinc-400 z-10 bg-agy-code">
+            <Loader2 aria-hidden="true" className="w-5 h-5 animate-spin text-agy-accent" />
+            <span>Đang dựng tài liệu Word…</span>
           </div>
         )}
         {error ? (
-          <div className="h-full flex items-center justify-center p-4">
+          <div role="alert" className="h-full flex items-center justify-center p-4">
             <div className="max-w-md w-full rounded-xl border border-rose-400/25 bg-rose-500/10 p-5 text-center space-y-2.5 text-xs">
-              <FileWarning className="w-7 h-7 text-rose-300 mx-auto" />
+              <FileWarning aria-hidden="true" className="w-7 h-7 text-rose-300 mx-auto" />
               <p className="font-medium text-rose-200">Không xem được file Word này</p>
               <p className="text-rose-200/80 break-words">{error}</p>
               <div className="flex items-center justify-center gap-3 pt-1">
@@ -182,7 +183,7 @@ export default function DocxPreview({
                   rel="noopener noreferrer"
                   className="inline-flex items-center gap-1 text-coastal-300 hover:text-coastal-200 underline underline-offset-2"
                 >
-                  <ExternalLink className="w-3 h-3" />
+                  <ExternalLink aria-hidden="true" className="w-3 h-3" />
                   Mở tab mới
                 </a>
               </div>
