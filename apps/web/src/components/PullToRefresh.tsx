@@ -101,9 +101,9 @@ export function PullToRefresh({
         0.28 * progress
       ).toFixed(3)})`;
       icon.style.transform = `rotate(${Math.round(next * SPIN_PER_PX)}deg)`;
-      icon.style.color = armed ? "#cabca5" : "#a1a1aa";
+      icon.style.color = armed ? "var(--color-agy-accent)" : "#a1a1aa";
       chip.style.borderColor = armed ? "rgba(202,188,165,0.6)" : "rgba(255,255,255,0.12)";
-      chip.style.background = armed ? "rgba(32,33,40,0.98)" : "rgba(32,33,40,0.9)";
+      chip.style.background = armed ? "color-mix(in srgb, var(--color-agy-elevated) 98%, transparent)" : "color-mix(in srgb, var(--color-agy-elevated) 90%, transparent)";
     };
 
     /** Back to hidden. Runs on every non-committed gesture end. */
@@ -116,7 +116,7 @@ export function PullToRefresh({
       icon.style.transform = "";
       icon.style.color = "#a1a1aa";
       chip.style.borderColor = "rgba(255,255,255,0.12)";
-      chip.style.background = "rgba(32,33,40,0.9)";
+      chip.style.background = "color-mix(in srgb, var(--color-agy-elevated) 90%, transparent)";
       settleTimer = window.setTimeout(() => {
         chip.style.transition = "";
         settleTimer = null;
@@ -265,15 +265,19 @@ export function PullToRefresh({
   }, [scrollRef, headerRef]);
 
   return (
-    <div
-      ref={chipRef}
-      aria-hidden="true"
-      className="pointer-events-none fixed left-1/2 top-[calc(env(safe-area-inset-top,0px)+64px)] z-20 flex h-9 w-9 items-center justify-center rounded-full border border-white/[0.12] bg-agy-elevated opacity-0 shadow-[0_10px_28px_rgba(0,0,0,0.55)]"
-    >
-      <RefreshCw
-        ref={iconRef}
-        className={refreshing ? "h-4 w-4 animate-spin text-agy-accent" : "h-4 w-4 text-zinc-400"}
-      />
-    </div>
+    <>
+      <span role="status" className="sr-only">{refreshing ? "Đang tải lại…" : ""}</span>
+      <div
+        ref={chipRef}
+        aria-hidden="true"
+        className="pointer-events-none fixed left-1/2 top-[calc(env(safe-area-inset-top,0px)+64px)] z-20 flex h-9 w-9 items-center justify-center rounded-full border border-white/[0.12] bg-agy-elevated opacity-0 shadow-[0_10px_28px_rgba(0,0,0,0.55)]"
+      >
+        <RefreshCw
+          aria-hidden="true"
+          ref={iconRef}
+          className={refreshing ? "h-4 w-4 animate-spin text-agy-accent" : "h-4 w-4 text-zinc-400"}
+        />
+      </div>
+    </>
   );
 }

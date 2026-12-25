@@ -65,9 +65,22 @@ export function TabRail({
   useEffect(() => {
     const el = railRef.current;
     if (!el) return;
+    // React delegates wheel passively. Cancel native vertical scrolling only while the rail moves.
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
+      const delta = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaMode === 2 ? e.deltaY * el.clientWidth : e.deltaY;
+      const max = el.scrollWidth - el.clientWidth;
+      if (max <= 0 || (delta < 0 ? el.scrollLeft <= 0 : el.scrollLeft >= max)) return;
+      e.preventDefault();
+      el.scrollLeft += delta;
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
     const ro = new ResizeObserver(syncEdges);
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => {
+      el.removeEventListener("wheel", onWheel);
+      ro.disconnect();
+    };
   }, [syncEdges]);
 
   useEffect(() => {
@@ -76,9 +89,13 @@ export function TabRail({
     const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     const behavior: ScrollBehavior = !centeredRef.current || reduced ? "auto" : "smooth";
     centeredRef.current = true;
-    rail
-      .querySelector<HTMLElement>('[aria-selected="true"]')
-      ?.scrollIntoView({ behavior, inline: "center", block: "nearest" });
+    const activeTab = rail.querySelector<HTMLElement>('[aria-selected="true"]');
+    if (activeTab) {
+      rail.scrollTo({
+        left: Math.max(0, activeTab.offsetLeft - (rail.clientWidth - activeTab.clientWidth) / 2),
+        behavior,
+      });
+    }
     syncEdges();
   }, [centerKey, syncEdges]);
 
@@ -115,13 +132,6 @@ export function TabRail({
         role={role}
         aria-label={ariaLabel}
         onScroll={syncEdges}
-        onWheel={(e) => {
-          // Wheel dọc -> cuộn ngang; trackpad ngang thì để native.
-          const el = e.currentTarget;
-          if (el.scrollWidth <= el.clientWidth) return;
-          if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
-          el.scrollLeft += e.deltaY;
-        }}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={endDrag}
@@ -136,7 +146,8 @@ export function TabRail({
         }}
         className={cn(
           "flex items-center flex-nowrap overflow-x-auto touch-pan-x overscroll-x-contain",
-          "cursor-grab select-none active:cursor-grabbing",
+          "select-none",
+          (edges.left || edges.right) && "cursor-grab active:cursor-grabbing",
           "[scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
           indicator !== "none" && TAB_INDICATOR_CONTAINER_CLASS,
           className,
@@ -152,18 +163,22 @@ export function TabRail({
         )}
         {children}
       </div>
-      {showEdgeFade && edges.left && (
+      {showEdgeFade && (
         <div
+          aria-hidden="true"
           className={cn(
-            "pointer-events-none absolute inset-y-0 left-0 z-10 w-8 bg-gradient-to-r to-transparent",
+            "pointer-events-none absolute inset-y-0 left-0 z-10 w-8 bg-gradient-to-r to-transparent transition-opacity duration-200",
+            edges.left ? "opacity-100" : "opacity-0",
             fadeFrom,
           )}
         />
       )}
-      {showEdgeFade && edges.right && (
+      {showEdgeFade && (
         <div
+          aria-hidden="true"
           className={cn(
-            "pointer-events-none absolute inset-y-0 right-0 z-10 w-8 bg-gradient-to-l to-transparent",
+            "pointer-events-none absolute inset-y-0 right-0 z-10 w-8 bg-gradient-to-l to-transparent transition-opacity duration-200",
+            edges.right ? "opacity-100" : "opacity-0",
             fadeFrom,
           )}
         />

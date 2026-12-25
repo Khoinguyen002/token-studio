@@ -42,7 +42,7 @@ export const TOOLBAR_BTN =
 
 const BASE =
   "inline-flex items-center rounded-full font-medium whitespace-nowrap select-none " +
-  "outline-none transition-colors duration-150 " +
+  "outline-none transition-[color,background-color,border-color,box-shadow,filter,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] " +
   "focus-visible:ring-2 focus-visible:ring-agy-accent/40 " +
   "disabled:opacity-45 disabled:pointer-events-none";
 
@@ -117,6 +117,7 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
         ALIGN[align],
         VARIANTS[variant],
         SIZES[size],
+        size !== "auto" && "active:scale-[0.97]",
         fullWidth && "w-full",
         className,
       )}

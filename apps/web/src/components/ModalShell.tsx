@@ -1,5 +1,5 @@
-import { AnimatePresence, animate, motion, useMotionValue, useTransform } from "motion/react";
-import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { AnimatePresence, animate, motion, useMotionValue, useReducedMotion, useTransform } from "motion/react";
+import { useEffect, useId, useInsertionEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { guardClickAfterDismiss } from "../lib/click-guard";
 
@@ -37,6 +37,7 @@ interface ModalShellProps {
  * drag so it can start anywhere on the sheet without stealing inner scrolling.
  */
 const EASE_IOS: [number, number, number, number] = [0.32, 0.72, 0, 1];
+const EASE_OUT: [number, number, number, number] = [0.23, 1, 0.32, 1];
 const SHEET_SECONDS = 0.5;
 /** Release past this offset (px) dismisses the sheet. */
 const DRAG_DISMISS_PX = 80;
@@ -102,6 +103,7 @@ export function ModalShell({
     return () => mq.removeEventListener("change", onChange);
   }, []);
 
+  const reducedMotion = useReducedMotion();
   const instanceId = useId();
   const panelRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef(onClose);
@@ -109,12 +111,34 @@ export function ModalShell({
     closeRef.current = onClose;
   });
 
+  // Capture the opener before React runs child autoFocus in the layout phase.
+  const openerRef = useRef<HTMLElement | null>(null);
+  useInsertionEffect(() => {
+    if (!open) return;
+    openerRef.current = document.activeElement as HTMLElement | null;
+    return () => {
+      openerRef.current = null;
+    };
+  }, [open]);
+
   // Register in the stacking order while open; isTopModal() is read live by
   // the key/gesture handlers so a freshly opened child always wins.
   useEffect(() => {
     if (!open) return;
     if (!openModalStack.includes(instanceId)) openModalStack.push(instanceId);
+    const prevActive = openerRef.current;
+    const frame = requestAnimationFrame(() => {
+      const panel = panelRef.current;
+      if (!panel || !isTopModal() || panel.contains(document.activeElement)) return;
+      const target = panel.querySelector<HTMLElement>("[data-autofocus]") ?? panel;
+      target.focus({ preventScroll: true });
+    });
     return () => {
+      cancelAnimationFrame(frame);
+      // StrictMode replays passive effects while the same opener is still registered.
+      if (!openerRef.current && isTopModal() && prevActive?.isConnected) {
+        prevActive.focus({ preventScroll: true });
+      }
       for (let i = openModalStack.length - 1; i >= 0; i -= 1) {
         if (openModalStack[i] === instanceId) openModalStack.splice(i, 1);
       }
@@ -125,9 +149,32 @@ export function ModalShell({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || !isTopModal()) return;
-      e.preventDefault();
-      onClose();
+      if (!isTopModal()) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+        return;
+      }
+      const panel = panelRef.current;
+      if (e.key !== "Tab" || e.defaultPrevented || !panel) return;
+      const focusables = Array.from(panel.querySelectorAll<HTMLElement>(
+        'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      )).filter((el) => {
+        if (el.tabIndex < 0 || el.matches(":disabled") || el.closest("[inert]")) return false;
+        const style = getComputedStyle(el);
+        return style.visibility === "visible" && el.getClientRects().length > 0 &&
+          (el.offsetParent !== null || style.position === "fixed");
+      });
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+      if (!first || !last) {
+        e.preventDefault();
+        panel.focus({ preventScroll: true });
+      } else if (!panel.contains(active) || active === panel || active === (e.shiftKey ? first : last)) {
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -144,27 +191,38 @@ export function ModalShell({
 
   const panelMotion = mobile
     ? {
-        // Enter is driven imperatively below (see the slide-up effect) so no
-        // `animate` target can fight the finger while the sheet is dragged.
-        exit: { y: "100%" },
-        transition: { duration: SHEET_SECONDS, ease: EASE_IOS },
+        // Imperative enter leaves the sheet free to track the finger.
+        exit: reducedMotion
+          ? { opacity: 0, transition: { duration: 0.01 } }
+          : { y: "100%", transition: { duration: 0.32, ease: EASE_IOS } },
       }
-    : {
-        initial: { opacity: 0, scale: 0.96, y: 8 },
-        animate: { opacity: 1, scale: 1, y: 0 },
-        exit: { opacity: 0, scale: 0.96, y: 8 },
-        transition: { duration: 0.2, ease: "easeOut" as const },
-      };
+    : reducedMotion
+      ? {
+          initial: { opacity: 0 },
+          animate: { opacity: 1 },
+          exit: { opacity: 0 },
+          transition: { duration: 0.01 },
+        }
+      : {
+          initial: { opacity: 0, scale: 0.96, y: 8 },
+          animate: { opacity: 1, scale: 1, y: 0 },
+          exit: { opacity: 0, scale: 0.96, y: 8, transition: { duration: 0.15, ease: EASE_OUT } },
+          transition: { duration: 0.2, ease: EASE_OUT },
+        };
 
   // Sheet rises from below on open (mobile). Kept out of the `animate` prop so
   // nothing re-applies `y: 0` mid-drag; exit still uses AnimatePresence.
   useLayoutEffect(() => {
     if (!open || isDesktop) return;
     y.stop();
+    if (reducedMotion) {
+      y.set(0);
+      return;
+    }
     y.set(panelRef.current?.offsetHeight || window.innerHeight);
     const controls = animate(y, 0, { duration: SHEET_SECONDS, ease: EASE_IOS });
     return () => controls.stop();
-  }, [open, isDesktop, y]);
+  }, [open, isDesktop, y, reducedMotion]);
 
   // Swipe-down-to-close from anywhere on the sheet (mobile only).
   useEffect(() => {
@@ -263,13 +321,15 @@ export function ModalShell({
       if (offset > DRAG_DISMISS_PX || flick) {
         closeRef.current();
       } else if (offset > 0) {
-        animate(y, 0, { type: "spring", stiffness: 400, damping: 40, velocity });
+        if (reducedMotion) y.set(0);
+        else animate(y, 0, { type: "spring", stiffness: 400, damping: 40, velocity });
       }
     };
 
     const onTouchCancel = () => {
       if (mode === "drag" && y.get() > 0) {
-        animate(y, 0, { type: "spring", stiffness: 400, damping: 40 });
+        if (reducedMotion) y.set(0);
+        else animate(y, 0, { type: "spring", stiffness: 400, damping: 40 });
       }
       mode = "idle";
     };
@@ -286,7 +346,7 @@ export function ModalShell({
       panel.removeEventListener("touchcancel", onTouchCancel, { capture: true });
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- handlers read live refs/module state
-  }, [open, isDesktop, y, instanceId]);
+  }, [open, isDesktop, y, instanceId, reducedMotion]);
 
   return createPortal(
     <AnimatePresence>
@@ -295,8 +355,8 @@ export function ModalShell({
           key="modal-backdrop"
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          transition={{ duration: mobile ? SHEET_SECONDS : 0.2 }}
+          exit={{ opacity: 0, transition: { duration: reducedMotion ? 0.01 : mobile ? 0.32 : 0.15 } }}
+          transition={{ duration: reducedMotion ? 0.01 : mobile ? SHEET_SECONDS : 0.2 }}
           className={`app-viewport-fixed ${zIndexClass} flex items-end justify-center p-0 sm:items-center ${
             sheet ? `${HEADER_SPARE} sm:p-4` : "sm:p-8"
           }`}
@@ -314,12 +374,13 @@ export function ModalShell({
           <motion.div
             ref={panelRef}
             role="dialog"
+            tabIndex={-1}
             aria-modal="true"
             aria-label={ariaLabel}
             style={{ y }}
             {...panelMotion}
             className={[
-              "relative",
+              "relative outline-none overscroll-contain",
               sheet
                 ? `w-full rounded-t-2xl sm:rounded-2xl pb-[env(safe-area-inset-bottom,0px)] sm:pb-0 ${
                     full ? "h-full" : "max-h-full"

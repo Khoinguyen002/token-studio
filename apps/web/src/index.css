@@ -88,6 +88,7 @@
 /* Mobile-first type scale: 1rem = 14.5px on phones, 16px from md up. */
 html {
   font-size: 14.5px;
+  -webkit-tap-highlight-color: transparent;
 }
 
 @media (min-width: 768px) {
@@ -176,6 +177,23 @@ a:focus-visible,
   outline-offset: 1px;
 }
 
+::selection {
+  background: rgba(202, 188, 165, 0.28);
+  color: #f4f4f6;
+}
+
+@layer base {
+  :where(input, textarea, select, [role="tab"], [role="separator"], [tabindex]):focus-visible {
+    outline: 1.5px solid rgba(202, 188, 165, 0.45);
+    outline-offset: 1px;
+  }
+
+  :where(*) {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(255, 255, 255, 0.14) transparent;
+  }
+}
+
 /* Subtle AGY-style scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
@@ -196,6 +214,17 @@ a:focus-visible,
   from {
     opacity: 0;
     transform: translate3d(16px, -4px, 0) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes agy-toast-in-mobile {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.97);
   }
   to {
     opacity: 1;
@@ -238,6 +267,12 @@ a:focus-visible,
   animation: agy-toast-in 240ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
+@media (max-width: 767px) {
+  .agy-toast-in {
+    animation-name: agy-toast-in-mobile;
+  }
+}
+
 .agy-toast-progress {
   transform-origin: left center;
   animation: agy-toast-progress linear forwards;
@@ -257,7 +292,7 @@ a:focus-visible,
 }
 
 .agy-toast-out {
-  animation: agy-toast-out 170ms ease-in forwards;
+  animation: agy-toast-out 150ms cubic-bezier(0.23, 1, 0.32, 1) forwards;
 }
 
 .agy-pop-in {
@@ -286,7 +321,6 @@ a:focus-visible,
   background-clip: text;
   -webkit-background-clip: text;
   -webkit-text-fill-color: transparent;
-  will-change: background-position;
   animation: agy-shimmer 2.6s linear infinite;
 }
 
@@ -303,7 +337,6 @@ a:focus-visible,
   background-clip: text;
   -webkit-background-clip: text;
   -webkit-text-fill-color: transparent;
-  will-change: background-position;
   animation: agy-shimmer 2.6s linear infinite;
 }
 
@@ -364,10 +397,18 @@ a:focus-visible,
     scroll-behavior: auto !important;
   }
 
-  .agy-shimmer-text,
+  .agy-shimmer-text {
+    animation: none !important;
+    background: none;
+    color: #a1a1aa;
+    -webkit-text-fill-color: currentColor;
+  }
+
   .agy-shimmer-amber {
-    animation-duration: 2.6s !important;
-    animation-iteration-count: infinite !important;
+    animation: none !important;
+    background: none;
+    color: var(--color-amber-300);
+    -webkit-text-fill-color: currentColor;
   }
 
   .turn-enter {

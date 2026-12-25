@@ -32,25 +32,25 @@ const VARIANT_STYLES: Record<
 > = {
   info: {
     icon: Info,
-    badgeCls: "bg-white/[0.06] border-white/[0.11] text-zinc-200",
+    badgeCls: "bg-zinc-700 text-zinc-100",
     glowCls: "from-white/[0.045]",
     barCls: "bg-zinc-400/55",
   },
   success: {
     icon: Check,
-    badgeCls: "bg-emerald-500/[0.12] border-emerald-400/20 text-emerald-300",
+    badgeCls: "bg-emerald-400 text-zinc-950",
     glowCls: "from-emerald-400/[0.07]",
     barCls: "bg-emerald-400/65",
   },
   warning: {
     icon: AlertTriangle,
-    badgeCls: "bg-amber-300/[0.10] border-amber-200/20 text-amber-200",
+    badgeCls: "bg-amber-400 text-zinc-950",
     glowCls: "from-amber-300/[0.065]",
     barCls: "bg-amber-300/65",
   },
   error: {
     icon: AlertCircle,
-    badgeCls: "bg-rose-500/[0.13] border-rose-400/25 text-rose-300",
+    badgeCls: "bg-rose-500 text-white",
     glowCls: "from-rose-500/[0.08]",
     barCls: "bg-rose-400/75",
   },
@@ -79,7 +79,8 @@ function ToastCard({
   const remainingRef = useRef(durationMs);
   const startedAtRef = useRef<number | null>(null);
   const timerRef = useRef<number | null>(null);
-  const hoveredRef = useRef(false);
+  const pauseReasonsRef = useRef(new Set<string>());
+  const [paused, setPaused] = useState(false);
   const onDismissRef = useRef(onDismiss);
   onDismissRef.current = onDismiss;
 
@@ -111,7 +112,7 @@ function ToastCard({
 
   const scheduleTimer = useCallback(() => {
     clearTimer();
-    if (toast.closing || hoveredRef.current || dragRef.current.active) return;
+    if (toast.closing || pauseReasonsRef.current.size > 0) return;
     const wait = Math.max(0, remainingRef.current);
     startedAtRef.current = Date.now();
     timerRef.current = window.setTimeout(() => {
@@ -132,16 +133,24 @@ function ToastCard({
     };
   }, [toast.closing, scheduleTimer, clearTimer, pauseTimer]);
 
-  const handleMouseEnter = () => {
-    hoveredRef.current = true;
-    pauseTimer();
-  };
+  const setPauseReason = useCallback((reason: string, active: boolean) => {
+    const reasons = pauseReasonsRef.current;
+    const wasPaused = reasons.size > 0;
+    if (active) reasons.add(reason);
+    else reasons.delete(reason);
+    const nextPaused = reasons.size > 0;
+    if (wasPaused === nextPaused) return;
+    setPaused(nextPaused);
+    if (nextPaused) pauseTimer();
+    else scheduleTimer();
+  }, [pauseTimer, scheduleTimer]);
 
-  const handleMouseLeave = () => {
-    if (dragRef.current.active) return; // captured drag keeps the timer paused
-    hoveredRef.current = false;
-    scheduleTimer();
-  };
+  useEffect(() => {
+    const onVisibilityChange = () => setPauseReason("hidden", document.hidden);
+    onVisibilityChange();
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, [setPauseReason]);
 
   // Swipe in ANY direction (left/right/up/down) to dismiss; the card sticks 1:1
   // to the cursor/touch while dragging. touch-action:none keeps vertical drags
@@ -158,8 +167,7 @@ function ToastCard({
       startedAt: Date.now(),
     };
     e.currentTarget.setPointerCapture(e.pointerId);
-    hoveredRef.current = true;
-    pauseTimer();
+    setPauseReason("drag", true);
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -185,17 +193,17 @@ function ToastCard({
       onDismissRef.current(toast.id);
     } else {
       setDrag({ x: 0, y: 0 });
-      hoveredRef.current = false;
-      scheduleTimer();
     }
+    setPauseReason("drag", false);
+    if (e.pointerType !== "mouse") setPauseReason("hover", false);
   };
 
   const handlePointerCancel = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!dragRef.current.active || e.pointerId !== dragRef.current.pointerId) return;
     dragRef.current.active = false;
     setDrag({ x: 0, y: 0 });
-    hoveredRef.current = false;
-    scheduleTimer();
+    setPauseReason("drag", false);
+    if (e.pointerType !== "mouse") setPauseReason("hover", false);
   };
 
   const dragging = drag.x !== 0 || drag.y !== 0;
@@ -203,8 +211,12 @@ function ToastCard({
 
   return (
     <div
-      onMouseEnter={handleMouseEnter}
-      onMouseLeave={handleMouseLeave}
+      onMouseEnter={() => setPauseReason("hover", true)}
+      onMouseLeave={() => setPauseReason("hover", false)}
+      onFocus={() => setPauseReason("focus", true)}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setPauseReason("focus", false);
+      }}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
@@ -215,7 +227,7 @@ function ToastCard({
           touchAction: "none",
           transform: dragging ? `translate(${drag.x}px, ${drag.y}px)` : undefined,
           opacity: dragging ? Math.max(0.25, 1 - dragDist / 240) : undefined,
-          transition: dragging ? "none" : "transform 200ms ease-out, opacity 200ms ease-out",
+          transition: dragging ? "none" : "transform 220ms cubic-bezier(0.23, 1, 0.32, 1), opacity 180ms ease-out",
         } as React.CSSProperties
       }
     >
@@ -232,7 +244,7 @@ function ToastCard({
               } as React.CSSProperties)
             : undefined
         }
-        className={`group relative overflow-hidden rounded-[24px] bg-agy-surface md:rounded-2xl md:bg-agy-surface/95 md:backdrop-blur-xl border border-white/[0.095] ring-1 ring-inset ring-white/[0.04] shadow-[0_20px_50px_-12px_rgba(0,0,0,0.82),0_4px_16px_rgba(0,0,0,0.45)] ${
+        className={`group relative overflow-hidden rounded-[24px] bg-agy-surface md:rounded-2xl md:bg-agy-surface/95 md:backdrop-blur-xl border border-white/[0.10] shadow-[0_4px_16px_rgba(0,0,0,0.45)] ${
           dragging ? "select-none cursor-grabbing" : "cursor-grab"
         } ${toast.closing ? "agy-toast-out" : "agy-toast-in"}`}
       >
@@ -244,9 +256,9 @@ function ToastCard({
 
       <div className="relative flex items-center gap-2 pl-3 pr-1.5 py-1.5 md:gap-3 md:px-3.5 md:py-3">
         <span
-          className={`size-6 rounded-full md:size-7 md:rounded-lg border flex items-center justify-center shrink-0 ${cfg.badgeCls}`}
+          className={`size-6 md:size-7 rounded-full flex items-center justify-center shrink-0 ${cfg.badgeCls}`}
         >
-          <Icon className="w-3.5 h-3.5 stroke-[2.2]" />
+          <Icon aria-hidden="true" className="w-3.5 h-3.5 stroke-[2.2]" />
         </span>
 
         <div className="min-w-0 md:flex-1 text-[13px] text-zinc-100 leading-[1.45] [overflow-wrap:anywhere] whitespace-pre-wrap">
@@ -256,10 +268,10 @@ function ToastCard({
         <Button
           size="icon-sm"
           onClick={() => onDismiss(toast.id)}
-          aria-label="Dismiss notification"
-          className="shrink-0 text-zinc-500 opacity-70 hover:text-zinc-100 group-hover:opacity-100"
+          aria-label="Đóng thông báo"
+          className="shrink-0 text-zinc-500 opacity-70 hover:text-zinc-100 group-hover:opacity-100 focus-visible:opacity-100"
         >
-          <X className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+          <X aria-hidden="true" className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
         </Button>
       </div>
 
@@ -268,7 +280,7 @@ function ToastCard({
         <div className="hidden md:block h-[2px] w-full bg-white/[0.03]">
           <div
             style={{ animationDuration: `${durationMs}ms` }}
-            className={`h-full w-full agy-toast-progress group-hover:[animation-play-state:paused] ${cfg.barCls}`}
+            className={`h-full w-full agy-toast-progress ${paused ? "[animation-play-state:paused]" : ""} ${cfg.barCls}`}
           />
         </div>
       )}
@@ -334,8 +346,6 @@ export function ToastViewport({ toasts, onDismiss }: ToastViewportProps) {
     <div className="app-viewport-fixed z-[90] pointer-events-none flex items-end justify-center px-4 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] md:items-start md:justify-end md:pt-[calc(1rem+env(safe-area-inset-top,0px))]">
       <div
         ref={containerRef}
-        aria-live="polite"
-        aria-atomic="false"
         onMouseEnter={mobile ? undefined : () => setExpanded(true)}
         onMouseLeave={() => setExpanded(false)}
         style={{
@@ -373,6 +383,8 @@ export function ToastViewport({ toasts, onDismiss }: ToastViewportProps) {
             <div
               key={toast.id}
               ref={isFront ? frontRef : undefined}
+              inert={collapsed && !isFront}
+              aria-hidden={(collapsed && !isFront) || undefined}
               style={wrapperStyle}
               onClick={() => {
                 if (collapsed && isFront) setExpanded(true);

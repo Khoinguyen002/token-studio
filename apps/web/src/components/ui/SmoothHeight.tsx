@@ -615,7 +615,7 @@ export function SmoothCollapse({
 
   return (
     <SmoothHeightCoordContext.Provider value={coord}>
-      <div ref={outerRef} className={className}>
+      <div ref={outerRef} inert={!open} aria-hidden={!open || undefined} className={className}>
         <div ref={innerRef} className="flow-root">
           {children}
         </div>
@@ -668,9 +668,11 @@ export function FadeExit({
   return (
     <div className={exiting ? "relative h-0" : undefined}>
       <div
+        inert={exiting}
         aria-hidden={exiting || undefined}
+        style={{ transitionDuration: `${durationMs}ms` }}
         className={cn(
-          "transition-opacity duration-150 ease-out",
+          "transition-opacity ease-out",
           exiting
             ? "absolute inset-x-0 top-0 pointer-events-none opacity-0"
             : "opacity-100",

@@ -305,7 +305,7 @@ export function SlidingTabIndicator({
           : { x, y, width, height, opacity }
       }
       className={cn(
-        "pointer-events-none absolute left-0 will-change-transform",
+        "pointer-events-none absolute left-0",
         mode === "underline" ? "bottom-0 z-20" : "top-0 z-0",
         className ?? defaultVisualClass,
       )}
