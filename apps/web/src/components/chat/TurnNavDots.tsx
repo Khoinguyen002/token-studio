@@ -22,7 +22,7 @@ export const TurnNavDots = memo(function TurnNavDots({
 
   const [activeId, setActiveId] = useState<string | null>(null);
   const [hovered, setHovered] = useState<{ turn: StoredTurn; top: number } | null>(null);
-  const railRef = useRef<HTMLDivElement | null>(null);
+  const railRef = useRef<HTMLElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
 
   const syncActiveFromScroll = useCallback(() => {
@@ -106,7 +106,8 @@ export const TurnNavDots = memo(function TurnNavDots({
         clientHeight: container.clientHeight,
       });
       onBeforeJump?.(turn, { landsAtBottom });
-      el.scrollIntoView({ behavior: "smooth", block: "start" });
+      const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      el.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "start" });
     },
     [scrollRef, onBeforeJump],
   );
@@ -116,7 +117,7 @@ export const TurnNavDots = memo(function TurnNavDots({
   const effectiveActiveId = activeId ?? questionTurns[questionTurns.length - 1]?.id ?? null;
 
   return (
-    <div
+    <nav
       ref={railRef}
       aria-label="Điều hướng các câu hỏi"
       onMouseLeave={() => setHovered(null)}
@@ -124,7 +125,7 @@ export const TurnNavDots = memo(function TurnNavDots({
     >
       <div
         ref={listRef}
-        className="relative flex flex-col items-center max-h-[52vh] overflow-y-auto py-1.5 px-1 rounded-full [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        className="relative flex flex-col items-center max-h-[52vh] overflow-y-auto overscroll-contain py-1.5 px-1 rounded-full [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
       >
         {questionTurns.map((turn, idx) => {
           const isActive = turn.id === effectiveActiveId;
@@ -160,11 +161,11 @@ export const TurnNavDots = memo(function TurnNavDots({
                 });
               }}
               onBlur={() => setHovered(null)}
-              className="group/dot relative flex items-center justify-center w-4 h-3.5 shrink-0 cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-agy-accent/60 rounded-full"
+              className="group/dot relative flex items-center justify-center w-6 h-4.5 shrink-0 cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-agy-accent/60 rounded-full"
             >
               <span
                 className={cn(
-                  "block rounded-full transition-all duration-150",
+                  "block rounded-full transition-[background-color,transform,box-shadow] duration-150",
                   isTurnLive
                     ? "w-1.5 h-1.5 bg-agy-accent animate-pulse"
                     : isActive
@@ -183,7 +184,7 @@ export const TurnNavDots = memo(function TurnNavDots({
         <div
           role="tooltip"
           style={{ top: `${hovered.top}px` }}
-          className="pointer-events-none absolute left-full ml-2 -translate-y-1/2 w-64 max-w-[38vw] rounded-xl border border-white/[0.1] bg-agy-elevated/95 px-2.5 py-2 shadow-[0_12px_32px_rgba(0,0,0,0.65)] backdrop-blur-md"
+          className="pointer-events-none absolute left-full ml-2 -translate-y-1/2 w-64 max-w-[38vw] rounded-xl bg-agy-elevated/95 px-2.5 py-2 shadow-[0_12px_32px_rgba(0,0,0,0.65)] backdrop-blur-md"
         >
           <div className="flex items-center justify-between gap-2 text-[10px] font-mono text-zinc-400 mb-1">
             <span className="text-agy-accent">#{hovered.turn.seq}</span>
@@ -196,6 +197,6 @@ export const TurnNavDots = memo(function TurnNavDots({
           </p>
         </div>
       )}
-    </div>
+    </nav>
   );
 });

@@ -185,7 +185,7 @@ export const TurnItem = memo(function TurnItem({
     <div className="space-y-3">
       {isSystemTrigger && turn.adapterId === "agy-acp" && !turn.prompt.trim() ? (
         <div className="flex items-center gap-1.5 text-[11.5px] text-coastal-300/90 py-0.5">
-          <Activity className="w-3.5 h-3.5 shrink-0" />
+          <Activity aria-hidden="true" className="w-3.5 h-3.5 shrink-0" />
           <span className="font-medium">Antigravity · native wakeup</span>
         </div>
       ) : isSystemTrigger && wakeupInfo ? (
@@ -213,29 +213,29 @@ export const TurnItem = memo(function TurnItem({
             const isSubagentBlocked = isSubagentMessage && firstItem?.status === "blocked";
             let rowIcon =
               turn.trigger === "schedule" ? (
-                <Clock className="w-3.5 h-3.5 text-coastal-300 shrink-0" />
+                <Clock aria-hidden="true" className="w-3.5 h-3.5 text-coastal-300 shrink-0" />
               ) : isSubagentBlocked ? (
-                <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <AlertCircle aria-hidden="true" className="w-3.5 h-3.5 text-amber-400 shrink-0" />
               ) : isSubagentWakeup || isSubagentMessage ? (
-                <Bot className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <Bot aria-hidden="true" className="w-3.5 h-3.5 text-amber-400 shrink-0" />
               ) : (
-                <Activity className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <Activity aria-hidden="true" className="w-3.5 h-3.5 text-amber-400 shrink-0" />
               );
             let rowLabel = wakeupInfo.title;
 
             if (isTaskOk || isPatternDone) {
-              rowIcon = <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />;
+              rowIcon = <Check aria-hidden="true" className="w-3.5 h-3.5 text-emerald-400 shrink-0" />;
               rowLabel =
                 extraCount > 0 ? `${wakeupInfo.title} finished` : `Task ${wakeupInfo.title} finished`;
             } else if (isSubagentFinished && !hasFailed) {
-              rowIcon = <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />;
+              rowIcon = <Check aria-hidden="true" className="w-3.5 h-3.5 text-emerald-400 shrink-0" />;
               rowLabel =
                 extraCount > 0 ? `${wakeupInfo.title} finished` : `${wakeupInfo.title} finished`;
             } else if (isPatternRunning) {
               rowIcon = <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse shrink-0" />;
               rowLabel = `Task ${wakeupInfo.title} running`;
             } else if (hasFailed) {
-              rowIcon = <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />;
+              rowIcon = <AlertCircle aria-hidden="true" className="w-3.5 h-3.5 text-rose-400 shrink-0" />;
               const exitSuffix =
                 firstItem?.exitCode !== undefined &&
                 firstItem.exitCode !== null &&
@@ -268,9 +268,9 @@ export const TurnItem = memo(function TurnItem({
                     </>
                   )}
                   {triggerExpanded ? (
-                    <ChevronDown className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                    <ChevronDown aria-hidden="true" className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
                   ) : (
-                    <ChevronRight className="w-3.5 h-3.5 text-zinc-500/80 group-hover/row:text-zinc-300 shrink-0 transition-colors" />
+                    <ChevronRight aria-hidden="true" className="w-3.5 h-3.5 text-zinc-500/80 group-hover/row:text-zinc-300 shrink-0 transition-colors" />
                   )}
                 </button>
                 {!isLive && onRevertTurn && !turn.id.startsWith("opt-") && (
@@ -281,9 +281,9 @@ export const TurnItem = memo(function TurnItem({
                     onClick={() => onRevertTurn(turn)}
                     title="Revert to here"
                     aria-label="Revert to here"
-                    className="shrink-0 text-zinc-600 hover:text-amber-300 transition-opacity opacity-100 sm:opacity-0 sm:group-hover/prompt:opacity-100 disabled:opacity-30"
+                    className="shrink-0 text-zinc-500 focus-visible:opacity-100 hover:text-amber-300 transition-opacity opacity-100 sm:opacity-0 sm:group-hover/prompt:opacity-100 disabled:opacity-30"
                   >
-                    <Undo2 className="w-3.5 h-3.5" />
+                    <Undo2 aria-hidden="true" className="w-3.5 h-3.5" />
                   </Button>
                 )}
               </div>
@@ -317,7 +317,7 @@ export const TurnItem = memo(function TurnItem({
                       </div>
                     )}
                     {item.outputTail && (
-                      <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded bg-agy-sidebar border border-white/[0.06] p-2 text-[11px] font-mono text-zinc-300 leading-relaxed">
+                      <pre className="max-h-48 overflow-auto overscroll-contain whitespace-pre-wrap break-words rounded bg-agy-sidebar border border-white/[0.06] p-2 text-[11px] font-mono text-zinc-300 leading-relaxed">
                         {item.outputTail}
                       </pre>
                     )}
@@ -325,7 +325,7 @@ export const TurnItem = memo(function TurnItem({
                 ))}
               </div>
             ) : (
-              <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-words rounded-xl bg-agy-code border border-white/[0.06] p-2.5 text-[11px] font-mono text-zinc-300 leading-relaxed">
+              <pre className="max-h-60 overflow-auto overscroll-contain whitespace-pre-wrap break-words rounded-xl bg-agy-code border border-white/[0.06] p-2.5 text-[11px] font-mono text-zinc-300 leading-relaxed">
                 {turn.prompt}
               </pre>
             )
@@ -342,9 +342,9 @@ export const TurnItem = memo(function TurnItem({
             onClick={() => onRevertTurn(turn)}
             title="Revert to here — xoá tin này và các turn sau, đưa prompt + file đính kèm về ô nhập"
             aria-label="Revert to here"
-            className="shrink-0 text-zinc-600 hover:text-amber-300 transition-opacity opacity-100 sm:opacity-0 sm:group-hover/prompt:opacity-100 disabled:opacity-30"
+            className="shrink-0 text-zinc-500 focus-visible:opacity-100 hover:text-amber-300 transition-opacity opacity-100 sm:opacity-0 sm:group-hover/prompt:opacity-100 disabled:opacity-30"
           >
-            <Undo2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+            <Undo2 aria-hidden="true" className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
           </Button>
         )}
         <div className="max-w-[92%] sm:max-w-[82%] rounded-[18px] rounded-br-md bg-agy-surface border border-white/[0.075] px-3.5 py-2 text-[13.5px] md:text-[14px] text-zinc-100 space-y-2 shadow-[0_2px_12px_rgba(0,0,0,0.18)]">
@@ -373,6 +373,10 @@ export const TurnItem = memo(function TurnItem({
                     <img
                       src={src}
                       alt={img.name ?? "attachment"}
+                      width={56}
+                      height={56}
+                      loading="lazy"
+                      decoding="async"
                       className="w-14 h-14 object-cover"
                     />
                   </button>
@@ -427,6 +431,7 @@ export const TurnItem = memo(function TurnItem({
                       }
                     >
                       <ChipIcon
+                        aria-hidden="true"
                         className={
                           isMedia
                             ? "w-3 h-3 shrink-0 text-coastal-300"
@@ -448,7 +453,7 @@ export const TurnItem = memo(function TurnItem({
                     title={c.path}
                     className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-zinc-700 text-zinc-100 text-[11px] font-mono"
                   >
-                    <FileText className="w-3 h-3 text-amber-300 shrink-0" />
+                    <FileText aria-hidden="true" className="w-3 h-3 text-amber-300 shrink-0" />
                     <span className="truncate max-w-44">{c.name ?? c.path}</span>
                     {c.size ? (
                       <span className="text-[10px] text-zinc-500">{formatBytes(c.size)}</span>
@@ -462,7 +467,7 @@ export const TurnItem = memo(function TurnItem({
                     onClick={() => onOpenFile(c.path)}
                     className="gap-1 text-[11px] font-mono px-2 py-0.5 bg-white/[0.06] border border-white/[0.08] text-amber-300 hover:bg-white/[0.1]"
                   >
-                    <Paperclip className="w-2.5 h-2.5" />
+                    <Paperclip aria-hidden="true" className="w-2.5 h-2.5" />
                     {c.path}
                     {c.startLine ? `:${c.startLine}-${c.endLine}` : ""}
                   </Button>
@@ -580,11 +585,11 @@ export const TurnItem = memo(function TurnItem({
               >
                 {copiedAnswer ? (
                   <>
-                    <Check className="w-4 h-4 sm:w-3 sm:h-3 text-emerald-400" />
+                    <Check aria-hidden="true" className="w-4 h-4 sm:w-3 sm:h-3 text-emerald-400" />
                     <span className="text-emerald-400">Copied</span>
                   </>
                 ) : (
-                  <Copy className="w-4 h-4 sm:w-3 sm:h-3" />
+                  <Copy aria-hidden="true" className="w-4 h-4 sm:w-3 sm:h-3" />
                 )}
               </Button>
 
@@ -597,33 +602,33 @@ export const TurnItem = memo(function TurnItem({
                   aria-label="Đọc phản hồi"
                   className="-ml-1.5 gap-1 text-zinc-500 hover:text-zinc-200"
                 >
-                  <Volume2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                  <Volume2 aria-hidden="true" className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
                 </Button>
               ) : tts.status === "loading" ? (
                 <span className="inline-flex items-center gap-1 pl-2 pr-1 py-0.5 rounded-full bg-agy-surface border border-white/[0.08] text-agy-accent text-[11px]">
-                  <Loader2 className="w-3 h-3 animate-spin" />
+                  <Loader2 aria-hidden="true" className="w-3 h-3 animate-spin" />
                   <span>
                     {tts.chunkCount > 1 && tts.chunkIndex > 0
-                      ? `Đang tải ${tts.chunkIndex + 1}/${tts.chunkCount}...`
-                      : "Đang tạo audio..."}
+                      ? `Đang tải ${tts.chunkIndex + 1}/${tts.chunkCount}…`
+                      : "Đang tạo audio…"}
                   </span>
                   <button
                     type="button"
                     onClick={() => ttsPlayer.togglePause(turn.id)}
                     title="Tạm dừng"
                     aria-label="Tạm dừng"
-                    className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-agy-accent text-zinc-950 hover:brightness-110 transition"
+                    className="inline-flex items-center justify-center h-7 w-7 sm:h-6 sm:w-6 rounded-full bg-agy-accent text-zinc-950 hover:brightness-110 transition-[color,background-color,filter,transform] duration-150 active:scale-[0.97]"
                   >
-                    <Pause className="w-3 h-3" />
+                    <Pause aria-hidden="true" className="w-3 h-3" />
                   </button>
                   <button
                     type="button"
                     onClick={() => ttsPlayer.stop()}
                     title="Dừng phát"
                     aria-label="Dừng phát"
-                    className="inline-flex items-center justify-center w-5 h-5 rounded-full text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.08] transition"
+                    className="inline-flex items-center justify-center h-7 w-7 sm:h-6 sm:w-6 rounded-full text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.08] transition-[color,background-color,transform] duration-150 active:scale-[0.97]"
                   >
-                    <Square className="w-2.5 h-2.5 fill-current" />
+                    <Square aria-hidden="true" className="w-2.5 h-2.5 fill-current" />
                   </button>
                 </span>
               ) : (
@@ -633,12 +638,12 @@ export const TurnItem = memo(function TurnItem({
                     onClick={() => ttsPlayer.togglePause(turn.id)}
                     title={tts.status === "playing" ? "Tạm dừng" : "Tiếp tục"}
                     aria-label={tts.status === "playing" ? "Tạm dừng" : "Tiếp tục"}
-                    className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-agy-accent text-zinc-950 hover:brightness-110 transition"
+                    className="inline-flex items-center justify-center h-7 w-7 sm:h-6 sm:w-6 rounded-full bg-agy-accent text-zinc-950 hover:brightness-110 transition-[color,background-color,filter,transform] duration-150 active:scale-[0.97]"
                   >
                     {tts.status === "playing" ? (
-                      <Pause className="w-3 h-3" />
+                      <Pause aria-hidden="true" className="w-3 h-3" />
                     ) : (
-                      <Play className="w-3 h-3 ml-0.5" />
+                      <Play aria-hidden="true" className="w-3 h-3 ml-0.5" />
                     )}
                   </button>
                   <span className="font-mono tabular-nums text-[10.5px] text-zinc-300 px-0.5">
@@ -653,7 +658,7 @@ export const TurnItem = memo(function TurnItem({
                     type="button"
                     onClick={() => ttsPlayer.cycleRate()}
                     title="Đổi tốc độ phát"
-                    className="px-1.5 py-0.5 rounded-full bg-agy-elevated text-[10px] font-mono text-agy-accent hover:text-zinc-100 transition"
+                    className="px-1.5 py-0.5 rounded-full bg-agy-elevated text-[10px] font-mono tabular-nums h-7 min-w-7 sm:h-6 sm:min-w-6 text-agy-accent hover:text-zinc-100 transition-[color,background-color,transform] duration-150 active:scale-[0.97]"
                   >
                     {tts.playbackRate}x
                   </button>
@@ -662,9 +667,9 @@ export const TurnItem = memo(function TurnItem({
                     onClick={() => ttsPlayer.stop()}
                     title="Dừng phát"
                     aria-label="Dừng phát"
-                    className="inline-flex items-center justify-center w-5 h-5 rounded-full text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.08] transition"
+                    className="inline-flex items-center justify-center h-7 w-7 sm:h-6 sm:w-6 rounded-full text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.08] transition-[color,background-color,transform] duration-150 active:scale-[0.97]"
                   >
-                    <Square className="w-2.5 h-2.5 fill-current" />
+                    <Square aria-hidden="true" className="w-2.5 h-2.5 fill-current" />
                   </button>
                 </span>
               )}
@@ -715,7 +720,7 @@ export const TurnItem = memo(function TurnItem({
               title={turn.error}
               className="gap-1 border border-rose-400/25 bg-rose-500/12 text-rose-300 transition-colors hover:bg-rose-500/20"
             >
-              <AlertCircle className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
+              <AlertCircle aria-hidden="true" className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
               <span>Error</span>
             </Button>
           )}
@@ -731,7 +736,7 @@ export const TurnItem = memo(function TurnItem({
               }
               className="gap-1 border border-amber-200/[0.22] bg-amber-300/[0.1] text-amber-200/95 hover:bg-amber-300/[0.18] transition-colors font-medium"
             >
-              <RotateCw className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
+              <RotateCw aria-hidden="true" className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
               <span>
                 {hasExternalSession || turn.tools.length > 0 || turn.text.length > 0
                   ? "Resume"
@@ -753,7 +758,7 @@ export const TurnItem = memo(function TurnItem({
               }
               className="ml-auto font-mono text-zinc-500 hover:text-zinc-200"
             >
-              <Activity className="w-3.5 h-3.5 sm:w-3 sm:h-3 text-amber-400/80" />
+              <Activity aria-hidden="true" className="w-3.5 h-3.5 sm:w-3 sm:h-3 text-amber-400/80" />
             </Button>
           )}
         </div>

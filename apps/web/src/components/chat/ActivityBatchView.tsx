@@ -217,9 +217,9 @@ const ThinkingBlockView = memo(function ThinkingBlockView({
           {title}
         </span>
         {isOpen ? (
-          <ChevronDown className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+          <ChevronDown aria-hidden="true" className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
         ) : (
-          <ChevronRight className="w-3.5 h-3.5 text-zinc-500/80 group-hover/think:text-zinc-300 shrink-0 transition-colors" />
+          <ChevronRight aria-hidden="true" className="w-3.5 h-3.5 text-zinc-500/80 group-hover/think:text-zinc-300 shrink-0 transition-colors" />
         )}
       </button>
 
@@ -304,7 +304,7 @@ const ToolTraceDetail = memo(function ToolTraceDetail({
             }
             className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-white/[0.05] hover:bg-amber-500/15 font-mono text-[11px] text-zinc-300 hover:text-amber-200 transition-colors"
           >
-            <FileCode2 className="w-3 h-3 shrink-0" />
+            <FileCode2 aria-hidden="true" className="w-3 h-3 shrink-0" />
             <span className="truncate">
               {relFile}
               {editInfo?.startLine ? `:${editInfo.startLine}` : ""}
@@ -329,14 +329,14 @@ const ToolTraceDetail = memo(function ToolTraceDetail({
       )}
 
       {showHunks && editInfo ? (
-        <div className="space-y-2 max-h-64 overflow-y-auto">
+        <div className="space-y-2 max-h-64 overflow-y-auto overscroll-contain">
           {editInfo.hunksPreview.map((hunk, idx) => {
             const oldLines = hunk.oldText.replace(/\r\n/g, "\n").split("\n");
             const newLines = hunk.newText.replace(/\r\n/g, "\n").split("\n");
             return (
               <div
                 key={idx}
-                className="rounded-lg border border-white/[0.06] bg-agy-sidebar/90 font-mono text-[11px] leading-relaxed overflow-x-auto"
+                className="rounded-lg border border-white/[0.06] bg-agy-sidebar/90 font-mono text-[11px] leading-relaxed overflow-x-auto overscroll-contain"
               >
                 {oldLines.map((line, i) => (
                   <div
@@ -362,14 +362,14 @@ const ToolTraceDetail = memo(function ToolTraceDetail({
         </div>
       ) : (
         <>
-          <pre className="text-[11px] font-mono text-zinc-400 whitespace-pre-wrap break-all max-h-40 overflow-y-auto leading-relaxed">
+          <pre className="text-[11px] font-mono text-zinc-400 whitespace-pre-wrap break-all max-h-40 overflow-y-auto overscroll-contain leading-relaxed">
             {typeof tool.input === "string"
               ? tool.input
               : JSON.stringify(tool.input, null, 2)}
           </pre>
           {tool.output !== undefined && (
             <pre
-              className={`p-2.5 rounded-lg text-[11px] font-mono whitespace-pre-wrap break-words max-h-56 overflow-y-auto leading-relaxed ${
+              className={`p-2.5 rounded-lg text-[11px] font-mono whitespace-pre-wrap break-words max-h-56 overflow-y-auto overscroll-contain leading-relaxed ${
                 tool.isError
                   ? "bg-rose-950/35 text-rose-300 border border-rose-500/20"
                   : "bg-agy-sidebar/90 text-zinc-300 border border-white/[0.06]"
@@ -383,6 +383,18 @@ const ToolTraceDetail = memo(function ToolTraceDetail({
     </div>
   );
 });
+
+function ToolErrorIcon({ compact = false }: { compact?: boolean }) {
+  return (
+    <>
+      <span className="sr-only">Error</span>
+      <AlertCircle
+        aria-hidden="true"
+        className={cn("text-rose-400 shrink-0", compact ? "w-3 h-3" : "w-3.5 h-3.5")}
+      />
+    </>
+  );
+}
 
 const EditToolRow = memo(function EditToolRow({
   tool,
@@ -423,6 +435,7 @@ const EditToolRow = memo(function EditToolRow({
     >
       <button
         type="button"
+        aria-expanded={open}
         onClick={onToggle}
         className={`shrink-0 text-left transition-colors ${
           isRunningTool
@@ -487,24 +500,25 @@ const EditToolRow = memo(function EditToolRow({
         </>
       )}
       {finished && tool.isError && (
-        <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+        <ToolErrorIcon />
       )}
       {isInterruptedTool && (
         <span title="Interrupted" className="inline-flex items-center gap-1 shrink-0 text-[10px] text-zinc-500">
-          <X className="w-3 h-3" />
+          <X aria-hidden="true" className="w-3 h-3" />
           <span>interrupted</span>
         </span>
       )}
       <button
         type="button"
+        aria-expanded={open}
         onClick={onToggle}
         aria-label={open ? "Hide edit details" : "Show edit details"}
         className="inline-flex items-center justify-center text-zinc-500/80 hover:text-zinc-200 transition-colors shrink-0"
       >
         {open ? (
-          <ChevronDown className="w-3.5 h-3.5" />
+          <ChevronDown aria-hidden="true" className="w-3.5 h-3.5" />
         ) : (
-          <ChevronRight className="w-3.5 h-3.5" />
+          <ChevronRight aria-hidden="true" className="w-3.5 h-3.5" />
         )}
       </button>
     </div>
@@ -616,6 +630,7 @@ export const ActivityBatchView = memo(function ActivityBatchView({
         <div className="flex items-center gap-2 flex-wrap">
           <button
             type="button"
+            aria-expanded={open}
             onClick={() => toggleItem(tool.id)}
             className="group/row inline-flex items-center gap-1.5 max-w-full min-h-9 sm:min-h-0 py-1 sm:py-0.5 text-[13px] text-zinc-400 hover:text-zinc-200 transition-colors text-left"
           >
@@ -637,18 +652,18 @@ export const ActivityBatchView = memo(function ActivityBatchView({
               </>
             )}
             {finished && tool.isError && (
-              <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+              <ToolErrorIcon />
             )}
             {isInterruptedTool && (
               <span title="Interrupted" className="inline-flex items-center gap-1 shrink-0 text-[10px] text-zinc-500">
-                <X className="w-3 h-3" />
+                <X aria-hidden="true" className="w-3 h-3" />
                 <span>interrupted</span>
               </span>
             )}
             {open ? (
-              <ChevronDown className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+              <ChevronDown aria-hidden="true" className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
             ) : (
-              <ChevronRight className="w-3.5 h-3.5 text-zinc-500/80 group-hover/row:text-zinc-300 shrink-0 transition-colors" />
+              <ChevronRight aria-hidden="true" className="w-3.5 h-3.5 text-zinc-500/80 group-hover/row:text-zinc-300 shrink-0 transition-colors" />
             )}
           </button>
           {subagentId && onOpenSubagent && (
@@ -716,6 +731,7 @@ export const ActivityBatchView = memo(function ActivityBatchView({
               <div className="flex items-center gap-1.5 max-w-full">
                 <button
                   type="button"
+                  aria-expanded={isExpanded}
                   onClick={() => setUserToggled(!isExpanded)}
                   className="group/batch inline-flex items-center gap-1.5 min-w-0 max-w-full min-h-9 sm:min-h-0 py-1 sm:py-0.5 text-[13px] text-zinc-400 hover:text-zinc-100 transition-colors text-left"
                 >
@@ -736,16 +752,16 @@ export const ActivityBatchView = memo(function ActivityBatchView({
                       <span className="text-[12px] text-zinc-500 tabular-nums shrink-0">{batchElapsed}</span>
                     </>
                   )}
-                  {hasAnyError && <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />}
+                  {hasAnyError && <ToolErrorIcon />}
                   {hasAnyInterrupted && (
                     <span title="Interrupted" className="text-[10px] text-zinc-500 shrink-0">
                       (interrupted)
                     </span>
                   )}
                   {isExpanded ? (
-                    <ChevronDown className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                    <ChevronDown aria-hidden="true" className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
                   ) : (
-                    <ChevronRight className="w-3.5 h-3.5 text-zinc-500/80 group-hover/batch:text-zinc-300 shrink-0 transition-colors" />
+                    <ChevronRight aria-hidden="true" className="w-3.5 h-3.5 text-zinc-500/80 group-hover/batch:text-zinc-300 shrink-0 transition-colors" />
                   )}
                 </button>
                 {batchSubagentId && onOpenSubagent && (
@@ -804,22 +820,23 @@ export const ActivityBatchView = memo(function ActivityBatchView({
                   <div key={item.id}>
                     <button
                       type="button"
+                      aria-expanded={open}
                       onClick={() => toggleItem(item.id)}
                       className="group/sub inline-flex items-center gap-1.5 max-w-full min-h-9 sm:min-h-0 py-1 sm:py-0.5 text-[12.5px] text-zinc-400 hover:text-zinc-200 transition-colors text-left"
                     >
                       <span className={anyPending ? "agy-shimmer-text font-medium" : ""}>
                         {anyPending ? `Reading ${item.tools.length} files` : `Read ${item.tools.length} files`}
                       </span>
-                      {anyErr && <AlertCircle className="w-3 h-3 text-rose-400 shrink-0" />}
+                      {anyErr && <ToolErrorIcon compact />}
                       {anyInterrupted && (
                         <span title="Interrupted" className="text-[10px] text-zinc-500 shrink-0">
                           (interrupted)
                         </span>
                       )}
                       {open ? (
-                        <ChevronDown className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                        <ChevronDown aria-hidden="true" className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
                       ) : (
-                        <ChevronRight className="w-3.5 h-3.5 text-zinc-500/80 group-hover/sub:text-zinc-300 shrink-0 transition-colors" />
+                        <ChevronRight aria-hidden="true" className="w-3.5 h-3.5 text-zinc-500/80 group-hover/sub:text-zinc-300 shrink-0 transition-colors" />
                       )}
                     </button>
 
@@ -835,22 +852,23 @@ export const ActivityBatchView = memo(function ActivityBatchView({
                                 <div className="flex items-center gap-2 py-0.5">
                                   <button
                                     type="button"
+                                    aria-expanded={subOpen}
                                     onClick={() => toggleItem(t.id)}
                                     className="inline-flex items-center gap-1.5 text-[12px] text-zinc-400 hover:text-zinc-200 transition-colors text-left min-w-0"
                                   >
                                     <span className="truncate font-mono">
                                       {rel ?? describeSingleToolRow(t, workDir, isActiveBatch)}
                                     </span>
-                                    {t.isError && <AlertCircle className="w-3 h-3 text-rose-400 shrink-0" />}
+                                    {t.isError && <ToolErrorIcon compact />}
                                     {subInterrupted && (
                                       <span title="Interrupted" className="text-[10px] text-zinc-500 shrink-0">
                                         (interrupted)
                                       </span>
                                     )}
                                     {subOpen ? (
-                                      <ChevronDown className="w-3 h-3 text-zinc-500 shrink-0" />
+                                      <ChevronDown aria-hidden="true" className="w-3 h-3 text-zinc-500 shrink-0" />
                                     ) : (
-                                      <ChevronRight className="w-3 h-3 text-zinc-500/70 shrink-0" />
+                                      <ChevronRight aria-hidden="true" className="w-3 h-3 text-zinc-500/70 shrink-0" />
                                     )}
                                   </button>
                                   {rel && (
@@ -902,6 +920,7 @@ export const ActivityBatchView = memo(function ActivityBatchView({
                     <div className="flex items-center gap-2 flex-wrap">
                       <button
                         type="button"
+                        aria-expanded={open}
                         onClick={() => toggleItem(tool.id)}
                         className="group/sub inline-flex items-center gap-1.5 max-w-full min-h-9 sm:min-h-0 py-1 sm:py-0.5 text-[12.5px] text-zinc-400 hover:text-zinc-200 transition-colors text-left"
                       >
@@ -917,7 +936,7 @@ export const ActivityBatchView = memo(function ActivityBatchView({
                           {describeSingleToolRow(tool, workDir, isActiveBatch)}
                         </span>
                         {finished && tool.isError && (
-                          <AlertCircle className="w-3 h-3 text-rose-400 shrink-0" />
+                          <ToolErrorIcon compact />
                         )}
                         {isInterruptedTool && (
                           <span title="Interrupted" className="text-[10px] text-zinc-500 shrink-0">
@@ -925,9 +944,9 @@ export const ActivityBatchView = memo(function ActivityBatchView({
                           </span>
                         )}
                         {open ? (
-                          <ChevronDown className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                          <ChevronDown aria-hidden="true" className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
                         ) : (
-                          <ChevronRight className="w-3.5 h-3.5 text-zinc-500/80 group-hover/sub:text-zinc-300 shrink-0 transition-colors" />
+                          <ChevronRight aria-hidden="true" className="w-3.5 h-3.5 text-zinc-500/80 group-hover/sub:text-zinc-300 shrink-0 transition-colors" />
                         )}
                       </button>
                       {subagentId && onOpenSubagent && (

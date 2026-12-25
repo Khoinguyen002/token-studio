@@ -65,19 +65,22 @@ function CodeBlock({
         >
           {copied ? (
             <>
-              <Check className="w-3.5 h-3.5 sm:w-3 sm:h-3 text-emerald-400" />
+              <Check aria-hidden="true" className="w-3.5 h-3.5 sm:w-3 sm:h-3 text-emerald-400" />
               <span className="text-emerald-400">Copied</span>
             </>
           ) : (
             <>
-              <Copy className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
+              <Copy aria-hidden="true" className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
               <span>Copy</span>
             </>
           )}
         </Button>
       </div>
       <pre
-        className={`${compact ? "p-2.5 text-[11.5px] leading-[1.5]" : "p-3 text-[12px] md:text-[12.5px] leading-[1.52]"} overflow-x-auto font-mono text-zinc-200`}
+        role="region"
+        tabIndex={0}
+        aria-label="Khối mã nguồn"
+        className={`${compact ? "p-2.5 text-[11.5px] leading-[1.5]" : "p-3 text-[12px] md:text-[12.5px] leading-[1.52]"} overflow-x-auto overscroll-x-contain font-mono text-zinc-200`}
       >
         <code>{code}</code>
       </pre>
@@ -250,12 +253,13 @@ function renderInline(
               type="button"
               onClick={() => onOpenImage(imgUrl, imgAlt)}
               title="Phóng to ảnh"
-              className="my-1.5 inline-block max-w-full rounded-xl border border-white/[0.1] bg-agy-code/60 overflow-hidden align-middle transition hover:border-amber-200/45 cursor-zoom-in"
+              className="my-1.5 inline-block max-w-full rounded-xl border border-white/[0.1] bg-agy-code/60 overflow-hidden align-middle transition-colors hover:border-amber-200/45 cursor-zoom-in"
             >
               <img
                 src={resolved}
                 alt={imgAlt || "Image"}
                 loading="lazy"
+                decoding="async"
                 className="block max-h-[320px] max-w-full w-auto h-auto object-contain"
               />
             </button>
@@ -265,6 +269,7 @@ function renderInline(
               src={resolved}
               alt={imgAlt || "Image"}
               loading="lazy"
+              decoding="async"
               className="my-1.5 inline-block max-h-[320px] max-w-full w-auto h-auto rounded-xl border border-white/[0.1] bg-agy-code/60 object-contain align-middle"
             />
           ),
@@ -278,7 +283,7 @@ function renderInline(
             title={`Xem ${imgUrl}`}
             className={`my-1 inline-flex max-w-full items-center gap-1.5 rounded-lg border border-white/[0.1] bg-agy-code/60 px-2 py-1 align-baseline font-mono text-[11.5px] text-coastal-200 transition-colors hover:border-amber-200/45 hover:text-zinc-100 cursor-pointer${fadeCls}`}
           >
-            <Play className="w-3.5 h-3.5 shrink-0" />
+            <Play aria-hidden="true" className="w-3.5 h-3.5 shrink-0" />
             <span className="truncate">{imgAlt || imgUrl.split("/").pop()}</span>
           </button>,
         );
@@ -304,7 +309,7 @@ function renderInline(
             title={`Xem ${imgUrl}`}
             className={`my-1 inline-flex max-w-full items-center gap-1.5 rounded-lg border border-white/[0.1] bg-agy-code/60 px-2 py-1 align-baseline font-mono text-[11.5px] text-coastal-200 transition-colors hover:border-amber-200/45 hover:text-zinc-100 cursor-zoom-in${fadeCls}`}
           >
-            <MediaIcon className="w-3.5 h-3.5 shrink-0" />
+            <MediaIcon aria-hidden="true" className="w-3.5 h-3.5 shrink-0" />
             <span className="truncate">{imgAlt || imgUrl}</span>
           </button>,
         );
@@ -324,7 +329,7 @@ function renderInline(
               title={`Mở ${fileUri.displayPath}`}
               className={`inline text-left align-baseline cursor-pointer text-amber-200/95 hover:text-amber-100 underline decoration-amber-300/45 decoration-dotted underline-offset-2 transition-colors${fadeCls}`}
             >
-              <FileText className="inline w-3.5 h-3.5 mr-1 -mt-0.5 text-amber-300/90" />
+              <FileText aria-hidden="true" className="inline w-3.5 h-3.5 mr-1 -mt-0.5 text-amber-300/90" />
               {cleanLabel}
             </button>
           ) : (
@@ -367,6 +372,7 @@ function renderInline(
               className={`my-0.5 inline-flex max-w-full items-center gap-1.5 rounded-lg border border-white/[0.1] bg-agy-code/60 px-2 py-0.5 align-baseline font-mono text-[11.5px] text-zinc-200 transition-colors hover:border-amber-200/45 hover:text-zinc-100 cursor-pointer${fadeCls}`}
             >
               <Icon
+                aria-hidden="true"
                 className={`w-3.5 h-3.5 shrink-0 ${
                   kind === "video" || kind === "audio" ? "text-coastal-300" : "text-amber-300"
                 }`}
@@ -386,7 +392,7 @@ function renderInline(
               title={`Tải xuống ${downloadName}`}
               className={`my-0.5 inline-flex max-w-full items-center gap-1.5 rounded-lg border border-white/[0.1] bg-agy-code/60 px-2 py-0.5 align-baseline font-mono text-[11.5px] text-zinc-200 no-underline transition-colors hover:border-amber-200/45 hover:text-zinc-100${fadeCls}`}
             >
-              <Download className="w-3.5 h-3.5 shrink-0 text-amber-300" />
+              <Download aria-hidden="true" className="w-3.5 h-3.5 shrink-0 text-amber-300" />
               <span className="truncate">{match[4]}</span>
             </a>,
           );
@@ -620,7 +626,7 @@ function renderTextBlocks(
             title={`Xem ${block.url}`}
             className="my-1.5 inline-flex max-w-full items-center gap-1.5 rounded-lg border border-white/[0.1] bg-agy-code/60 px-2.5 py-1.5 font-mono text-[11.5px] text-coastal-200 transition-colors hover:border-amber-200/45 hover:text-zinc-100 cursor-pointer"
           >
-            <MediaIcon className="w-3.5 h-3.5 shrink-0" />
+            <MediaIcon aria-hidden="true" className="w-3.5 h-3.5 shrink-0" />
             <span className="truncate">{block.alt || block.url.split("/").pop()}</span>
           </button>
         );
@@ -630,6 +636,7 @@ function renderTextBlocks(
           src={resolvedSrc}
           alt={block.alt || "Image"}
           loading="lazy"
+          decoding="async"
           className="block max-h-[420px] max-w-full w-auto h-auto object-contain"
         />
       );
@@ -640,7 +647,7 @@ function renderTextBlocks(
               type="button"
               onClick={() => onOpenImage(block.url, block.alt)}
               title="Phóng to ảnh"
-              className="block max-w-full rounded-xl border border-white/[0.1] bg-agy-code/60 overflow-hidden transition hover:border-amber-200/45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/50 cursor-zoom-in text-left"
+              className="block max-w-full rounded-xl border border-white/[0.1] bg-agy-code/60 overflow-hidden transition-colors hover:border-amber-200/45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/50 cursor-zoom-in text-left"
             >
               {imageNode}
             </button>
@@ -662,13 +669,16 @@ function renderTextBlocks(
       return (
         <div
           key={key}
-          className="my-2.5 overflow-x-auto rounded-xl border border-white/[0.08] bg-agy-code/60"
+          role="region"
+          tabIndex={0}
+          aria-label="Bảng dữ liệu"
+          className="my-2.5 overflow-x-auto overscroll-x-contain rounded-xl border border-white/[0.08] bg-agy-code/60"
         >
           <table className="w-full text-left border-collapse text-[12.5px]">
             <thead>
               <tr className="border-b border-white/[0.08] bg-white/[0.03]">
                 {block.headers.map((h, idx) => (
-                  <th key={idx} className="px-2.5 py-1.5 font-semibold text-zinc-200 whitespace-nowrap">
+                  <th scope="col" key={idx} className="px-2.5 py-1.5 font-semibold text-zinc-200 whitespace-nowrap">
                     {renderInline(h, undefined, onOpenFile, onOpenImage, variant)}
                   </th>
                 ))}
@@ -706,10 +716,11 @@ function renderTextBlocks(
           : block.level === 2
             ? "text-[14.5px] md:text-[15px] font-semibold tracking-tight text-zinc-100 mt-2.5 mb-1"
             : "text-[13.5px] md:text-[14px] font-semibold text-zinc-200 mt-2 mb-1";
+      const Heading = `h${Math.min(Math.max(1, block.level) + 1, 6)}` as "h2" | "h3" | "h4" | "h5" | "h6";
       return (
-        <div key={key} className={cls}>
+        <Heading key={key} className={cls}>
           {renderInline(block.text, fadePrefix, onOpenFile, onOpenImage, variant)}
-        </div>
+        </Heading>
       );
     }
 

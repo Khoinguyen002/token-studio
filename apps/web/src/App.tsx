@@ -531,7 +531,7 @@ function HubIndexRoute() {
       <div className="max-w-md w-full rounded-2xl border border-white/[0.08] bg-agy-surface p-6 shadow-[0_24px_64px_rgba(0,0,0,0.55)] space-y-5">
         <div className="flex items-start gap-3.5">
           <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-400/25 flex items-center justify-center shrink-0">
-            <Server className="w-5 h-5 text-amber-300" />
+            <Server aria-hidden="true" className="w-5 h-5 text-amber-300" />
           </div>
           <div className="space-y-1">
             <h1 className="text-base font-semibold text-zinc-100">
@@ -558,7 +558,7 @@ function HubIndexRoute() {
             disabled={loading}
             className="gap-1.5"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
+            <RefreshCw aria-hidden="true" className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
             <span>Tải lại</span>
           </Button>
           <Button
@@ -567,7 +567,7 @@ function HubIndexRoute() {
             onClick={() => setNodesOpen(true)}
             className="gap-1.5 font-semibold"
           >
-            <Laptop className="w-3.5 h-3.5" />
+            <Laptop aria-hidden="true" className="w-3.5 h-3.5" />
             <span>Kết nối thiết bị / Quản lý Nodes</span>
           </Button>
         </div>
@@ -1997,6 +1997,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
     <div className="app-viewport-fixed flex bg-agy-canvas text-zinc-100 overflow-hidden">
       {mobileSidebarOpen && (
         <div
+          aria-hidden="true"
           className="absolute inset-0 z-40 bg-black/60 backdrop-blur-xs md:hidden"
           onClick={() => setMobileSidebarOpen(false)}
         />
@@ -2128,6 +2129,9 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
       {!sidebarCollapsed && !isMobile && (
         <ResizeHandle
           ariaLabel="Resize left sidebar"
+          value={leftWidth}
+          min={200}
+          max={440}
           onResize={handleResizeLeft}
           onDraggingChange={setIsResizingLeft}
           onReset={() => {
@@ -2449,6 +2453,9 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
           {effectiveDrawerOpen && !isMobile && (
             <ResizeHandle
               ariaLabel="Resize workspace drawer"
+              value={rightWidth}
+              min={340}
+              max={960}
               onResize={handleResizeRight}
               onDraggingChange={setIsResizingRight}
               onReset={() => {
@@ -2463,6 +2470,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
           )}
           <div
             aria-hidden={!effectiveDrawerOpen}
+            inert={!effectiveDrawerOpen}
             style={{
               width: isMobile
                 ? "100%"
@@ -2659,8 +2667,8 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
       {tasksMounted && (
         <Suspense
           fallback={
-            <div className="app-viewport-fixed z-50 flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-sm">
-              <div className="w-6 h-6 mb-10 sm:mb-0 rounded-full border-2 border-zinc-500 border-t-transparent animate-spin" />
+            <div role="status" aria-label="Loading tasks" className="app-viewport-fixed z-50 flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-sm">
+              <div aria-hidden="true" className="w-6 h-6 mb-10 sm:mb-0 rounded-full border-2 border-zinc-500 border-t-transparent animate-spin" />
             </div>
           }
         >

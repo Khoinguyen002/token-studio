@@ -9,11 +9,12 @@ function Card({ widget }: { widget: TurnCardWidget }) {
     widget.cardKind === "space_build_completed" ? Sparkles : Link2;
   return (
     <div className="flex items-center gap-3 rounded-xl border border-white/[0.08] bg-agy-surface p-3 text-sm">
-      <Icon size={17} className="shrink-0 text-agy-accent" />
+      <Icon aria-hidden="true" size={17} className="shrink-0 text-agy-accent" />
       <div className="min-w-0 flex-1 break-words text-zinc-100">
         {url ? (
           <a href={url} target="_blank" rel="noopener noreferrer" className="hover:text-agy-accent hover:underline">
-            {widget.title} <ExternalLink size={12} className="inline" />
+            {widget.title} <ExternalLink aria-hidden="true" size={12} className="inline" />
+            <span className="sr-only"> (mở tab mới)</span>
           </a>
         ) : widget.title}
         {widget.subtitle && <p className="line-clamp-2 text-xs text-zinc-400">{widget.subtitle}</p>}
@@ -51,9 +52,9 @@ export function TurnWidgetList({ turnId, widgets, canQuickReply, nextTurnPrompt,
                 const key = widget.id + ":" + index;
                 const base = "inline-flex max-w-full items-center gap-2 rounded-full border bg-agy-surface px-3 py-1.5 text-left text-[13px] [overflow-wrap:anywhere] ";
                 if (!canQuickReply) return (
-                  <span key={key} className={base + (index === picked
+                  <span key={key} aria-current={index === picked ? "true" : undefined} className={base + (index === picked
                     ? "border-agy-accent/45 text-zinc-200" : "border-white/[0.08] text-zinc-400")}>
-                    {index === picked && <Check size={14} className="shrink-0 text-emerald-400" />}
+                    {index === picked && <Check aria-hidden="true" size={14} className="shrink-0 text-emerald-400" />}
                     {opt.label}
                   </span>
                 );
@@ -63,7 +64,7 @@ export function TurnWidgetList({ turnId, widgets, canQuickReply, nextTurnPrompt,
                     type="button"
                     disabled={sendingKey !== null}
                     aria-busy={sendingKey === key}
-                    className={base + "min-h-10 border-white/[0.08] text-zinc-200 transition-colors hover:border-agy-accent/45 hover:bg-white/[0.08] disabled:opacity-60 md:min-h-8"}
+                    className={base + "min-h-10 border-white/[0.08] text-zinc-200 transition-[color,background-color,border-color,transform] duration-150 active:scale-[0.97] hover:border-agy-accent/45 hover:bg-white/[0.08] disabled:opacity-60 md:min-h-8"}
                     onClick={() => {
                       if (sendingKey !== null) return;
                       setSendingKey(key);
@@ -71,7 +72,7 @@ export function TurnWidgetList({ turnId, widgets, canQuickReply, nextTurnPrompt,
                     }}
                   >
                     {opt.label}
-                    <SendHorizontal size={13} className="shrink-0 text-agy-accent" />
+                    <SendHorizontal aria-hidden="true" size={13} className="shrink-0 text-agy-accent" />
                   </button>
                 );
               })}

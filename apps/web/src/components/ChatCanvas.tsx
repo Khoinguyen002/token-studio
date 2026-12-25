@@ -301,9 +301,9 @@ function measureTurnRelTop(scroller: HTMLElement, turnId: string): number | null
 
 function ChatTurnsSkeleton() {
   return (
-    <div className="space-y-6 animate-pulse" aria-label="Loading conversation">
+    <div className="space-y-6 animate-pulse" role="status" aria-busy="true" aria-label="Loading conversation">
       {/* Turn 1 */}
-      <div className="space-y-3">
+      <div aria-hidden="true" className="space-y-3">
         <div className="flex justify-end">
           <div className="h-10 w-44 sm:w-64 rounded-[18px] rounded-br-md bg-white/[0.06] border border-white/[0.05]" />
         </div>
@@ -316,7 +316,7 @@ function ChatTurnsSkeleton() {
       </div>
 
       {/* Turn 2 */}
-      <div className="space-y-3">
+      <div aria-hidden="true" className="space-y-3">
         <div className="flex justify-end">
           <div className="h-12 w-56 sm:w-80 rounded-[18px] rounded-br-md bg-white/[0.06] border border-white/[0.05]" />
         </div>
@@ -1244,7 +1244,7 @@ export function ChatCanvas({
       return (
         <main className="flex-1 min-w-0 h-full flex flex-col bg-agy-canvas">
           <header className="relative z-30 shrink-0 border-b border-white/[0.06] bg-agy-canvas/90 backdrop-blur-md pt-[env(safe-area-inset-top,0px)]">
-            <div className="h-11 px-2.5 sm:px-4 flex items-center justify-between gap-2 sm:gap-3 animate-pulse">
+            <div role="status" aria-busy="true" aria-label="Loading title" className="h-11 px-2.5 sm:px-4 flex items-center justify-between gap-2 sm:gap-3 animate-pulse">
               <div className="flex items-center gap-2 min-w-0">
                 {onOpenMobileSidebar && (
                   <Button
@@ -1254,16 +1254,16 @@ export function ChatCanvas({
                     aria-label="Open sidebar"
                     className="-ml-1 shrink-0 text-zinc-300 hover:text-zinc-100 md:hidden"
                   >
-                    <PanelLeft className="w-4.5 h-4.5" />
+                    <PanelLeft aria-hidden="true" className="w-4.5 h-4.5" />
                   </Button>
                 )}
-                <div className="h-4 flex-1 max-w-md rounded bg-white/[0.09]" />
+                <div aria-hidden="true" className="h-4 flex-1 max-w-md rounded bg-white/[0.09]" />
               </div>
-              <div className="h-8 w-20 sm:w-28 rounded-lg bg-white/[0.06]" />
+              <div aria-hidden="true" className="h-8 w-20 sm:w-28 rounded-lg bg-white/[0.06]" />
             </div>
-            <div className="h-7 px-2.5 sm:px-4 pb-1 flex items-center justify-between gap-2 animate-pulse">
-              <div className="h-3 w-28 rounded bg-white/[0.06]" />
-              <div className="h-3 w-24 rounded bg-white/[0.05]" />
+            <div role="status" aria-busy="true" aria-label="Loading details" className="h-7 px-2.5 sm:px-4 pb-1 flex items-center justify-between gap-2 animate-pulse">
+              <div aria-hidden="true" className="h-3 w-28 rounded bg-white/[0.06]" />
+              <div aria-hidden="true" className="h-3 w-24 rounded bg-white/[0.05]" />
             </div>
           </header>
 
@@ -1274,9 +1274,9 @@ export function ChatCanvas({
           </div>
 
           <div className="px-2 sm:px-4 pb-[max(0.375rem,env(safe-area-inset-bottom,0px))] sm:pb-4 pt-1 shrink-0">
-            <div className="max-w-3xl mx-auto rounded-[20px] border border-white/[0.08] bg-agy-surface/70 p-3 space-y-2.5 animate-pulse">
-              <div className="h-5 w-44 rounded bg-white/[0.06]" />
-              <div className="flex items-center justify-between">
+            <div role="status" aria-busy="true" aria-label="Loading composer" className="max-w-3xl mx-auto rounded-[20px] border border-white/[0.08] bg-agy-surface/70 p-3 space-y-2.5 animate-pulse">
+              <div aria-hidden="true" className="h-5 w-44 rounded bg-white/[0.06]" />
+              <div aria-hidden="true" className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   <div className="h-8 w-8 rounded-lg bg-white/[0.06]" />
                   <div className="h-8 w-28 rounded-lg bg-white/[0.06]" />
@@ -1299,7 +1299,7 @@ export function ChatCanvas({
               onClick={onOpenMobileSidebar}
               className="gap-1.5 text-zinc-300 hover:text-white"
             >
-              <PanelLeft className="w-4.5 h-4.5" />
+              <PanelLeft aria-hidden="true" className="w-4.5 h-4.5" />
               <span>Menu</span>
             </Button>
           </div>
@@ -1310,7 +1310,7 @@ export function ChatCanvas({
         />
         <div className="max-w-md space-y-5 relative z-10">
           <div className="w-12 h-12 rounded-2xl bg-agy-surface border border-white/[0.09] flex items-center justify-center mx-auto shadow-[0_8px_24px_rgba(0,0,0,0.35)] overflow-hidden">
-            <img src="/icon-192.png" alt="" aria-hidden="true" className="w-12 h-12 object-cover" />
+            <img width={48} height={48} src="/icon-192.png" alt="" aria-hidden="true" className="w-12 h-12 object-cover" />
           </div>
           <div className="space-y-2">
             <h1 className="text-xl font-semibold tracking-tight text-zinc-100">K Studio</h1>
@@ -1325,7 +1325,7 @@ export function ChatCanvas({
               onClick={() => void onCreateConversation()}
               className="gap-2 font-semibold"
             >
-              <SquarePen className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+              <SquarePen aria-hidden="true" className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
               <span>New conversation</span>
             </Button>
             <Button
@@ -1334,7 +1334,7 @@ export function ChatCanvas({
               onClick={onOpenAddProject}
               className="gap-2"
             >
-              <FolderGit2 className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-amber-400" />
+              <FolderGit2 aria-hidden="true" className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-amber-400" />
               <span>Add project</span>
             </Button>
           </div>
@@ -1531,6 +1531,11 @@ export function ChatCanvas({
   const hasAgyLiveActivity =
     isAgySession && (agyRunningTaskCount > 0 || agyRunningSubagentCount > 0 || agyWakeupActive);
   const agyArtifactNodeId = agyRuntime?.nodeId ?? session.nodeId;
+  const StatusIcon = runningTaskCount > 0 ? Activity
+    : runningSubagentCount > 0 ? Bot
+    : activeScheduleCount > 0 ? Clock
+    : hasAgyLiveActivity ? Sparkles
+    : null;
 
   return (
     <main className="flex-1 min-w-0 h-full flex flex-col bg-agy-canvas">
@@ -1550,9 +1555,9 @@ export function ChatCanvas({
               aria-label="Open sidebar"
               className={cn(TOOLBAR_BTN, "relative shrink-0 md:hidden")}
             >
-              <PanelLeft className="w-4.5 h-4.5" />
+              <PanelLeft aria-hidden="true" className="w-4.5 h-4.5" />
               {Object.keys(runningMap).length > 0 && (
-                <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
+                <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-amber-400" />
               )}
             </Button>
           )}
@@ -1575,16 +1580,17 @@ export function ChatCanvas({
                     className="inline-flex items-center gap-1 shrink-0 min-w-0 text-zinc-500"
                     title={`git:${headerBranch}`}
                   >
-                    <GitBranch className="w-3 h-3 shrink-0" />
+                    <GitBranch aria-hidden="true" className="w-3 h-3 shrink-0" />
                     <span className="truncate max-w-24 sm:max-w-40">{headerBranch}</span>
                   </span>
                 )}
               </div>
             )}
-            <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
+            <div className={cn("flex items-center gap-1.5 sm:gap-2 min-w-0", editingTitle && "rounded-lg focus-within:ring-2 focus-within:ring-agy-accent/40")}>
             {editingTitle ? (
               <input
                 autoFocus
+                onFocus={(e) => e.currentTarget.select()}
                 value={titleDraft}
                 onChange={(e) => setTitleDraft(e.target.value)}
                 onBlur={() => void commitTitle()}
@@ -1619,6 +1625,7 @@ export function ChatCanvas({
                   title="Context & Compact"
                   aria-label="Context and compact menu"
                   aria-expanded={headerMenuOpen}
+                  aria-haspopup="true"
                   style={{ paddingLeft: 8, paddingRight: 8 }}
                   className={cn(
                     TOOLBAR_BTN,
@@ -1627,35 +1634,19 @@ export function ChatCanvas({
                     isColdResumeRisk && "border-amber-400/35 text-amber-200",
                   )}
                 >
-                  <MoreVertical className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
-                  {runningTaskCount > 0 ? (
-                    <span className="absolute -top-1 -right-1 h-4 w-4 rounded-full overflow-hidden border border-amber-400/45 bg-amber-500/25 flex items-center justify-center">
-                      <span className="absolute inset-0 bg-[linear-gradient(105deg,transparent_35%,rgba(255,255,255,0.6)_50%,transparent_65%)] bg-[length:300%_100%] animate-[agy-shimmer_2.6s_linear_infinite]" />
-                      <Activity className="relative w-2.5 h-2.5 text-amber-200" />
+                  <MoreVertical aria-hidden="true" className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                  {StatusIcon && (
+                    <span className="absolute -top-1 -right-1 h-4 w-4 rounded-full bg-amber-400 text-zinc-950 font-medium flex items-center justify-center">
+                      <StatusIcon aria-hidden="true" className="w-2.5 h-2.5" />
                     </span>
-                  ) : runningSubagentCount > 0 ? (
-                    <span className="absolute -top-1 -right-1 h-4 w-4 rounded-full overflow-hidden border border-amber-400/45 bg-amber-500/25 flex items-center justify-center">
-                      <span className="absolute inset-0 bg-[linear-gradient(105deg,transparent_35%,rgba(255,255,255,0.6)_50%,transparent_65%)] bg-[length:300%_100%] animate-[agy-shimmer_2.6s_linear_infinite]" />
-                      <Bot className="relative w-2.5 h-2.5 text-amber-200" />
-                    </span>
-                  ) : activeScheduleCount > 0 ? (
-                    <span className="absolute -top-1 -right-1 h-4 w-4 rounded-full overflow-hidden border border-amber-400/45 bg-amber-500/25 flex items-center justify-center">
-                      <span className="absolute inset-0 bg-[linear-gradient(105deg,transparent_35%,rgba(255,255,255,0.6)_50%,transparent_65%)] bg-[length:300%_100%] animate-[agy-shimmer_2.6s_linear_infinite]" />
-                      <Clock className="relative w-2.5 h-2.5 text-amber-200" />
-                    </span>
-                  ) : hasAgyLiveActivity ? (
-                    <span className="absolute -top-1 -right-1 h-4 w-4 rounded-full overflow-hidden border border-amber-400/45 bg-amber-500/25 flex items-center justify-center">
-                      <span className="absolute inset-0 bg-[linear-gradient(105deg,transparent_35%,rgba(255,255,255,0.6)_50%,transparent_65%)] bg-[length:300%_100%] animate-[agy-shimmer_2.6s_linear_infinite]" />
-                      <Sparkles className="relative w-2.5 h-2.5 text-amber-200" />
-                    </span>
-                  ) : null}
+                  )}
                   {isColdResumeRisk && (
-                    <span className="absolute top-1 right-1 w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
+                    <span className="absolute top-1 right-1 w-2 h-2 rounded-full bg-amber-400" />
                   )}
                 </Button>
 
                 {headerMenuOpen && (
-                  <div className="agy-pop-in absolute right-0 top-full mt-1.5 w-72 max-w-[calc(100vw-1.5rem)] max-h-[calc(100dvh-5rem)] overflow-y-auto rounded-xl bg-agy-canvas border border-white/[0.12] shadow-[0_16px_44px_rgba(0,0,0,0.72)] p-1 z-40 space-y-0.5">
+                  <div role="group" aria-label="Context and compact" className="agy-pop-in absolute right-0 top-full mt-1.5 w-72 max-w-[calc(100vw-1.5rem)] max-h-[calc(100dvh-5rem)] overflow-y-auto overscroll-contain rounded-xl bg-agy-canvas border border-white/[0.12] shadow-[0_16px_44px_rgba(0,0,0,0.72)] p-1 z-40 space-y-0.5">
                     {/* Icon-only quick actions */}
                     <div className="flex items-center gap-1 px-1 pt-0.5 pb-1">
                       <Button
@@ -1670,7 +1661,7 @@ export function ChatCanvas({
                         aria-label="Rename title"
                         className={cn(TOOLBAR_BTN, "rounded-full")}
                       >
-                        <SquarePen className="w-4 h-4" />
+                        <SquarePen aria-hidden="true" className="w-4 h-4" />
                       </Button>
                       {!isDraftSession && (
                         <Button
@@ -1686,7 +1677,7 @@ export function ChatCanvas({
                           aria-label="Copy session ID"
                           className={cn(TOOLBAR_BTN, "rounded-full")}
                         >
-                          <Hash className="w-4 h-4" />
+                          <Hash aria-hidden="true" className="w-4 h-4" />
                         </Button>
                       )}
                       {onCompactSession && session.adapterId === "codex" && (
@@ -1707,12 +1698,12 @@ export function ChatCanvas({
                           )}
                         >
                           {isCompacting ? (
-                            <Loader2 className="w-4 h-4 animate-spin text-amber-300" />
+                            <Loader2 aria-hidden="true" className="w-4 h-4 animate-spin text-amber-300" />
                           ) : (
-                            <Minimize2 className="w-4 h-4" />
+                            <Minimize2 aria-hidden="true" className="w-4 h-4" />
                           )}
                           {isColdResumeRisk && !isCompacting && (
-                            <span className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
+                            <span className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-amber-400" />
                           )}
                         </Button>
                       )}
@@ -1728,7 +1719,7 @@ export function ChatCanvas({
                           aria-label="Open terminal"
                           className={cn(TOOLBAR_BTN, "rounded-full")}
                         >
-                          <Terminal className="w-4 h-4" />
+                          <Terminal aria-hidden="true" className="w-4 h-4" />
                         </Button>
                       )}
                       {onOpenSubagents && (
@@ -1743,9 +1734,9 @@ export function ChatCanvas({
                           aria-label="Open subagents panel"
                           className={cn(TOOLBAR_BTN, "rounded-full relative")}
                         >
-                          <Bot className="w-4 h-4" />
+                          <Bot aria-hidden="true" className="w-4 h-4" />
                           {runningSubagentCount > 0 && (
-                            <span className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
+                            <span className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-amber-400" />
                           )}
                         </Button>
                       )}
@@ -1789,14 +1780,14 @@ export function ChatCanvas({
                             } ${contextRingCircumference}`}
                           />
                         </svg>
-                        <span className="absolute inset-0 flex items-center justify-center text-[10px] font-mono font-medium text-zinc-200">
+                        <span className="absolute inset-0 flex items-center justify-center text-[10px] font-mono tabular-nums font-medium text-zinc-200">
                           {formatCompactTokens(modelContextWindow)}
                         </span>
                       </button>
                       <div className="min-w-0 space-y-0.5">
                         <div
                           className={cn(
-                            "text-[10.5px] font-mono",
+                            "text-[10.5px] font-mono tabular-nums",
                             currentContextTokens === null
                               ? "text-zinc-400"
                               : contextUsageRatio >= 0.9
@@ -1818,7 +1809,7 @@ export function ChatCanvas({
                           )}
                         </div>
                         {hitRate !== null && (
-                          <div className={cn("text-[10px] font-mono", hitToneCls)}>
+                          <div className={cn("text-[10px] font-mono tabular-nums", hitToneCls)}>
                             cache {Math.round(hitRate)}%
                           </div>
                         )}
@@ -1840,7 +1831,7 @@ export function ChatCanvas({
                           onClick={() => setShowSummaryPreview((v) => !v)}
                           className="rounded-lg px-2.5 py-1.5 text-left gap-2 text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
                         >
-                          <FileText className="w-3.5 h-3.5 mt-0.5 self-start shrink-0 text-amber-300" />
+                          <FileText aria-hidden="true" className="w-3.5 h-3.5 mt-0.5 self-start shrink-0 text-amber-300" />
                           <div className="flex-1 min-w-0 whitespace-normal">
                             <div className="text-xs font-medium leading-tight">
                               {session.handoverKind === "revert"
@@ -1867,6 +1858,7 @@ export function ChatCanvas({
                             </div>
                           </div>
                           <ChevronDown
+                            aria-hidden="true"
                             className={cn(
                               "w-3 h-3 mt-1 self-start text-zinc-500 shrink-0 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
                               !showSummaryPreview && "-rotate-90",
@@ -1874,7 +1866,7 @@ export function ChatCanvas({
                           />
                         </Button>
                         <MenuCollapse open={showSummaryPreview}>
-                          <pre className="mx-1 mb-1 max-h-48 overflow-y-auto whitespace-pre-wrap text-[10px] font-mono text-zinc-300 bg-black/30 border border-white/[0.06] rounded-lg p-2 leading-relaxed">
+                          <pre className="mx-1 mb-1 max-h-48 overflow-y-auto overscroll-contain whitespace-pre-wrap text-[10px] font-mono text-zinc-300 bg-black/30 border border-white/[0.06] rounded-lg p-2 leading-relaxed">
                             {session.compactedSummary}
                           </pre>
                         </MenuCollapse>
@@ -1998,7 +1990,7 @@ export function ChatCanvas({
                                         sub.status === "running"
                                           ? "bg-amber-400 animate-pulse"
                                           : sub.status === "queued"
-                                            ? "bg-amber-300/70 animate-pulse"
+                                            ? "bg-amber-300/70"
                                             : sub.status === "completed"
                                               ? "bg-emerald-400"
                                               : sub.status === "error"
@@ -2059,9 +2051,9 @@ export function ChatCanvas({
                                       className="p-1.5 rounded-md text-zinc-500 hover:text-rose-200 hover:bg-rose-500/20 shrink-0 transition-colors disabled:opacity-50"
                                     >
                                       {stoppingSubagentId === sub.id ? (
-                                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                        <Loader2 aria-hidden="true" className="w-3.5 h-3.5 animate-spin" />
                                       ) : (
-                                        <Square className="w-3 h-3 fill-current" />
+                                        <Square aria-hidden="true" className="w-3 h-3 fill-current" />
                                       )}
                                     </button>
                                   )}
@@ -2084,9 +2076,9 @@ export function ChatCanvas({
                                       className="p-1.5 rounded-md text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.08] shrink-0 transition-colors disabled:opacity-50"
                                     >
                                       {closingSubagentId === sub.id ? (
-                                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                        <Loader2 aria-hidden="true" className="w-3.5 h-3.5 animate-spin" />
                                       ) : (
-                                        <Archive className="w-3.5 h-3.5" />
+                                        <Archive aria-hidden="true" className="w-3.5 h-3.5" />
                                       )}
                                     </button>
                                   )}
@@ -2103,12 +2095,14 @@ export function ChatCanvas({
                                     className="flex-1 min-w-0 flex items-center gap-2 rounded-lg px-2 py-1.5 text-left text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100 transition-colors"
                                   >
                                     <ChevronDown
+                                      aria-hidden="true"
                                       className={cn(
                                         "w-3 h-3 text-zinc-500 shrink-0 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
                                         !menuSections.subagents && "-rotate-90",
                                       )}
                                     />
                                     <Bot
+                                      aria-hidden="true"
                                       className={cn(
                                         "w-3.5 h-3.5 shrink-0",
                                         openSubagents.length > 0 || runningSubagentCount > 0
@@ -2132,7 +2126,7 @@ export function ChatCanvas({
                                         className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse shrink-0"
                                       />
                                     )}
-                                    <span className="px-1.5 py-px rounded-full bg-zinc-700 text-zinc-100 text-[10px] font-mono">
+                                    <span className="px-1.5 py-px rounded-full bg-zinc-700 text-zinc-100 text-[10px] font-mono font-medium tabular-nums">
                                       {subagentCountText}
                                     </span>
                                   </button>
@@ -2147,7 +2141,7 @@ export function ChatCanvas({
                                       aria-label="Open subagents split panel"
                                       className="p-1.5 rounded-md text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.08] shrink-0 transition-colors"
                                     >
-                                      <ExternalLink className="w-3 h-3" />
+                                      <ExternalLink aria-hidden="true" className="w-3 h-3" />
                                     </button>
                                   )}
                                 </div>
@@ -2159,22 +2153,24 @@ export function ChatCanvas({
                                         : "Chưa có subagent nào"}
                                     </div>
                                   ) : (
-                                    <div className="max-h-56 overflow-y-auto space-y-0.5">
+                                    <div className="max-h-56 overflow-y-auto overscroll-contain space-y-0.5">
                                       {openSubagents.map((sub) => renderSubagentRow(sub))}
                                       {archivedSubagents.length > 0 && (
                                         <div className={openSubagents.length > 0 ? "pt-1 mt-1 border-t border-white/[0.06]" : ""}>
                                           <button
                                             type="button"
+                                            aria-expanded={showArchivedSubagents}
                                             onClick={() => setShowArchivedSubagents((v) => !v)}
                                             className="w-full flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[10.5px] text-zinc-500 hover:text-zinc-300 hover:bg-white/[0.04] transition-colors"
                                           >
                                             <ChevronRight
+                                              aria-hidden="true"
                                               className={cn(
                                                 "w-3 h-3 shrink-0 transition-transform duration-150",
                                                 showArchivedSubagents && "rotate-90",
                                               )}
                                             />
-                                            <Archive className="w-3 h-3 shrink-0 opacity-80" />
+                                            <Archive aria-hidden="true" className="w-3 h-3 shrink-0 opacity-80" />
                                             <span className="flex-1 text-left">
                                               Đã lưu trữ ({archivedSubagents.length})
                                             </span>
@@ -2203,12 +2199,14 @@ export function ChatCanvas({
                                 className="flex-1 min-w-0 flex items-center gap-2 rounded-lg px-2 py-1.5 text-left text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100 transition-colors"
                               >
                                 <ChevronDown
+                                  aria-hidden="true"
                                   className={cn(
                                     "w-3 h-3 text-zinc-500 shrink-0 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
                                     !menuSections.tasks && "-rotate-90",
                                   )}
                                 />
                                 <Activity
+                                  aria-hidden="true"
                                   className={cn(
                                     "w-3.5 h-3.5 shrink-0",
                                     tasks.length > 0 ? "text-amber-300" : "text-zinc-500",
@@ -2231,10 +2229,10 @@ export function ChatCanvas({
                                 {wakeupPaused && (
                                   <span
                                     title="Wakeups paused"
-                                    className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse shrink-0"
+                                    className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"
                                   />
                                 )}
-                                <span className="px-1.5 py-px rounded-full bg-zinc-700 text-zinc-100 text-[10px] font-mono">
+                                <span className="px-1.5 py-px rounded-full bg-zinc-700 text-zinc-100 text-[10px] font-mono font-medium tabular-nums">
                                   {tasks.length}
                                 </span>
                               </button>
@@ -2249,7 +2247,7 @@ export function ChatCanvas({
                                   aria-label="Open tasks drawer"
                                   className="p-1.5 rounded-md text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.08] shrink-0 transition-colors"
                                 >
-                                  <ExternalLink className="w-3 h-3" />
+                                  <ExternalLink aria-hidden="true" className="w-3 h-3" />
                                 </button>
                               )}
                             </div>
@@ -2259,7 +2257,7 @@ export function ChatCanvas({
                                   Chưa có task nào
                                 </div>
                               ) : (
-                                <div className="max-h-48 overflow-y-auto space-y-0.5">
+                                <div className="max-h-48 overflow-y-auto overscroll-contain space-y-0.5">
                                   {tasks.map((t) => (
                                     <Button
                                       key={t.id}
@@ -2322,12 +2320,14 @@ export function ChatCanvas({
                                 className="flex-1 min-w-0 flex items-center gap-2 rounded-lg px-2 py-1.5 text-left text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100 transition-colors"
                               >
                                 <ChevronDown
+                                  aria-hidden="true"
                                   className={cn(
                                     "w-3 h-3 text-zinc-500 shrink-0 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
                                     !menuSections.schedules && "-rotate-90",
                                   )}
                                 />
                                 <Clock
+                                  aria-hidden="true"
                                   className={cn(
                                     "w-3.5 h-3.5 shrink-0",
                                     schedules.length > 0 || activeScheduleCount > 0
@@ -2348,10 +2348,10 @@ export function ChatCanvas({
                                 {activeScheduleCount > 0 && (
                                   <span
                                     title={`${activeScheduleCount} active`}
-                                    className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse shrink-0"
+                                    className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0"
                                   />
                                 )}
-                                <span className="px-1.5 py-px rounded-full bg-zinc-700 text-zinc-100 text-[10px] font-mono">
+                                <span className="px-1.5 py-px rounded-full bg-zinc-700 text-zinc-100 text-[10px] font-mono font-medium tabular-nums">
                                   {schedCountText}
                                 </span>
                               </button>
@@ -2366,7 +2366,7 @@ export function ChatCanvas({
                                   aria-label="Open schedules in tasks drawer"
                                   className="p-1.5 rounded-md text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.08] shrink-0 transition-colors"
                                 >
-                                  <ExternalLink className="w-3 h-3" />
+                                  <ExternalLink aria-hidden="true" className="w-3 h-3" />
                                 </button>
                               )}
                             </div>
@@ -2376,7 +2376,7 @@ export function ChatCanvas({
                                   Chưa có lịch hẹn nào
                                 </div>
                               ) : (
-                                <div className="max-h-48 overflow-y-auto space-y-0.5">
+                                <div className="max-h-48 overflow-y-auto overscroll-contain space-y-0.5">
                                   {sortedSchedules.map((j) => (
                                     <div
                                       key={j.id}
@@ -2394,7 +2394,7 @@ export function ChatCanvas({
                                           className={cn(
                                             "w-1.5 h-1.5 rounded-full shrink-0 mt-[5px]",
                                             j.status === "active"
-                                              ? "bg-emerald-400 animate-pulse"
+                                              ? "bg-emerald-400"
                                               : j.status === "cancelled"
                                                 ? "bg-rose-400"
                                                 : "bg-zinc-500",
@@ -2451,9 +2451,9 @@ export function ChatCanvas({
                                           className="p-1.5 rounded-md text-zinc-500 hover:text-rose-200 hover:bg-rose-500/20 shrink-0 transition-colors disabled:opacity-50"
                                         >
                                           {cancellingScheduleId === j.id ? (
-                                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                            <Loader2 aria-hidden="true" className="w-3.5 h-3.5 animate-spin" />
                                           ) : (
-                                            <X className="w-3.5 h-3.5" />
+                                            <X aria-hidden="true" className="w-3.5 h-3.5" />
                                           )}
                                         </button>
                                       )}
@@ -2473,12 +2473,14 @@ export function ChatCanvas({
                               className="w-full flex items-center gap-2 rounded-lg px-2 py-1.5 text-left text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100 transition-colors"
                             >
                               <ChevronDown
+                                aria-hidden="true"
                                 className={cn(
                                   "w-3 h-3 text-zinc-500 shrink-0 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
                                   !menuSections.attachments && "-rotate-90",
                                 )}
                               />
                               <Paperclip
+                                aria-hidden="true"
                                 className={cn(
                                   "w-3.5 h-3.5 shrink-0",
                                   sessionAttachments.length > 0 ? "text-amber-300" : "text-zinc-500",
@@ -2495,9 +2497,9 @@ export function ChatCanvas({
                                 Attachments
                               </span>
                               {attachmentsLoading ? (
-                                <Loader2 className="w-3 h-3 animate-spin text-zinc-500 shrink-0" />
+                                <Loader2 aria-hidden="true" className="w-3 h-3 animate-spin text-zinc-500 shrink-0" />
                               ) : (
-                                <span className="px-1.5 py-px rounded-full bg-zinc-700 text-zinc-100 text-[10px] font-mono">
+                                <span className="px-1.5 py-px rounded-full bg-zinc-700 text-zinc-100 text-[10px] font-mono font-medium tabular-nums">
                                   {sessionAttachments.length}
                                 </span>
                               )}
@@ -2512,7 +2514,7 @@ export function ChatCanvas({
                                   Chưa có tệp nào
                                 </div>
                               ) : (
-                                <div className="max-h-52 overflow-y-auto space-y-0.5">
+                                <div className="max-h-52 overflow-y-auto overscroll-contain space-y-0.5">
                                   {sessionAttachments.map((item) => {
                                     const assetUrl = buildApiAssetUrl(item.previewUrl);
                                     const kind =
@@ -2530,25 +2532,27 @@ export function ChatCanvas({
                                       kind === "image" ? (
                                         <img
                                           src={assetUrl}
+                                          width={28}
+                                          height={28}
                                           alt={item.name}
                                           loading="lazy"
                                           className="w-7 h-7 rounded-md object-cover border border-white/[0.1] bg-agy-code shrink-0"
                                         />
                                       ) : kind === "video" || kind === "audio" ? (
                                         <span className="w-7 h-7 rounded-md bg-coastal-900/70 border border-coastal-400/20 flex items-center justify-center shrink-0">
-                                          <Play className="w-3 h-3 text-coastal-300" />
+                                          <Play aria-hidden="true" className="w-3 h-3 text-coastal-300" />
                                         </span>
                                       ) : kind === "spreadsheet" ? (
                                         <span className="w-7 h-7 rounded-md bg-white/[0.04] border border-white/[0.08] flex items-center justify-center shrink-0">
-                                          <FileSpreadsheet className="w-3.5 h-3.5 text-amber-300" />
+                                          <FileSpreadsheet aria-hidden="true" className="w-3.5 h-3.5 text-amber-300" />
                                         </span>
                                       ) : kind === "binary" ? (
                                         <span className="w-7 h-7 rounded-md bg-white/[0.04] border border-white/[0.08] flex items-center justify-center shrink-0">
-                                          <Paperclip className="w-3.5 h-3.5 text-zinc-300" />
+                                          <Paperclip aria-hidden="true" className="w-3.5 h-3.5 text-zinc-300" />
                                         </span>
                                       ) : (
                                         <span className="w-7 h-7 rounded-md bg-white/[0.04] border border-white/[0.08] flex items-center justify-center shrink-0">
-                                          <FileText className="w-3.5 h-3.5 text-amber-300" />
+                                          <FileText aria-hidden="true" className="w-3.5 h-3.5 text-amber-300" />
                                         </span>
                                       );
                                     const body = (
@@ -2604,7 +2608,7 @@ export function ChatCanvas({
                                           aria-label={`Download ${item.name}`}
                                           className="p-1.5 rounded-md text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.08] shrink-0 transition-colors"
                                         >
-                                          <Download className="w-3.5 h-3.5" />
+                                          <Download aria-hidden="true" className="w-3.5 h-3.5" />
                                         </a>
                                       </div>
                                     );
@@ -2640,7 +2644,7 @@ export function ChatCanvas({
                   "border-amber-400/35 bg-amber-500/15 text-amber-200 hover:bg-amber-500/20 hover:text-amber-100",
               )}
             >
-              <PanelRight className="w-4.5 h-4.5 sm:w-3.5 sm:h-3.5" />
+              <PanelRight aria-hidden="true" className="w-4.5 h-4.5 sm:w-3.5 sm:h-3.5" />
               <span className="hidden sm:inline">Workspace</span>
             </Button>
           </div>
@@ -2676,6 +2680,8 @@ export function ChatCanvas({
             <div className="flex flex-col items-center justify-center text-center select-none pb-8">
               <img
                 src="/favicon-dark.svg"
+                width={48}
+                height={48}
                 alt=""
                 aria-hidden="true"
                 className="w-12 h-12 mb-5 opacity-95 drop-shadow-[0_8px_20px_rgba(0,0,0,0.45)]"
@@ -2697,8 +2703,8 @@ export function ChatCanvas({
                   >
                     {loadingOlderTurns ? (
                       <>
-                        <Loader2 className="w-3 h-3 animate-spin text-amber-400" />
-                        <span className="agy-shimmer-text">Loading earlier turns...</span>
+                        <Loader2 aria-hidden="true" className="w-3 h-3 animate-spin text-amber-400" />
+                        <span className="agy-shimmer-text">Loading earlier turns…</span>
                       </>
                     ) : (
                       <span>
@@ -2749,7 +2755,7 @@ export function ChatCanvas({
                       >
                         <div className="h-px flex-1 bg-white/[0.07]" />
                         <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-zinc-700 text-zinc-100 text-[11px] font-medium">
-                          <ArrowLeftRight className="w-3 h-3" />
+                          <ArrowLeftRight aria-hidden="true" className="w-3 h-3" />
                           <span>Chuyển sang {providerDisplayName(turnFamily)}</span>
                         </span>
                         <div className="h-px flex-1 bg-white/[0.07]" />
@@ -2928,7 +2934,7 @@ export function ChatCanvas({
         {revertTarget && session && (
           <div className="p-4 sm:p-5 space-y-3">
             <div className="flex items-center gap-2 text-zinc-100">
-              <Undo2 className="w-4 h-4 text-amber-300 shrink-0" />
+              <Undo2 aria-hidden="true" className="w-4 h-4 text-amber-300 shrink-0" />
               <h3 className="text-sm font-semibold">
                 Revert về trước turn #{revertTarget.seq}?
               </h3>
@@ -2951,7 +2957,7 @@ export function ChatCanvas({
                 Lưu ý: file trên đĩa đã bị agent sửa trong các turn bị xoá sẽ KHÔNG được rollback.
               </p>
             </div>
-            <div className="max-h-24 overflow-y-auto rounded-lg border border-white/[0.07] bg-white/[0.03] px-2.5 py-2 text-[11px] text-zinc-300 whitespace-pre-wrap break-words">
+            <div className="max-h-24 overflow-y-auto overscroll-contain rounded-lg border border-white/[0.07] bg-white/[0.03] px-2.5 py-2 text-[11px] text-zinc-300 whitespace-pre-wrap break-words">
               {revertTarget.prompt.slice(0, 600)}
               {revertTarget.prompt.length > 600 ? "…" : ""}
             </div>
@@ -2978,9 +2984,9 @@ export function ChatCanvas({
                 }}
               >
                 {reverting ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <Loader2 aria-hidden="true" className="w-3.5 h-3.5 animate-spin" />
                 ) : (
-                  <Undo2 className="w-3.5 h-3.5" />
+                  <Undo2 aria-hidden="true" className="w-3.5 h-3.5" />
                 )}
                 <span>Revert</span>
               </Button>

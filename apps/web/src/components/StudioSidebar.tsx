@@ -179,6 +179,7 @@ function ShowMoreButton({
       className="text-zinc-500 hover:text-zinc-300"
     >
       <ChevronDown
+        aria-hidden="true"
         className={cn(
           "w-3 h-3 shrink-0 transition-transform duration-200",
           expanded && "rotate-180",
@@ -584,10 +585,11 @@ export function StudioSidebar({
       return (
         <div
           key={rowKey}
-          className="px-2 py-1 flex items-center gap-1 rounded-lg bg-agy-elevated border border-amber-400/50"
+          className="px-2 py-1 flex items-center gap-1 rounded-lg bg-agy-elevated border border-amber-400/50 focus-within:ring-2 focus-within:ring-agy-accent/40"
         >
           <input
             autoFocus
+            onFocus={(e) => e.currentTarget.select()}
             value={draftTitle}
             onChange={(e) => setDraftTitle(e.target.value)}
             onKeyDown={(e) => {
@@ -603,7 +605,7 @@ export function StudioSidebar({
             aria-label="Save title"
             className="text-amber-300 hover:text-amber-200 hover:bg-amber-500/15"
           >
-            <Check className="w-4 h-4 md:w-3.5 md:h-3.5" />
+            <Check aria-hidden="true" className="w-4 h-4 md:w-3.5 md:h-3.5" />
           </Button>
           <Button
             variant="bare"
@@ -612,7 +614,7 @@ export function StudioSidebar({
             aria-label="Cancel rename"
             className="text-zinc-500 hover:text-zinc-300"
           >
-            <X className="w-4 h-4 md:w-3.5 md:h-3.5" />
+            <X aria-hidden="true" className="w-4 h-4 md:w-3.5 md:h-3.5" />
           </Button>
         </div>
       );
@@ -621,22 +623,7 @@ export function StudioSidebar({
     return (
       <div
         key={rowKey}
-        role="button"
-        tabIndex={0}
-        onClick={() => {
-          onSelectSession(s.id);
-          onCloseMobile?.();
-        }}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" || e.key === " ") {
-            e.preventDefault();
-            onSelectSession(s.id);
-            onCloseMobile?.();
-          }
-        }}
-        className={`group relative pl-2 pr-10 md:pr-8 rounded-lg cursor-pointer flex items-center gap-1.5 transition-colors duration-150 ${
-          options.showOriginBadge ? "py-1.5 min-h-[42px] md:min-h-[46px]" : "min-h-9 py-1.5 md:py-0"
-        } ${
+        className={`group relative rounded-lg flex items-stretch transition-colors duration-150 ${
           isActive
             ? "bg-white/[0.085] text-zinc-50"
             : isMenuOpen
@@ -648,57 +635,72 @@ export function StudioSidebar({
                 : "text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.045]"
         }`}
       >
-        <div className="flex-1 min-w-0">
-          <div
-            className={`text-[13px] md:text-[13.5px] leading-snug flex items-center gap-1.5 min-w-0 ${
-              !isActive && unread && !rt ? "font-semibold" : ""
-            }`}
-          >
-            {s.pinned && !options.hidePinIcon && (
-              <Pin className="w-3 h-3 text-amber-300/80 shrink-0" aria-label="Pinned" />
-            )}
-            <span className={`truncate ${rt ? "agy-shimmer-text max-w-full" : ""}`}>
-              {s.title}
-            </span>
-          </div>
-          {options.showOriginBadge && (
-            <div className="flex items-center gap-1.5 mt-0.5 min-w-0 font-normal text-[10.5px] md:text-[11px] text-zinc-500 leading-tight">
-              <span
-                className={
-                  modelLabel ? "shrink-0 max-w-[42%] truncate" : "min-w-0 truncate"
-                }
-              >
-                {s.kind === "project" ? (s.projectName ?? "Project") : "Conversation"}
-              </span>
-              {modelLabel && (
+        <button
+          type="button"
+          aria-current={isActive ? "true" : undefined}
+          className={`flex-1 min-w-0 text-left flex items-center cursor-pointer gap-1.5 pl-2 pr-10 md:pr-8 rounded-lg ${
+            options.showOriginBadge ? "py-1.5 min-h-[42px] md:min-h-[46px]" : "min-h-9 py-1.5 md:py-0"
+          }`}
+          onClick={() => {
+            onSelectSession(s.id);
+            onCloseMobile?.();
+          }}
+        >
+          <span className="flex-1 min-w-0">
+            <span
+              className={`text-[13px] md:text-[13.5px] leading-snug flex items-center gap-1.5 min-w-0 ${
+                !isActive && unread && !rt ? "font-semibold" : ""
+              }`}
+            >
+              {s.pinned && !options.hidePinIcon && (
                 <>
-                  <span className="shrink-0">·</span>
-                  <span className="min-w-0 truncate text-zinc-400/90" title={modelLabel}>
-                    {modelLabel}
-                  </span>
+                  <Pin aria-hidden="true" className="w-3 h-3 text-amber-300/80 shrink-0" />
+                  <span className="sr-only">Đã ghim</span>
                 </>
               )}
-              <span className="shrink-0">·</span>
-              <span className="shrink-0">{formatRelativeTime(s.lastMessageAt)}</span>
-            </div>
+              <span className={`truncate ${rt ? "agy-shimmer-text max-w-full" : ""}`}>
+                {s.title}
+              </span>
+            </span>
+            {options.showOriginBadge && (
+              <span className="flex items-center gap-1.5 mt-0.5 min-w-0 font-normal text-[10.5px] md:text-[11px] text-zinc-500 leading-tight">
+                <span
+                  className={
+                    modelLabel ? "shrink-0 max-w-[42%] truncate" : "min-w-0 truncate"
+                  }
+                >
+                  {s.kind === "project" ? (s.projectName ?? "Project") : "Conversation"}
+                </span>
+                {modelLabel && (
+                  <>
+                    <span aria-hidden="true" className="shrink-0">·</span>
+                    <span className="min-w-0 truncate text-zinc-400/90" title={modelLabel}>
+                      {modelLabel}
+                    </span>
+                  </>
+                )}
+                <span aria-hidden="true" className="shrink-0">·</span>
+                <span className="shrink-0">{formatRelativeTime(s.lastMessageAt)}</span>
+              </span>
+            )}
+          </span>
+
+          {((s.runningTaskCount ?? 0) > 0 || (s.activeScheduleCount ?? 0) > 0) && (
+            <span
+              className="shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-amber-400 text-zinc-950 text-[10px] leading-none font-mono font-medium tabular-nums"
+              title={`${s.runningTaskCount ?? 0} background task(s), ${s.activeScheduleCount ?? 0} schedule(s)`}
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-zinc-950/65 animate-pulse" />
+              {(s.runningTaskCount ?? 0) + (s.activeScheduleCount ?? 0)}
+            </span>
           )}
-        </div>
 
-        {((s.runningTaskCount ?? 0) > 0 || (s.activeScheduleCount ?? 0) > 0) && (
-          <span
-            className="shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-amber-400 text-zinc-950 text-[10px] leading-none font-mono font-medium tabular-nums"
-            title={`${s.runningTaskCount ?? 0} background task(s), ${s.activeScheduleCount ?? 0} schedule(s)`}
-          >
-            <span className="w-1.5 h-1.5 rounded-full bg-zinc-950/65 animate-pulse" />
-            {(s.runningTaskCount ?? 0) + (s.activeScheduleCount ?? 0)}
-          </span>
-        )}
-
-        {!options.showOriginBadge && !rt && (
-          <span className="font-normal text-[10.5px] text-zinc-600 shrink-0 tabular-nums">
-            {formatRelativeTime(s.lastMessageAt)}
-          </span>
-        )}
+          {!options.showOriginBadge && !rt && (
+            <span className="font-normal text-[10.5px] text-zinc-500 shrink-0 tabular-nums">
+              {formatRelativeTime(s.lastMessageAt)}
+            </span>
+          )}
+        </button>
 
         <Button
           size="icon-sm"
@@ -733,11 +735,13 @@ export function StudioSidebar({
               : "opacity-100 text-zinc-500 hover:text-zinc-100",
           )}
         >
-          <MoreVertical className="w-3.5 h-3.5" />
+          <MoreVertical aria-hidden="true" className="w-3.5 h-3.5" />
         </Button>
       </div>
     );
   };
+
+  const expandedContentHidden = (collapsed && !isMobile) || (isMobile && !mobileOpen);
 
   return (
     <aside
@@ -766,7 +770,7 @@ export function StudioSidebar({
           title="Expand Sidebar"
           aria-label="Expand Sidebar"
         >
-          <PanelLeftOpen className="w-4 h-4" />
+          <PanelLeftOpen aria-hidden="true" className="w-4 h-4" />
         </Button>
 
         <Button
@@ -777,9 +781,9 @@ export function StudioSidebar({
           aria-label={`Node: ${workspaceLabel}`}
         >
           {workspaceNode?.isVps ? (
-            <Server className="w-4 h-4 text-amber-300" />
+            <Server aria-hidden="true" className="w-4 h-4 text-amber-300" />
           ) : (
-            <Laptop className="w-4 h-4 text-amber-300" />
+            <Laptop aria-hidden="true" className="w-4 h-4 text-amber-300" />
           )}
         </Button>
 
@@ -791,7 +795,7 @@ export function StudioSidebar({
           title="New Conversation"
           aria-label="New Conversation"
         >
-          <SquarePen className="w-4 h-4" />
+          <SquarePen aria-hidden="true" className="w-4 h-4" />
         </Button>
 
         <Button
@@ -801,7 +805,7 @@ export function StudioSidebar({
           title="Add Project"
           aria-label="Add Project"
         >
-          <FolderPlus className="w-4 h-4" />
+          <FolderPlus aria-hidden="true" className="w-4 h-4" />
         </Button>
 
         {runningSessions.length > 0 && (
@@ -811,10 +815,11 @@ export function StudioSidebar({
             tabIndex={collapsed ? 0 : -1}
             onClick={onToggleCollapsed}
             title={`${runningSessions.length} session(s) running`}
+            aria-label={`${runningSessions.length} phiên đang chạy`}
             className="mt-1 relative border border-amber-300/20 bg-amber-500/12 text-amber-200 hover:bg-amber-500/20"
           >
-            <Loader2 className="w-4 h-4 animate-spin" />
-            <span className="absolute -top-1 -right-1 text-[9px] font-mono px-1 rounded-full bg-amber-400 text-zinc-950 font-semibold">
+            <Loader2 aria-hidden="true" className="w-4 h-4 animate-spin" />
+            <span className="absolute -top-1 -right-1 text-[9px] font-mono tabular-nums px-1 rounded-full bg-amber-400 text-zinc-950 font-semibold">
               {runningSessions.length}
             </span>
           </Button>
@@ -824,9 +829,9 @@ export function StudioSidebar({
           {concurrencyBadge.show && (
             <div
               title={concurrencyBadge.title}
-              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-amber-400 text-zinc-950 text-[10px] font-mono font-medium"
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-amber-400 text-zinc-950 text-[10px] font-mono tabular-nums font-medium"
             >
-              <Loader2 className="w-3 h-3 animate-spin" />
+              <Loader2 aria-hidden="true" className="w-3 h-3 animate-spin" />
               {concurrencyBadge.queued > 0 && <span>{concurrencyBadge.queued}</span>}
             </div>
           )}
@@ -837,7 +842,7 @@ export function StudioSidebar({
             title="Logs & LLM Wire Inspector"
             aria-label="Logs & LLM Wire Inspector"
           >
-            <ScrollText className="w-4 h-4" />
+            <ScrollText aria-hidden="true" className="w-4 h-4" />
           </Button>
           <Button
             size="icon-md"
@@ -847,14 +852,15 @@ export function StudioSidebar({
             aria-label="Settings"
             className="relative"
           >
-            <Settings className="w-4 h-4" />
+            <Settings aria-hidden="true" className="w-4 h-4" />
           </Button>
         </div>
       </div>
 
       {/* Expanded Sidebar Content */}
       <div
-        aria-hidden={collapsed && !isMobile}
+        aria-hidden={expandedContentHidden}
+        inert={expandedContentHidden}
         style={{ width: isMobile ? "100%" : `${width}px` }}
         className={`h-full flex flex-col transition-opacity duration-150 ${
           collapsed && !isMobile
@@ -870,9 +876,9 @@ export function StudioSidebar({
             {concurrencyBadge.show && (
               <span
                 title={concurrencyBadge.title}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-400 text-zinc-950 text-[10px] font-mono font-medium shrink-0"
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-400 text-zinc-950 text-[10px] font-mono tabular-nums font-medium shrink-0"
               >
-                <Loader2 className="w-3 h-3 animate-spin" />
+                <Loader2 aria-hidden="true" className="w-3 h-3 animate-spin" />
                 <span>Queue{concurrencyBadge.queued > 0 ? ` ${concurrencyBadge.queued}` : ""}</span>
               </span>
             )}
@@ -883,7 +889,7 @@ export function StudioSidebar({
               title="New Conversation"
               aria-label="New Conversation"
             >
-              <SquarePen className="w-4 h-4" />
+              <SquarePen aria-hidden="true" className="w-4 h-4" />
             </Button>
             <Button
               size="icon-md"
@@ -892,7 +898,7 @@ export function StudioSidebar({
               aria-label={isMobile ? "Close Sidebar" : "Collapse Sidebar"}
               className={cn(TOOLBAR_BTN, "text-zinc-400")}
             >
-              <PanelLeftClose className="w-4 h-4" />
+              <PanelLeftClose aria-hidden="true" className="w-4 h-4" />
             </Button>
           </div>
         </div>
@@ -910,9 +916,9 @@ export function StudioSidebar({
           >
             <span className="flex items-center gap-2 min-w-0">
               {workspaceNode?.isVps ? (
-                <Server className="w-4 h-4 text-amber-300 shrink-0" />
+                <Server aria-hidden="true" className="w-4 h-4 text-amber-300 shrink-0" />
               ) : (
-                <Laptop className="w-4 h-4 text-amber-300 shrink-0" />
+                <Laptop aria-hidden="true" className="w-4 h-4 text-amber-300 shrink-0" />
               )}
               <span className="truncate font-semibold text-[13px] text-zinc-100">
                 {workspaceLabel}
@@ -922,12 +928,13 @@ export function StudioSidebar({
               )}
               {!wsConnected && (
                 <span
-                  title="Reconnecting..."
+                  title="Reconnecting…"
                   className="w-1.5 h-1.5 rounded-full shrink-0 bg-amber-400 animate-pulse"
                 />
               )}
             </span>
             <ChevronDown
+              aria-hidden="true"
               className={cn(
                 "w-3.5 h-3.5 text-zinc-500 shrink-0 transition-transform duration-150",
                 workspaceMenuOpen && "rotate-180",
@@ -944,74 +951,71 @@ export function StudioSidebar({
               return (
                 <div
                   key={n.id}
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => {
-                    setWorkspaceMenuOpen(false);
-                    onSelectWorkspace(n.id);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      setWorkspaceMenuOpen(false);
-                      onSelectWorkspace(n.id);
-                    }
-                  }}
                   className={cn(
-                    "w-full rounded-full px-2.5 py-2 text-left flex items-center gap-2.5 cursor-pointer transition-colors",
+                    "w-full rounded-full px-2.5 py-2 text-left flex items-center gap-2.5 transition-colors",
                     workspaceNodeId === n.id
                       ? "bg-white/[0.08] text-zinc-100"
                       : "text-zinc-300 hover:bg-white/[0.05]",
                   )}
                 >
-                  <span className={cn("w-1.5 h-1.5 rounded-full shrink-0", pm.dotClass)} />
-                  <span className="flex-1 min-w-0">
-                    <span className="flex items-center gap-1.5 min-w-0">
-                      <span
-                        className={cn(
-                          "text-xs font-medium truncate",
-                          runningNodeIds.has(n.id) && "agy-shimmer-text max-w-full",
-                        )}
-                      >
-                        {n.name}
-                      </span>
-                      {n.isVps && (
-                        <span className="px-1.5 py-px rounded-full bg-amber-400 text-zinc-950 text-[9.5px] font-mono font-medium shrink-0">
-                          VPS
-                        </span>
-                      )}
-                      {n.powerState && n.powerState !== "active" && n.powerState !== "offline" && (
+                  <button
+                    type="button"
+                    className="flex-1 min-w-0 text-left flex items-center cursor-pointer gap-2.5 rounded-full -my-2 py-2 -ml-2.5 pl-2.5"
+                    onClick={() => {
+                      setWorkspaceMenuOpen(false);
+                      onSelectWorkspace(n.id);
+                    }}
+                  >
+                    <span className={cn("w-1.5 h-1.5 rounded-full shrink-0", pm.dotClass)} />
+                    <span className="flex-1 min-w-0">
+                      <span className="flex items-center gap-1.5 min-w-0">
                         <span
                           className={cn(
-                            "px-1.5 py-px rounded-full text-[9.5px] font-mono font-medium shrink-0",
-                            pm.badgeClass,
+                            "text-xs font-medium truncate",
+                            runningNodeIds.has(n.id) && "agy-shimmer-text max-w-full",
                           )}
                         >
-                          {pm.label}
+                          {n.name}
                         </span>
-                      )}
+                        {n.isVps && (
+                          <span className="px-1.5 py-px rounded-full bg-amber-400 text-zinc-950 text-[9.5px] font-mono tabular-nums font-medium shrink-0">
+                            VPS
+                          </span>
+                        )}
+                        {n.powerState && n.powerState !== "active" && n.powerState !== "offline" && (
+                          <span
+                            className={cn(
+                              "px-1.5 py-px rounded-full text-[9.5px] font-mono tabular-nums font-medium shrink-0",
+                              pm.badgeClass,
+                            )}
+                          >
+                            {pm.label}
+                          </span>
+                        )}
+                      </span>
+                      <span className="block text-[10.5px] text-zinc-500 truncate">
+                        {n.hostname || n.id}
+                        {n.platform ? <> <span aria-hidden="true">·</span> {n.platform}</> : ""}
+                      </span>
                     </span>
-                    <span className="block text-[10.5px] text-zinc-500 truncate">
-                      {n.hostname || n.id}
-                      {n.platform ? ` · ${n.platform}` : ""}
-                    </span>
-                  </span>
+                  </button>
                   {wakeable && onWakeNode && (
                     <Button
                       size="icon-xs"
                       variant="subtle"
                       title={`Wake ${n.name}`}
+                      aria-label={`Wake ${n.name}`}
                       onClick={(e) => {
                         e.stopPropagation();
                         setWorkspaceMenuOpen(false);
                         onWakeNode(n);
                       }}
                     >
-                      <Zap className="w-3 h-3 text-amber-300" />
+                      <Zap aria-hidden="true" className="w-3 h-3 text-amber-300" />
                     </Button>
                   )}
                   {workspaceNodeId === n.id && (
-                    <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                    <Check aria-hidden="true" className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                   )}
                 </div>
               );
@@ -1033,8 +1037,8 @@ export function StudioSidebar({
                 }}
                 className="gap-2"
               >
-                <Laptop className="w-3.5 h-3.5" />
-                <span>Manage nodes...</span>
+                <Laptop aria-hidden="true" className="w-3.5 h-3.5" />
+                <span>Manage nodes…</span>
               </Button>
             </div>
           </div>
@@ -1046,16 +1050,16 @@ export function StudioSidebar({
         onScroll={() => {
           if (openMenu) positionMenu();
         }}
-        className="flex-1 min-h-0 overflow-y-auto px-1.5 pb-2 md:pb-3 space-y-2.5 md:space-y-3.5 [&>section+section]:pt-2.5 md:[&>section+section]:pt-3.5 [&>section+section]:border-t [&>section+section]:border-white/[0.08] scrollbar-none [&::-webkit-scrollbar]:hidden"
+        className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-1.5 pb-2 md:pb-3 space-y-2.5 md:space-y-3.5 [&>section+section]:pt-2.5 md:[&>section+section]:pt-3.5 [&>section+section]:border-t [&>section+section]:border-white/[0.08] scrollbar-none [&::-webkit-scrollbar]:hidden"
       >
         {initialLoading && sessions.length === 0 && projects.length === 0 ? (
-          <div className="space-y-3 pt-1 animate-pulse" aria-label="Loading sessions">
-            <div className="space-y-1.5">
+          <div className="space-y-3 pt-1 animate-pulse" role="status" aria-busy="true" aria-label="Loading sessions">
+            <div aria-hidden="true" className="space-y-1.5">
               <div className="h-3 w-16 rounded bg-white/[0.06] mx-2" />
               <div className="h-10 rounded-lg bg-white/[0.045]" />
               <div className="h-10 rounded-lg bg-white/[0.04]" />
             </div>
-            <div className="space-y-1.5">
+            <div aria-hidden="true" className="space-y-1.5">
               <div className="h-3 w-20 rounded bg-white/[0.06] mx-2" />
               <div className="h-8 rounded-lg bg-white/[0.04]" />
               <div className="h-8 rounded-lg bg-white/[0.035]" />
@@ -1076,10 +1080,11 @@ export function StudioSidebar({
               className="font-medium text-zinc-500 hover:text-zinc-300"
             >
               <span className="flex items-center gap-1.5">
-                <Pin className="w-3 h-3 text-amber-300/90" />
+                <Pin aria-hidden="true" className="w-3 h-3 text-amber-300/90" />
                 <span>Pinned ({pinnedSessions.length})</span>
               </span>
               <ChevronDown
+                aria-hidden="true"
                 className={cn(
                   "w-3 h-3 transition-transform duration-200",
                   !pinnedOpen && "-rotate-90",
@@ -1112,10 +1117,11 @@ export function StudioSidebar({
               className="font-medium text-zinc-500 hover:text-zinc-300"
             >
               <span className="flex items-center gap-1.5">
-                <Clock className="w-3 h-3" />
+                <Clock aria-hidden="true" className="w-3 h-3" />
                 <span>Recent</span>
               </span>
               <ChevronDown
+                aria-hidden="true"
                 className={cn(
                   "w-3 h-3 transition-transform duration-200",
                   !recentOpen && "-rotate-90",
@@ -1145,11 +1151,11 @@ export function StudioSidebar({
               aria-label="New Conversation"
               className="text-zinc-500 hover:text-zinc-100"
             >
-              <Plus className="w-3.5 h-3.5" />
+              <Plus aria-hidden="true" className="w-3.5 h-3.5" />
             </Button>
           </div>
           {conversationSessions.length === 0 ? (
-            <p className="px-1.5 py-0.5 text-[11.5px] text-zinc-600">
+            <p className="px-1.5 py-0.5 text-[11.5px] text-zinc-500">
               Chưa có cuộc hội thoại độc lập.
             </p>
           ) : (
@@ -1189,7 +1195,7 @@ export function StudioSidebar({
               title="Add Local Project Folder"
               className="gap-1"
             >
-              <Plus className="w-3 h-3" />
+              <Plus aria-hidden="true" className="w-3 h-3" />
               <span>Add</span>
             </Button>
           </div>
@@ -1217,10 +1223,11 @@ export function StudioSidebar({
                   return (
                     <div
                       key={proj.id}
-                      className="px-2 py-1 flex items-center gap-1 rounded-lg bg-agy-elevated border border-amber-400/50"
+                      className="px-2 py-1 flex items-center gap-1 rounded-lg bg-agy-elevated border border-amber-400/50 focus-within:ring-2 focus-within:ring-agy-accent/40"
                     >
                       <input
                         autoFocus
+                        onFocus={(e) => e.currentTarget.select()}
                         value={draftTitle}
                         onChange={(e) => setDraftTitle(e.target.value)}
                         onKeyDown={(e) => {
@@ -1236,7 +1243,7 @@ export function StudioSidebar({
                         aria-label="Save project name"
                         className="text-amber-300 hover:text-amber-200 hover:bg-amber-500/15"
                       >
-                        <Check className="w-4 h-4 md:w-3.5 md:h-3.5" />
+                        <Check aria-hidden="true" className="w-4 h-4 md:w-3.5 md:h-3.5" />
                       </Button>
                       <Button
                         variant="bare"
@@ -1245,7 +1252,7 @@ export function StudioSidebar({
                         aria-label="Cancel rename"
                         className="text-zinc-500 hover:text-zinc-300"
                       >
-                        <X className="w-4 h-4 md:w-3.5 md:h-3.5" />
+                        <X aria-hidden="true" className="w-4 h-4 md:w-3.5 md:h-3.5" />
                       </Button>
                     </div>
                   );
@@ -1254,40 +1261,38 @@ export function StudioSidebar({
                 return (
                   <div key={proj.id} className="space-y-0.5">
                     <div
-                      role="button"
-                      tabIndex={0}
-                      aria-expanded={isExpanded}
-                      onClick={() =>
-                        setExpandedProjects((prev) => ({ ...prev, [proj.id]: !isExpanded }))
-                      }
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === " ") {
-                          e.preventDefault();
-                          setExpandedProjects((prev) => ({ ...prev, [proj.id]: !isExpanded }));
-                        }
-                      }}
                       className={cn(
-                        "group px-1.5 min-h-9 md:min-h-0 py-1 md:py-1.5 rounded-lg cursor-pointer flex items-center gap-1.5 text-[13px] md:text-[13.5px] text-zinc-200 transition-colors",
+                        "group px-1.5 min-h-9 md:min-h-0 py-1 md:py-1.5 rounded-lg flex items-center gap-1.5 text-[13px] md:text-[13.5px] text-zinc-200 transition-colors",
                         isMenuOpen ? "bg-white/[0.06]" : "hover:bg-white/[0.045]",
                       )}
                     >
-                      <ChevronDown
-                        className={cn(
-                          "w-3.5 h-3.5 text-zinc-500 shrink-0 transition-transform duration-200",
-                          !isExpanded && "-rotate-90",
-                        )}
-                      />
-                      <span
-                        className={`flex-1 truncate font-medium ${proj.exists ? "" : "text-rose-400"}`}
-                        title={proj.exists ? proj.path : `Missing folder: ${proj.path}`}
+                      <button
+                        type="button"
+                        className="flex-1 min-w-0 text-left flex items-center cursor-pointer gap-1.5 rounded-lg self-stretch -my-1 py-1 md:-my-1.5 md:py-1.5 -ml-1.5 pl-1.5"
+                        aria-expanded={isExpanded}
+                        onClick={() =>
+                          setExpandedProjects((prev) => ({ ...prev, [proj.id]: !isExpanded }))
+                        }
                       >
-                        {proj.name}
-                      </span>
-                      {activeInProj > 0 && (
-                        <span className="px-1.5 py-px rounded-full bg-amber-400 text-zinc-950 text-[10px] font-mono font-medium shrink-0">
-                          {activeInProj}
+                        <ChevronDown
+                          aria-hidden="true"
+                          className={cn(
+                            "w-3.5 h-3.5 text-zinc-500 shrink-0 transition-transform duration-200",
+                            !isExpanded && "-rotate-90",
+                          )}
+                        />
+                        <span
+                          className={`flex-1 truncate font-medium ${proj.exists ? "" : "text-rose-400"}`}
+                          title={proj.exists ? proj.path : `Missing folder: ${proj.path}`}
+                        >
+                          {proj.name}
                         </span>
-                      )}
+                        {activeInProj > 0 && (
+                          <span className="px-1.5 py-px rounded-full bg-amber-400 text-zinc-950 text-[10px] font-mono tabular-nums font-medium shrink-0">
+                            {activeInProj}
+                          </span>
+                        )}
+                      </button>
                       {/* Only the two primary actions stay inline; rename /
                           settings / remove live in the kebab menu. */}
                       <div className="flex items-center gap-0.5 shrink-0">
@@ -1302,7 +1307,7 @@ export function StudioSidebar({
                           }}
                           className="text-zinc-500 hover:text-zinc-100"
                         >
-                          <Plus className="w-3.5 h-3.5" />
+                          <Plus aria-hidden="true" className="w-3.5 h-3.5" />
                         </Button>
                         <Button
                           size="icon-sm"
@@ -1331,7 +1336,7 @@ export function StudioSidebar({
                               : "opacity-100 text-zinc-500 hover:text-zinc-100",
                           )}
                         >
-                          <MoreVertical className="w-3.5 h-3.5" />
+                          <MoreVertical aria-hidden="true" className="w-3.5 h-3.5" />
                         </Button>
                       </div>
                     </div>
@@ -1404,7 +1409,7 @@ export function StudioSidebar({
           className="gap-2"
         >
           <span className="flex items-center gap-2 min-w-0">
-            <Settings className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+            <Settings aria-hidden="true" className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
             <span className="truncate">Settings</span>
           </span>
         </Button>
@@ -1441,7 +1446,7 @@ export function StudioSidebar({
                 }}
                 className="gap-2 text-rose-300 hover:bg-rose-500/15 hover:text-rose-200"
               >
-                <Square className="w-3.5 h-3.5 sm:w-3 sm:h-3 fill-current shrink-0" />
+                <Square aria-hidden="true" className="w-3.5 h-3.5 sm:w-3 sm:h-3 fill-current shrink-0" />
                 <span>Stop</span>
               </Button>
             )}
@@ -1459,9 +1464,9 @@ export function StudioSidebar({
               className="gap-2 text-zinc-200 hover:text-amber-300"
             >
               {menuSession.pinned ? (
-                <PinOff className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
+                <PinOff aria-hidden="true" className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
               ) : (
-                <Pin className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
+                <Pin aria-hidden="true" className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
               )}
               <span>{menuSession.pinned ? "Unpin" : "Pin"}</span>
             </Button>
@@ -1479,7 +1484,7 @@ export function StudioSidebar({
               }}
               className="gap-2 text-zinc-200 hover:text-zinc-50"
             >
-              <Pencil className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
+              <Pencil aria-hidden="true" className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
               <span>Rename</span>
             </Button>
 
@@ -1496,7 +1501,7 @@ export function StudioSidebar({
               }}
               className="gap-2 text-zinc-200 hover:text-zinc-50"
             >
-              <Copy className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
+              <Copy aria-hidden="true" className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
               <span>Copy ID</span>
             </Button>
 
@@ -1516,7 +1521,7 @@ export function StudioSidebar({
               }}
               className="gap-2 text-rose-400 hover:bg-rose-500/15 hover:text-rose-300"
             >
-              <Trash2 className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
+              <Trash2 aria-hidden="true" className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
               <span>Delete</span>
             </Button>
               </>
@@ -1534,7 +1539,7 @@ export function StudioSidebar({
                   }}
                   className="gap-2 text-zinc-200 hover:text-zinc-50"
                 >
-                  <Pencil className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
+                  <Pencil aria-hidden="true" className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
                   <span>Rename</span>
                 </Button>
 
@@ -1550,7 +1555,7 @@ export function StudioSidebar({
                   }}
                   className="gap-2 text-zinc-200 hover:text-zinc-50"
                 >
-                  <Settings className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
+                  <Settings aria-hidden="true" className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
                   <span>Settings</span>
                 </Button>
 
@@ -1569,7 +1574,7 @@ export function StudioSidebar({
                   }}
                   className="gap-2 text-rose-400 hover:bg-rose-500/15 hover:text-rose-300"
                 >
-                  <Trash2 className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
+                  <Trash2 aria-hidden="true" className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
                   <span>Remove</span>
                 </Button>
               </>
