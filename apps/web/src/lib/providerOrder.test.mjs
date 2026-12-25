@@ -87,7 +87,7 @@ test("moveProviderInOrder reorders immutably and clamps at boundaries", () => {
   assert.deepEqual(step2, ["codex-openai", "muse", "agy-acp", "codex", "claude-code"]);
 });
 
-test("sortItemsByProviderOrder applies order to full and filtered provider lists (e.g. Muse hidden)", () => {
+test("sortItemsByProviderOrder applies order to full and filtered provider lists", () => {
   const customOrder = ["claude-code", "muse", "codex", "codex-openai", "agy-acp"];
 
   const allTabs = [
@@ -102,7 +102,14 @@ test("sortItemsByProviderOrder applies order to full and filtered provider lists
     ["claude-code", "muse", "codex", "codex-openai", "agy-acp"],
   );
 
-  // Subagent picker without projectId / DefaultModelPicker (no Muse) keeps remaining relative order
+  // DefaultModelPicker keeps Muse even when other providers have no models.
+  const available = allTabs.filter((t) => t.id === "muse" || t.id === "codex");
+  assert.deepEqual(
+    sortItemsByProviderOrder(available, customOrder, (t) => t.id).map((t) => t.id),
+    ["muse", "codex"],
+  );
+
+  // A picker that excludes Muse still keeps the remaining relative order.
   const withoutMuse = allTabs.filter((t) => t.id !== "muse");
   assert.deepEqual(
     sortItemsByProviderOrder(withoutMuse, customOrder, (t) => t.id).map((t) => t.id),

@@ -10,7 +10,9 @@ import {
   buildProviderModelsCatalog,
   collectClaudeCodeModels,
   collectOpenAiCompatModels,
+  findUnifiedModel,
   formatDefaultModelSummary,
+  normalizeDefaultAdapter,
   normalizeDisplayAdapter,
   normalizePermissionModeForAdapter,
   providerDisplayName,
@@ -625,6 +627,33 @@ test("Duplicate model ID across profiles preserves per-profile effort levels and
     providerId: "stali",
   });
   assert.equal(normalizeCanonicalEffort("max", staliEffective, { modelId: "glm-5.4", engine: "codex", providerId: "stali" }), "high");
+});
+
+test("Muse is available without provider status and has no thinking levels", () => {
+  const catalog = buildProviderModelsCatalog({ tokenPlanModels: [] });
+  assert.equal(normalizeDefaultAdapter("muse"), "muse");
+  assert.equal(normalizeDefaultAdapter("unknown"), "codex");
+  assert.deepEqual(catalog.muse, [
+    { adapterId: "muse", id: "Muse Web", label: "Muse Web", thinkingLevels: [] },
+  ]);
+  assert.equal(findUnifiedModel(catalog, "muse", "Muse Web"), catalog.muse[0]);
+  assert.equal(resolveThinkingForUnifiedModel(catalog.muse[0], "high"), null);
+});
+
+test("Muse defaults respect global, node and project precedence and clear stale thinking", () => {
+  const muse = { defaultAdapter: "muse", defaultModel: "Muse Web", defaultThinkingLevel: "high" };
+  const other = { defaultAdapter: "codex", defaultModel: "auto" };
+  const expected = { adapterId: "muse", model: "Muse Web", thinkingLevel: null };
+  assert.deepEqual(resolveEffectiveDefaultSelection({ global: muse }), { ...expected, source: "global" });
+  assert.deepEqual(resolveEffectiveDefaultSelection({ global: other, nodeOverride: muse }),
+    { ...expected, source: "node" });
+  const selection = resolveEffectiveDefaultSelection({
+    global: other, nodeOverride: other, project: muse, catalog: sampleCatalog,
+  });
+  assert.deepEqual(selection, { ...expected, source: "project" });
+  assert.deepEqual(formatDefaultModelSummary(selection, sampleCatalog), {
+    providerLabel: "Muse", modelLabel: "Muse Web", thinkingLabel: null, fullText: "Muse · Muse Web",
+  });
 });
 
 test("normalizeDisplayAdapter and providerDisplayName preserve muse", () => {

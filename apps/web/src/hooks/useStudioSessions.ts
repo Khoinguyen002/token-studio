@@ -1576,7 +1576,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
             ? currentActive?.accountId
             : undefined;
       const nextThinkingLevel =
-        normalizedAdapter === "codex"
+        normalizedAdapter === "codex" || normalizedAdapter === "muse"
           ? undefined
           : opts.thinkingLevel !== undefined
             ? (opts.thinkingLevel ?? undefined)

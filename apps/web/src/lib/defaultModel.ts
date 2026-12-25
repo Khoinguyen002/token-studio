@@ -2,7 +2,9 @@ import {
   resolveEffortSpec,
   toEffectiveEffortSpecFromModel,
   toEffortOptions,
+  DEFAULT_PROVIDER_ORDER,
   type AdapterId,
+  type ProviderOrderId,
   type AgyNodeModelOption,
   type AgyNodeStatus,
   type ClaudeCodeModelOption,
@@ -18,8 +20,10 @@ import {
   type TokenPlanModel,
 } from "@studio/protocol";
 
-export type ComposerAdapterId = "codex" | "codex-openai" | "agy-acp" | "claude-code";
-export type DisplayAdapterId = ComposerAdapterId | "muse";
+export type ComposerAdapterId = ProviderOrderId;
+export type DisplayAdapterId = ComposerAdapterId;
+
+const MUSE_MODEL = "Muse Web";
 
 export interface DefaultModelSelection {
   adapterId: ComposerAdapterId;
@@ -49,6 +53,7 @@ export interface UnifiedModelOption {
 }
 
 export interface ProviderModelsCatalog {
+  muse: UnifiedModelOption[];
   codexOpenAi: UnifiedModelOption[];
   agy: UnifiedModelOption[];
   claudeCode: UnifiedModelOption[];
@@ -56,16 +61,10 @@ export interface ProviderModelsCatalog {
 }
 
 export function normalizeDefaultAdapter(id?: AdapterId | string | null): ComposerAdapterId {
-  if (id === "agy-acp") return "agy-acp";
-  if (id === "codex-openai") return "codex-openai";
-  if (id === "claude-code") return "claude-code";
-  return "codex";
+  return DEFAULT_PROVIDER_ORDER.find((provider) => provider === id) ?? "codex";
 }
 
-export function normalizeDisplayAdapter(id?: AdapterId | string | null): DisplayAdapterId {
-  if (id === "muse") return "muse";
-  return normalizeDefaultAdapter(id);
-}
+export const normalizeDisplayAdapter = normalizeDefaultAdapter;
 
 export function providerDisplayName(adapterId: DisplayAdapterId): string {
   if (adapterId === "muse") return "Muse";
@@ -266,7 +265,7 @@ export function buildProviderModelsCatalog(params: {
 }): ProviderModelsCatalog {
   const defaultThinkingMap = params.defaultThinkingByProvider;
   const pickConfiguredThinking = (
-    adapterId: "codex" | "codex-openai" | "agy-acp" | "claude-code",
+    adapterId: keyof ResolvedProviderDefaultThinkingByProvider,
     modelId: string,
     levels: readonly string[] | undefined,
     fallback?: string,
@@ -401,7 +400,10 @@ export function buildProviderModelsCatalog(params: {
           };
         });
 
-  return { codexOpenAi, agy, claudeCode, tokenPlan };
+  return {
+    muse: [{ adapterId: "muse", id: MUSE_MODEL, label: MUSE_MODEL, thinkingLevels: [] }],
+    codexOpenAi, agy, claudeCode, tokenPlan,
+  };
 }
 
 export function findUnifiedModel(
@@ -409,15 +411,14 @@ export function findUnifiedModel(
   adapterId: ComposerAdapterId,
   modelId: string,
 ): UnifiedModelOption | undefined {
-  const list =
-    adapterId === "codex-openai"
-      ? catalog.codexOpenAi
-      : adapterId === "agy-acp"
-        ? catalog.agy
-        : adapterId === "claude-code"
-          ? catalog.claudeCode
-          : catalog.tokenPlan;
-  return list.find((m) => m.id === modelId);
+  const models: Record<ComposerAdapterId, UnifiedModelOption[]> = {
+    muse: catalog.muse,
+    "codex-openai": catalog.codexOpenAi,
+    "agy-acp": catalog.agy,
+    "claude-code": catalog.claudeCode,
+    codex: catalog.tokenPlan,
+  };
+  return models[adapterId].find((m) => m.id === modelId);
 }
 
 export function resolveThinkingForUnifiedModel(
@@ -475,20 +476,12 @@ export function resolveEffectiveDefaultSelection(params: {
   }
 
   const adapterId = normalizeDefaultAdapter(rawAdapter);
-  const model = rawModel?.trim() || params.fallbackModel || "glm-5.3";
-  let thinkingLevel: string | null = null;
-
-  if (
-    adapterId === "agy-acp" ||
-    adapterId === "codex-openai" ||
-    adapterId === "claude-code" ||
-    adapterId === "codex"
-  ) {
-    const meta = params.catalog ? findUnifiedModel(params.catalog, adapterId, model) : undefined;
-    thinkingLevel = meta
-      ? resolveThinkingForUnifiedModel(meta, rawThinking)
-      : (rawThinking?.trim() || null);
+  if (adapterId === "muse") {
+    return { adapterId, model: MUSE_MODEL, thinkingLevel: null, source };
   }
+  const model = rawModel?.trim() || params.fallbackModel || "glm-5.3";
+  const meta = params.catalog ? findUnifiedModel(params.catalog, adapterId, model) : undefined;
+  const thinkingLevel = resolveThinkingForUnifiedModel(meta, rawThinking);
 
   return { adapterId, model, thinkingLevel, source };
 }

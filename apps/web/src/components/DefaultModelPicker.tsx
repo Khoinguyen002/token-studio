@@ -20,7 +20,7 @@ import {
 import { promotePinnedModel } from "../lib/pinnedModels";
 import { sortItemsByProviderOrder } from "../lib/providerOrder";
 import { Button } from "./ui/Button";
-import { SlidingTabList } from "./ui/SlidingTabIndicator";
+import { TabRail } from "./ui/TabRail";
 
 export function DefaultProviderLogo({
   adapterId,
@@ -82,10 +82,7 @@ export function DefaultModelPicker({
     : providerDisplayName(value.adapterId) + " · " + value.model;
   const thinkingLevels = selectedMeta?.thinkingLevels ?? [];
   const supportsThinking =
-    (value.adapterId === "agy-acp" ||
-      value.adapterId === "codex-openai" ||
-      value.adapterId === "claude-code" ||
-      value.adapterId === "codex") &&
+    value.adapterId !== "muse" &&
     (selectedMeta ? thinkingLevels.length > 0 : Boolean(value.thinkingLevel));
   const resolvedThinking = supportsThinking
     ? (selectedMeta
@@ -265,6 +262,11 @@ function ModelMenu({
     const groups = sortItemsByProviderOrder(
       [
         {
+          adapterId: "muse" as const,
+          label: "Muse",
+          items: catalog.muse,
+        },
+        {
           adapterId: "codex-openai" as const,
           label: "Codex (ChatGPT)",
           items: promotePinnedModel(catalog.codexOpenAi, pinnedModels["codex-openai"]),
@@ -299,7 +301,7 @@ function ModelMenu({
       .filter((m) => !term || [m.label, m.id, m.suffix, g.label].some((s) => s?.toLowerCase().includes(term)))
       .map((m) => ({
         ...m,
-        pinned: pinnedModels[g.adapterId]?.model === m.id,
+        pinned: g.adapterId !== "muse" && pinnedModels[g.adapterId]?.model === m.id,
         selected: g.adapterId === value.adapterId && m.id === value.model,
       })));
     // Keep pins first and make a saved selection beyond the first page reachable on open.
@@ -358,9 +360,6 @@ function ModelMenu({
     };
   }, [trigger, onClose]);
 
-  useLayoutEffect(() => {
-    panel.current?.querySelector('[aria-pressed="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, [active]);
   useLayoutEffect(() => {
     const list = document.getElementById(listId);
     if (index <= 0 && list?.parentElement) list.parentElement.scrollTop = 0;
@@ -422,19 +421,25 @@ function ModelMenu({
         onChange={(e) => filter(active, e.target.value)}
         className="m-2 min-h-9 shrink-0 rounded-lg bg-agy-canvas px-3 text-base placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 sm:text-xs"
       />
-      <SlidingTabList activeKey={active} activeSelector='[aria-pressed="true"]' indicator="underline"
-        className="flex shrink-0 overflow-x-auto border-b border-white/[0.06]">
-        {tabs.map((tab) => (
-          <Button key={tab.adapterId} size="auto" variant="bare" tabIndex={-1}
-            aria-pressed={active === tab.adapterId}
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => filter(tab.adapterId, query)}
-            className="min-h-9 shrink-0 gap-1.5 px-3 text-xs text-zinc-400 hover:text-zinc-100 aria-pressed:text-amber-200">
-            {tab.adapterId !== "all" && <DefaultProviderLogo adapterId={tab.adapterId} />}
-            {tab.label} <span className="tabular-nums">{tab.count}</span>
-          </Button>
-        ))}
-      </SlidingTabList>
+      <div className="mx-2 mb-1 min-w-0 shrink-0 overflow-hidden rounded-full border border-white/[0.06] bg-agy-sidebar">
+        <TabRail role="tablist" ariaLabel="Lọc model theo provider" centerKey={active}
+          fadeFrom="from-agy-sidebar" className="gap-0.5 p-1 sm:gap-1">
+          {tabs.map((tab) => (
+            <Button key={tab.adapterId} role="tab" size="auto" variant="bare" tabIndex={-1}
+              aria-selected={active === tab.adapterId}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => filter(tab.adapterId, query)}
+              className={cn("min-h-9 shrink-0 gap-1.5 px-2.5 py-1.5 text-xs sm:min-h-0 sm:px-2",
+                active === tab.adapterId
+                  ? "text-zinc-100"
+                  : "text-zinc-400 hover:bg-white/[0.03] hover:text-zinc-200")}>
+              {tab.adapterId !== "all" && <DefaultProviderLogo adapterId={tab.adapterId} />}
+              {tab.label}
+              <span className="rounded-full bg-zinc-700 px-1.5 py-px font-mono text-[10px] font-medium tabular-nums text-zinc-100">{tab.count}</span>
+            </Button>
+          ))}
+        </TabRail>
+      </div>
       <div className="min-h-0 overflow-y-auto overscroll-contain p-1">
         <div role="listbox" id={listId} aria-label="Models">
           {visible.map((row, i) => (

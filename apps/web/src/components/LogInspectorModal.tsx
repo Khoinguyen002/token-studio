@@ -32,6 +32,7 @@ import { ModalShell } from "./ModalShell";
 import type { NotifyFn } from "./ToastViewport";
 import { Button } from "./ui/Button";
 import { SlidingTabList } from "./ui/SlidingTabIndicator";
+import { TabRail } from "./ui/TabRail";
 
 export interface LogInspectorTarget {
   tab?: "llm" | "events" | "trace";
@@ -1006,18 +1007,29 @@ export function LogInspectorModal({
           <div role="tabpanel" id={`${logsId}-panel-${tab}`} aria-labelledby={`${logsId}-tab-${tab}`} className="flex-1 min-h-0 flex overflow-hidden">
             {/* Left list */}
             <div className={`w-full md:w-80 shrink-0 border-r border-white/[0.08] overflow-y-auto overscroll-contain divide-y divide-white/[0.06] ${selectedLlmId ? "hidden md:block" : "block"}`}>
-              <div className="sticky top-0 z-10 bg-agy-sidebar">
-                <SlidingTabList role="group" aria-label="Lọc request" indicator="underline"
-                  activeKey={requestFilter} activeSelector='[aria-pressed="true"]'
-                  className="flex overflow-x-auto px-1">
-                  {requestFilters.map(([key, label]) => (
-                    <Button key={key} variant="bare" size="auto" aria-pressed={requestFilter === key}
-                      onClick={() => changeFilter(key)}
-                      className="min-h-9 shrink-0 gap-1 px-1.5 text-[11px] text-zinc-400 hover:text-zinc-100 aria-pressed:text-amber-200">
-                      {label} <span className="tabular-nums">{filterRequests(llmList, key).length}</span>
-                    </Button>
-                  ))}
-                </SlidingTabList>
+              <div className="sticky top-0 z-10 bg-agy-sidebar p-1.5">
+                <div onKeyDown={handleTabListKeyDown}
+                  className="min-w-0 overflow-hidden rounded-full border border-white/[0.06] bg-agy-sidebar">
+                  <TabRail role="tablist" ariaLabel="Lọc request" centerKey={requestFilter}
+                    fadeFrom="from-agy-sidebar" className="gap-0.5 p-1">
+                    {requestFilters.map(([key, label]) => (
+                      <Button key={key} role="tab" variant="bare" size="auto"
+                        tabIndex={requestFilter === key ? 0 : -1}
+                        aria-selected={requestFilter === key}
+                        onClick={() => changeFilter(key)}
+                        className={`min-h-9 shrink-0 gap-1 px-2 py-1.5 text-[11px] sm:min-h-0 ${
+                          requestFilter === key
+                            ? "text-zinc-100"
+                            : "text-zinc-400 hover:bg-white/[0.03] hover:text-zinc-200"
+                        }`}>
+                        {label}
+                        <span className="rounded-full bg-zinc-700 px-1.5 py-px font-mono text-[10px] font-medium tabular-nums text-zinc-100">
+                          {filterRequests(llmList, key).length}
+                        </span>
+                      </Button>
+                    ))}
+                  </TabRail>
+                </div>
               </div>
               {llmList.length === 0 ? (
                 <div className="p-6 text-center text-xs text-zinc-500 space-y-2.5">
