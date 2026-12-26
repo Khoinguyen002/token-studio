@@ -3373,7 +3373,8 @@ test("muse: Planner and Sandbox modeInstruction and subagent tool descriptions i
       isSubagent: false,
     });
     assert.match(capturedPrompt, /list_subagents/);
-    assert.match(capturedPrompt, /send_to_subagent \(cho sửa tiếp, commit, push, build, deploy\)/);
+    assert.match(capturedPrompt, /MẶC ĐỊNH TỰ CODE TRỰC TIẾP/);
+    assert.match(capturedPrompt, /ƯU TIÊN tái sử dụng qua send_to_subagent để giữ context/);
     assert.match(capturedPrompt, /KHÔNG đóng subagent ngay sau mỗi bước trung gian/);
     assert.match(capturedPrompt, /close_subagent khi toàn bộ luồng việc đã hoàn tất hẳn hoặc khi chuyển sang task hoàn toàn khác/);
   } finally {

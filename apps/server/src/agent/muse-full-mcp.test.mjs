@@ -400,6 +400,10 @@ test("tools/list keeps built-in bridge superset & hot-toggles direct + mcp_* cal
     assert.deepEqual(statusJson.toolNames, expectedAll);
     const listJson = await (await h.mcpCall({ jsonrpc: "2.0", id: 1, method: "tools/list" })).json();
     assert.deepEqual(listJson.result.tools.map((t) => t.name), expectedAll);
+    const spawnTool = listJson.result.tools.find((t) => t.name === "spawn_subagent");
+    assert.match(spawnTool?.description ?? "", /implement code changes.*directly yourself/i);
+    assert.match(spawnTool?.description ?? "", /cross-review/i);
+    assert.match(spawnTool?.description ?? "", /Sandbox limits/i);
 
     // Disable studio_conversations, studio_todo, studio_widgets, studio_skills in mcpPrefs
     h.setStored(
@@ -1402,6 +1406,9 @@ test("modeInstruction & extraToolsNote deduplicate on Turn #2+ and resend on mod
     });
     assert.ok(res1.modeInstructionFingerprint);
     assert.match(h.transportState.lastPrompt, /SANDBOX/);
+    assert.match(h.transportState.lastPrompt, /MẶC ĐỊNH TỰ CODE TRỰC TIẾP/);
+    assert.match(h.transportState.lastPrompt, /KHÔNG đẩy việc viết\/sửa code sang subagent/);
+    assert.match(h.transportState.lastPrompt, /review chéo.*permissionMode='plan'/);
     assert.match(h.transportState.lastPrompt, /Các tool mở rộng đang bật/);
 
     // Turn #2: same thread + same mode/tools -> compact header + user message only
