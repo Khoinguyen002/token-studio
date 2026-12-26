@@ -249,6 +249,25 @@ function todoPromptBlock(): string {
   ].join("\n");
 }
 
+export function resolveEffectiveSystemPrompt(params: {
+  globalSystemPrompt?: string | null;
+  nodeOverride?: { systemPrompt?: string | null; appendToGlobalPrompt?: boolean } | null;
+  project?: { systemPrompt?: string | null; appendToGlobalPrompt?: boolean } | null;
+}): string {
+  const globalPrompt = (params.globalSystemPrompt ?? "").trim();
+  const nodePrompt = (params.nodeOverride?.systemPrompt ?? "").trim();
+  const projectPrompt = (params.project?.systemPrompt ?? "").trim();
+  // Three-layer inheritance global > node > project. Each layer appends by
+  // default; appendToGlobalPrompt=false replaces everything inherited above it.
+  const nodeBase =
+    params.nodeOverride?.appendToGlobalPrompt === false
+      ? nodePrompt
+      : [globalPrompt, nodePrompt].filter(Boolean).join("\n\n");
+  return params.project?.appendToGlobalPrompt === false
+    ? projectPrompt
+    : [nodeBase, projectPrompt].filter(Boolean).join("\n\n");
+}
+
 export function formatActiveTodosTurnBlock(
   items: SessionTodoItem[],
   opts?: { mode?: "eager" | "lazy" | "muse" | "readonly" },
@@ -669,6 +688,7 @@ export class AgentSessionManager {
   private readonly deletingSessions = new Set<string>();
   private readonly lastMuseMandatoryRulesFingerprint = new Map<string, string>();
   private readonly lastMuseWorkspaceContextFingerprint = new Map<string, string>();
+  private readonly lastMuseSystemPromptFingerprint = new Map<string, string>();
   private readonly musePartialMandatoryRulesSessions = new Set<string>();
   private readonly lastMuseMcpFingerprint = new Map<string, string>();
   private readonly subscribers = new Set<(event: StudioEvent) => void>();
@@ -1746,6 +1766,7 @@ export class AgentSessionManager {
     }
     this.lastMuseMandatoryRulesFingerprint.delete(sessionId);
     this.lastMuseWorkspaceContextFingerprint.delete(sessionId);
+    this.lastMuseSystemPromptFingerprint.delete(sessionId);
     this.musePartialMandatoryRulesSessions.delete(sessionId);
     this.lastMuseMcpFingerprint.delete(sessionId);
 
@@ -1891,6 +1912,7 @@ export class AgentSessionManager {
         this.taskServices?.agyManager?.forgetSession(id);
         this.lastMuseMandatoryRulesFingerprint.delete(id);
         this.lastMuseWorkspaceContextFingerprint.delete(id);
+        this.lastMuseSystemPromptFingerprint.delete(id);
         this.musePartialMandatoryRulesSessions.delete(id);
         this.lastMuseMcpFingerprint.delete(id);
         await this.taskServices?.taskManager.killSessionTasks(id);
@@ -3316,10 +3338,33 @@ export class AgentSessionManager {
         const prevMcpFp = initialMuseThreadId
           ? this.lastMuseMcpFingerprint.get(session.id)
           : undefined;
+        const prevSystemPromptFp = initialMuseThreadId
+          ? this.lastMuseSystemPromptFingerprint.get(session.id)
+          : undefined;
         const hadPartialRules = Boolean(
           initialMuseThreadId && this.musePartialMandatoryRulesSessions.has(session.id),
         );
         const stored = loadStoredConfig();
+        const museNodeOverride = session.nodeId ? stored.nodeOverrides?.[session.nodeId] : undefined;
+        const museEffectiveSystemPrompt = resolveEffectiveSystemPrompt({
+          globalSystemPrompt: params.globalSystemPrompt,
+          nodeOverride: museNodeOverride,
+          project,
+        });
+        const museSystemPromptFp = museEffectiveSystemPrompt
+          ? crypto.createHash("sha256").update(museEffectiveSystemPrompt).digest("hex")
+          : "";
+        const museSystemPromptRemoved = Boolean(!museSystemPromptFp && prevSystemPromptFp);
+        const museSystemPromptBlock = museEffectiveSystemPrompt
+          ? [
+              "[SYSTEM INSTRUCTIONS]",
+              "Ưu tiên tuân theo chỉ dẫn và phong cách/xưng hô dưới đây trong suốt hội thoại (không vượt qua giới hạn quyền và bảo mật của K Studio):",
+              "",
+              museEffectiveSystemPrompt,
+            ].join("\n")
+          : museSystemPromptRemoved
+            ? "[SYSTEM INSTRUCTIONS UPDATE]\nPreviously supplied custom system instructions have been cleared. Do not apply previous custom system instructions unless re-supplied."
+            : "";
         const museWidgetsAvailable = Boolean(
           session.sessionType !== "sub" &&
             museSvc?.hasWidgetMcp() &&
@@ -3438,7 +3483,14 @@ export class AgentSessionManager {
         }
         let sentWorkspaceContext = false;
         let sentMcpContext = false;
+        let sentSystemPrompt = false;
         const invokeMuse = (threadId: string | undefined, handover: string | undefined) => {
+          const shouldSendSystemPrompt = Boolean(
+            museSystemPromptBlock &&
+              (!threadId || museSystemPromptFp !== prevSystemPromptFp || museSystemPromptRemoved),
+          );
+          const combinedSystemPromptContext = shouldSendSystemPrompt ? museSystemPromptBlock : "";
+          sentSystemPrompt = Boolean(combinedSystemPromptContext);
           const scanCompleteForRules = Boolean(
             museExt &&
               !museExt.projectSkillsError &&
@@ -3479,6 +3531,7 @@ export class AgentSessionManager {
             nodeName: museNodeName,
             nodePlatform: museNodePlatform,
             permissionMode: params.permissionMode,
+            systemPromptContext: combinedSystemPromptContext || undefined,
             workspaceSkillsContext: combinedWorkspaceContext || undefined,
             activatedSkillsContext: museExt?.activatedSkillsContext || undefined,
             mcpContext: combinedMcpContext || undefined,
@@ -3642,6 +3695,14 @@ export class AgentSessionManager {
             this.lastMuseMcpFingerprint.delete(session.id);
           }
         }
+        if (sentSystemPrompt && museSystemPromptFp) {
+          this.lastMuseSystemPromptFingerprint.set(session.id, museSystemPromptFp);
+        } else if (
+          (sentSystemPrompt && !museSystemPromptFp) ||
+          (usedFreshMuseThread && !museSystemPromptFp)
+        ) {
+          this.lastMuseSystemPromptFingerprint.delete(session.id);
+        }
         if (museRes?.threadId) nextExternalSessionId = museRes.threadId;
       } else if (isNodeThinClientAgy) {
         const agyManager = this.taskServices?.agyManager;
@@ -3730,22 +3791,14 @@ export class AgentSessionManager {
       }
 
       const project = session.projectId ? this.repo.getProject(session.projectId) : null;
-      const globalSystemPrompt = (params.globalSystemPrompt ?? "").trim();
       const nodeOverride = session.nodeId
         ? loadStoredConfig().nodeOverrides?.[session.nodeId]
         : undefined;
-      const nodeSystemPrompt = (nodeOverride?.systemPrompt ?? "").trim();
-      const projectSystemPrompt = (project?.systemPrompt ?? "").trim();
-      // Three-layer inheritance global > node > project. Each layer appends by
-      // default; appendToGlobalPrompt=false replaces everything inherited above it.
-      const nodeBase =
-        nodeOverride?.appendToGlobalPrompt === false
-          ? nodeSystemPrompt
-          : [globalSystemPrompt, nodeSystemPrompt].filter(Boolean).join("\n\n");
-      const baseSystemPrompt =
-        project?.appendToGlobalPrompt === false
-          ? projectSystemPrompt
-          : [nodeBase, projectSystemPrompt].filter(Boolean).join("\n\n");
+      const baseSystemPrompt = resolveEffectiveSystemPrompt({
+        globalSystemPrompt: params.globalSystemPrompt,
+        nodeOverride,
+        project,
+      });
 
       const nodeProjectPath =
         session.nodeId && project && project.nodeId === session.nodeId ? project.path : "";

@@ -18,7 +18,10 @@ import {
   resolveMuseMcpContext,
   resolveMuseSkillContext,
 } from "../../dist/extensions/manager.js";
-import { formatActiveTodosTurnBlock } from "../../dist/agent/sessions.js";
+import {
+  formatActiveTodosTurnBlock,
+  resolveEffectiveSystemPrompt,
+} from "../../dist/agent/sessions.js";
 import {
   MUSE_CONVERSATION_TOOL_NAMES,
   MUSE_EXT_MCP_TOOL_NAMES,
@@ -1133,5 +1136,84 @@ test("hot-reload workspaceContextFingerprint for on-demand skills/rules and mcpR
     else process.env.STUDIO_AGENTS_DIR = prevAgents;
     clearProjectExtensionsCache();
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("resolveEffectiveSystemPrompt 3-layer inheritance & Muse systemPromptContext redaction/injection", async () => {
+  assert.equal(
+    resolveEffectiveSystemPrompt({
+      globalSystemPrompt: "G",
+      nodeOverride: { systemPrompt: "N" },
+      project: { systemPrompt: "P" },
+    }),
+    "G\n\nN\n\nP",
+  );
+  assert.equal(
+    resolveEffectiveSystemPrompt({
+      globalSystemPrompt: "G",
+      nodeOverride: { systemPrompt: "N", appendToGlobalPrompt: false },
+      project: { systemPrompt: "P" },
+    }),
+    "N\n\nP",
+  );
+  assert.equal(
+    resolveEffectiveSystemPrompt({
+      globalSystemPrompt: "G",
+      nodeOverride: { systemPrompt: "N" },
+      project: { systemPrompt: "P", appendToGlobalPrompt: false },
+    }),
+    "P",
+  );
+
+  const h = await createFullHarness();
+  try {
+    const accountId = await h.createAcc(false);
+    await h.service.runTurn({
+      sessionId: "s-sys",
+      turnId: "t-sys-1",
+      accountId,
+      node: "node-1",
+      base: "demo",
+      projectName: "demo",
+      prompt: "hello",
+      systemPromptContext: "[SYSTEM INSTRUCTIONS]\nAlways use mày/tao tone.",
+      sf: h.sf,
+      emit: () => {},
+      signal: AbortSignal.timeout(5000),
+      writable: false,
+    });
+    assert.match(h.transportState.lastPrompt, /\[SYSTEM INSTRUCTIONS\]\nAlways use mày\/tao tone\./);
+    assert.ok(
+      h.transportState.lastPrompt.indexOf("[SYSTEM INSTRUCTIONS]") <
+        h.transportState.lastPrompt.indexOf("[NEW USER MESSAGE]"),
+    );
+
+    // Live exact secret in systemPromptContext must be scrubbed (or fail closed) before reaching Muse
+    let leaked = false;
+    h.transportState.hook = async (req, _cb, tid) => {
+      if (req.prompt.includes(h.liveSecret)) leaked = true;
+      return { threadId: tid, text: "ok" };
+    };
+    try {
+      await h.service.runTurn({
+        sessionId: "s-sys",
+        turnId: "t-sys-2",
+        accountId,
+        node: "node-1",
+        base: "demo",
+        projectName: "demo",
+        prompt: "hello 2",
+        systemPromptContext: `[SYSTEM INSTRUCTIONS]\nToken: ${h.liveSecret}`,
+        sf: h.sf,
+        emit: () => {},
+        signal: AbortSignal.timeout(5000),
+        writable: false,
+      });
+    } catch {
+      // fail-closed rejection is also acceptable
+    }
+    assert.equal(leaked, false);
+  } finally {
+    await h.cleanup();
   }
 });

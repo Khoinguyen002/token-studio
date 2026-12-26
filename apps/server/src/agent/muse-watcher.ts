@@ -80,7 +80,7 @@ export interface MuseWatcherHandlers {
 export interface MuseWatcherTransportLike {
   isConnected(): boolean;
   setWatcherHandlers?(handlers: MuseWatcherHandlers | null): void;
-  watchStart?(): Promise<{
+  watchStart?(opts?: { forceReconnect?: boolean }): Promise<{
     ok: boolean;
     vmId?: string | null;
     primarySessionId?: string | null;
@@ -801,6 +801,18 @@ export class MuseAuditStore {
     return Number(info.changes ?? 0);
   }
 
+  ackTransientCoverageAlerts(accountId: string): number {
+    const now = Date.now();
+    const info = this.db
+      .prepare(
+        `UPDATE muse_audit_alerts
+         SET acknowledged_at = COALESCE(acknowledged_at, ?)
+         WHERE account_id = ? AND kind = 'coverage_lost' AND acknowledged_at IS NULL`,
+      )
+      .run(now, accountId);
+    return Number(info.changes ?? 0);
+  }
+
   clearQuarantine(accountId: string, nextStatus: MuseWatchStatus): number {
     const now = Date.now();
     const info = this.db
@@ -870,6 +882,7 @@ interface AccountWatchLoop {
   backoffIdx: number;
   outageStartedAt: number | null;
   outageAlerted: boolean;
+  pendingForceReconnect: boolean;
   startupGraceUntil: number;
   baselineRunning: boolean;
   pollRunning: boolean;
@@ -877,11 +890,18 @@ interface AccountWatchLoop {
   recentKstudioThreads: Set<string>;
 }
 
-const BACKOFF_STEPS_MS = [5_000, 15_000, 30_000, 60_000, 120_000];
+const BACKOFF_STEPS_MS = [1_000, 3_000, 10_000, 30_000, 60_000];
 const MAX_BACKOFF_MS = 300_000;
 const COALESCE_DELAY_MS = 300;
 const MAX_BASELINE_THREADS = 50;
 const UNKNOWN_VM_ID = "__unknown__";
+
+function isStreamResetOrTransportError(reason?: string | null): boolean {
+  if (!reason) return false;
+  return /reset\s+\d|response body error|gateway_closed|timed out|closed|eof|broken pipe/i.test(
+    reason,
+  );
+}
 
 export interface MuseIntrusionWatcherOptions {
   db: DatabaseSync;
@@ -1086,6 +1106,7 @@ export class MuseIntrusionWatcher {
       backoffIdx: 0,
       outageStartedAt: null,
       outageAlerted: false,
+      pendingForceReconnect: false,
       startupGraceUntil: Date.now() + this.startupGraceMs,
       baselineRunning: false,
       pollRunning: false,
@@ -1201,7 +1222,9 @@ export class MuseIntrusionWatcher {
     });
 
     try {
-      const res = await transport.watchStart();
+      const forceReconnect = loop.pendingForceReconnect;
+      loop.pendingForceReconnect = false;
+      const res = await transport.watchStart(forceReconnect ? { forceReconnect: true } : undefined);
       if (!this.isLoopActive(loop)) return;
       if (!res.ok) {
         this.handleOutage(
@@ -1263,6 +1286,9 @@ export class MuseIntrusionWatcher {
     const now = Date.now();
     if (loop.outageStartedAt === null) {
       loop.outageStartedAt = now;
+    }
+    if (isAuthError || isStreamResetOrTransportError(reason) || loop.backoffIdx >= 1) {
+      loop.pendingForceReconnect = true;
     }
     this.auditStore.upsertState(loop.accountId, vmId, {
       lastError: reason.slice(0, 240),
@@ -1900,6 +1926,9 @@ export class MuseIntrusionWatcher {
         coverageLostReason: null,
         lastError: null,
       });
+      if (!quarantined && this.isLoopActive(loop) && loop.outageStartedAt === null) {
+        this.auditStore.ackTransientCoverageAlerts(loop.accountId);
+      }
       this.emitStatus(loop.accountId);
     } finally {
       loop.pollRunning = false;
@@ -2151,6 +2180,7 @@ export class MuseIntrusionWatcher {
           backoffIdx: 0,
           outageStartedAt: null,
           outageAlerted: false,
+          pendingForceReconnect: false,
           startupGraceUntil: 0,
           baselineRunning: false,
           pollRunning: false,

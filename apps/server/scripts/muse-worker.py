@@ -1413,9 +1413,14 @@ class WorkerController:
         with self._conn_lock:
             return self._conn_gen
 
-    def handle_watch_start(self, req_id):
+    def handle_watch_start(self, req_id, force_reconnect=False):
         try:
-            conn, _cfg = self.ensure_gateway()
+            with self._active_lock:
+                turn_busy = self._active is not None
+            do_force = bool(force_reconnect) and not turn_busy
+            if do_force:
+                self._stop_watcher(notify_disconnect=False)
+            conn, _cfg = self.ensure_gateway(force_reconnect=do_force)
             conn_gen = self._current_conn_gen()
             with self._watch_lock:
                 cur = self._watch
@@ -2302,7 +2307,11 @@ def main():
         elif cmd == "quota":
             threading.Thread(target=ctrl.handle_quota, args=(msg.get("reqId"),), daemon=True).start()
         elif cmd == "watch_start":
-            threading.Thread(target=ctrl.handle_watch_start, args=(msg.get("reqId"),), daemon=True).start()
+            threading.Thread(
+                target=ctrl.handle_watch_start,
+                args=(msg.get("reqId"), bool(msg.get("forceReconnect", False))),
+                daemon=True,
+            ).start()
         elif cmd == "watch_stop":
             threading.Thread(target=ctrl.handle_watch_stop, args=(msg.get("reqId"),), daemon=True).start()
         elif cmd == "audit_sessions":

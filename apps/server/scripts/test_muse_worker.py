@@ -372,5 +372,67 @@ class IntrusionWatcherWorkerTests(unittest.TestCase):
             worker.emit = orig_emit
             ctrl.ensure_gateway = orig_gw
 
+    def test_watch_start_force_reconnect_respects_active_turn(self):
+        import json
+        import queue
+        import threading
+        import time
+
+        ctrl = worker.WorkerController()
+        force_calls = []
+        emitted = []
+        orig_emit = worker.emit
+        orig_gw = ctrl.ensure_gateway
+
+        class FakeConn:
+            vm_id = "vm-force-1"
+            closed = False
+
+            def open_request(self, *args, **kwargs):
+                q = queue.Queue()
+                sf = worker.gw.ServiceFrame(stream_id=7)
+                sf.response.status = 200
+                sf.response.body = (json.dumps({"event": "res", "payload": {"session_id": "p-1", "subscribed": True}}) + "\n").encode()
+                q.put(sf)
+                return 7, q
+
+            def close_stream(self, sid, send_reset=False):
+                pass
+
+        fake_conn = FakeConn()
+
+        def fake_ensure_gateway(force_reconnect=False):
+            force_calls.append(bool(force_reconnect))
+            return fake_conn, {"nodeId": "node-1"}
+
+        try:
+            worker.emit = lambda obj: emitted.append(obj)
+            ctrl.ensure_gateway = fake_ensure_gateway
+            ctrl._gw = fake_conn
+            ctrl._conn_gen = 1
+
+            # Case 1: idle -> force_reconnect=True proceeds and does NOT emit spurious watcher_disconnected
+            ctrl.handle_watch_start("req-f1", force_reconnect=True)
+            deadline = time.time() + 1.0
+            while time.time() < deadline and not any(e.get("reqId") == "req-f1" for e in emitted):
+                time.sleep(0.01)
+            self.assertEqual(force_calls[-1], True)
+            self.assertEqual([e for e in emitted if e.get("type") == "watcher_disconnected"], [])
+            ctrl._stop_watcher(notify_disconnect=False)
+
+            # Case 2: active turn running -> downgrade force_reconnect to False so active turn isn't killed
+            ctrl._active = {"reqId": "turn-1", "threadId": "t-1", "cancel": threading.Event(), "done": threading.Event()}
+            ctrl.handle_watch_start("req-f2", force_reconnect=True)
+            deadline = time.time() + 1.0
+            while time.time() < deadline and not any(e.get("reqId") == "req-f2" for e in emitted):
+                time.sleep(0.01)
+            self.assertEqual(force_calls[-1], False)
+            ctrl._stop_watcher(notify_disconnect=False)
+        finally:
+            ctrl._active = None
+            ctrl._stop_watcher(notify_disconnect=False)
+            worker.emit = orig_emit
+            ctrl.ensure_gateway = orig_gw
+
 
 

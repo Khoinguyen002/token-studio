@@ -1242,7 +1242,7 @@ export interface MuseTransport {
   test(): Promise<{ ok: boolean; vmIdPrefix?: string | null; latencyMs?: number; error?: string | null }>;
   quota?(): Promise<{ ok: boolean; quota?: MuseQuotaSnapshot | null; error?: string | null }>;
   setWatcherHandlers?(handlers: MuseWatcherHandlers | null): void;
-  watchStart?(): Promise<{
+  watchStart?(opts?: { forceReconnect?: boolean }): Promise<{
     ok: boolean;
     vmId?: string | null;
     primarySessionId?: string | null;
@@ -1841,7 +1841,7 @@ export class PythonMuseWorkerTransport implements MuseTransport {
     this.watcherHandlers = handlers;
   }
 
-  async watchStart(): Promise<{
+  async watchStart(opts?: { forceReconnect?: boolean }): Promise<{
     ok: boolean;
     vmId?: string | null;
     primarySessionId?: string | null;
@@ -1857,7 +1857,7 @@ export class PythonMuseWorkerTransport implements MuseTransport {
           this.pendingWatchStart = null;
           resolve({ ok: false, error: "watch_start timed out." });
         }
-      }, 30_000);
+      }, 15_000);
       timer.unref?.();
       const done = (res: {
         ok: boolean;
@@ -1872,7 +1872,11 @@ export class PythonMuseWorkerTransport implements MuseTransport {
       };
       this.pendingWatchStart = { procGen: gen, reqId, resolve: done };
       try {
-        this.send({ cmd: "watch_start", reqId });
+        this.send({
+          cmd: "watch_start",
+          reqId,
+          ...(opts?.forceReconnect ? { forceReconnect: true } : {}),
+        });
       } catch (err) {
         if (this.pendingWatchStart?.reqId === reqId) this.pendingWatchStart = null;
         done({ ok: false, error: err instanceof Error ? err.message : String(err) });
@@ -2336,6 +2340,7 @@ export interface MuseRunInput {
   base: string;
   projectId?: string;
   projectName?: string;
+  systemPromptContext?: string;
   workspaceSkillsContext?: string;
   activatedSkillsContext?: string;
   mcpContext?: string;
@@ -4269,6 +4274,11 @@ export class MuseService {
       return capped;
     };
 
+    const sanitizedSystemPrompt = sanitizeExtensionBlock(
+      input.systemPromptContext,
+      8_000,
+      "System prompt",
+    );
     const sanitizedWorkspaceSkills = sanitizeExtensionBlock(
       input.workspaceSkillsContext,
       8_000,
@@ -4498,7 +4508,8 @@ export class MuseService {
               ? `\nCác tool mở rộng đang bật trên connector k-studio (luôn kèm leaseToken): ${extraHints.join("; ")}.`
               : "";
           const hasPreambleContext = Boolean(
-            sanitizedWorkspaceSkills ||
+            sanitizedSystemPrompt ||
+              sanitizedWorkspaceSkills ||
               sanitizedMcpContext ||
               sanitizedTodos ||
               sanitizedHandover ||
@@ -4523,6 +4534,7 @@ export class MuseService {
             modeInstruction + extraToolsNote,
             ...(titleInstruction ? [titleInstruction] : []),
             "",
+            ...(sanitizedSystemPrompt ? [sanitizedSystemPrompt, ""] : []),
             ...(sanitizedWorkspaceSkills ? [sanitizedWorkspaceSkills, ""] : []),
             ...(sanitizedMcpContext ? [sanitizedMcpContext, ""] : []),
             ...(sanitizedTodos ? [sanitizedTodos, ""] : []),

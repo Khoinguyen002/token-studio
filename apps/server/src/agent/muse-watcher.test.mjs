@@ -35,6 +35,7 @@ function createFakeTransport(opts = {}) {
     handlers: null,
     connected: true,
     watchStartCalls: 0,
+    watchStartOpts: [],
     runTurnCalls: 0,
     runTurnHook: null,
     historyErrorByThread: new Map(),
@@ -57,8 +58,9 @@ function createFakeTransport(opts = {}) {
     setWatcherHandlers(h) {
       state.handlers = h;
     },
-    async watchStart() {
+    async watchStart(watchOpts) {
       state.watchStartCalls += 1;
+      state.watchStartOpts.push(watchOpts ?? null);
       state.connected = true;
       state.handlers?.onReady?.({
         vmId: state.vmId,
@@ -842,5 +844,80 @@ test("11. Unlock API with rotateMcpToken clears quarantine and rotates shared MC
     assert.equal(oldMcpRes.status, 401);
   } finally {
     h.cleanup();
+  }
+});
+
+test("12. reset 5 triggers fast forceReconnect without phantom alert; recovered coverage_lost auto-acks only coverage_lost", async () => {
+  const h = createHarness({
+    coverageLostGraceMs: 200,
+    startupGraceMs: 0,
+    reconnectBackoffMs: [30],
+  });
+  try {
+    const { accountId, transport } = await h.createAccount({ watch: true });
+    await waitFor(() => h.service.getWatcher().getSummary(accountId, true).status === "watching");
+
+    // Fast recovery on stream reset 5 -> forceReconnect: true, 0 coverage_lost alerts
+    transport.state.handlers.onDisconnected({
+      connGen: 1,
+      reason: "chat.subscribe reset 5: response body error",
+      isAuthError: false,
+    });
+    await waitFor(
+      () =>
+        transport.state.watchStartCalls >= 2 &&
+        h.service.getWatcher().getSummary(accountId, true).status === "watching",
+      1500,
+    );
+    assert.equal(transport.state.watchStartOpts[1]?.forceReconnect, true);
+    let audit = await (await h.apiReq(`/api/muse/audit?accountId=${accountId}`)).json();
+    assert.equal(audit.alerts.filter((a) => a.kind === "coverage_lost").length, 0);
+  } finally {
+    h.cleanup();
+  }
+
+  // Real outage past grace raises coverage_lost, then recovery + clean poll auto-acks ONLY coverage_lost (keeps queue_overflow)
+  const h2 = createHarness({
+    coverageLostGraceMs: 30,
+    startupGraceMs: 0,
+    reconnectBackoffMs: [120],
+  });
+  try {
+    const { accountId, transport } = await h2.createAccount({ watch: true });
+    await waitFor(() => h2.service.getWatcher().getSummary(accountId, true).status === "watching");
+
+    transport.state.handlers.onOverflow({ connGen: 1, dropped: 2 });
+    await waitFor(() => {
+      const s = h2.service.getWatcher().getSummary(accountId, true);
+      return (
+        s.unackedAlertCount >= 1 &&
+        s.status === "watching" &&
+        transport.state.watchStartCalls >= 2
+      );
+    }, 1500);
+
+    transport.state.handlers.onDisconnected({
+      connGen: 2,
+      reason: "chat.subscribe reset 5: response body error",
+      isAuthError: false,
+    });
+    await waitFor(() => h2.service.getWatcher().getSummary(accountId, true).status === "coverage_lost", 1500);
+    await waitFor(
+      () => {
+        const s = h2.service.getWatcher().getSummary(accountId, true);
+        return s.status === "watching" && s.coverageLostSince === null && transport.state.watchStartCalls >= 3;
+      },
+      2500,
+    );
+
+    const audit2 = await (await h2.apiReq(`/api/muse/audit?accountId=${accountId}`)).json();
+    const covAlerts = audit2.alerts.filter((a) => a.kind === "coverage_lost");
+    const ovfAlerts = audit2.alerts.filter((a) => a.kind === "queue_overflow");
+    assert.ok(covAlerts.length >= 1, "expected at least one coverage_lost alert recorded");
+    assert.ok(covAlerts.every((a) => a.acknowledgedAt !== null), "coverage_lost should be auto-acked after clean poll");
+    assert.ok(ovfAlerts.length >= 1, "expected queue_overflow alert preserved");
+    assert.ok(ovfAlerts.every((a) => a.acknowledgedAt === null), "queue_overflow must NOT be auto-acked");
+  } finally {
+    h2.cleanup();
   }
 });
