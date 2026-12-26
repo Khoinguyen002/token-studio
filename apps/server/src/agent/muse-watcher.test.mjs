@@ -156,6 +156,9 @@ function createHarness(opts = {}) {
       coverageLostGraceMs: opts.coverageLostGraceMs ?? 80,
       startupGraceMs: opts.startupGraceMs ?? 0,
       roundRobinPerPoll: 3,
+      ...(opts.transientAutoAckMaxMs !== undefined
+        ? { transientAutoAckMaxMs: opts.transientAutoAckMaxMs }
+        : {}),
       ...(opts.reconnectBackoffMs ? { reconnectBackoffMs: opts.reconnectBackoffMs } : {}),
     },
   });
@@ -919,5 +922,294 @@ test("12. reset 5 triggers fast forceReconnect without phantom alert; recovered 
     assert.ok(ovfAlerts.every((a) => a.acknowledgedAt === null), "queue_overflow must NOT be auto-acked");
   } finally {
     h2.cleanup();
+  }
+});
+
+test("13. L3 startup-grace reset, H5 scoped auto-ack, M4/M5/M6 overflow+watchGen+stale poll, M3 BOM & touchTurnIntent", async () => {
+  // L3: reset 5 during startupGraceMs still sets forceReconnect: true without raising alert
+  const hL3 = createHarness({
+    coverageLostGraceMs: 200,
+    startupGraceMs: 5_000,
+    reconnectBackoffMs: [25],
+  });
+  try {
+    const { accountId, transport } = await hL3.createAccount({ watch: true });
+    await waitFor(() => hL3.service.getWatcher().getSummary(accountId, true).status === "watching");
+    transport.state.handlers.onDisconnected({
+      connGen: 1,
+      watchGen: 1,
+      reason: "chat.subscribe reset 5: response body error",
+      isAuthError: false,
+    });
+    await waitFor(() => transport.state.watchStartCalls >= 2, 1500);
+    assert.equal(transport.state.watchStartOpts[1]?.forceReconnect, true);
+    const auditL3 = await (await hL3.apiReq(`/api/muse/audit?accountId=${accountId}`)).json();
+    assert.equal(auditL3.alerts.filter((a) => a.kind === "coverage_lost").length, 0);
+  } finally {
+    hL3.cleanup();
+  }
+
+  // M4 + M5: onOverflow sets forceReconnect: true; stale watchGen events are ignored
+  const hM = createHarness({
+    coverageLostGraceMs: 200,
+    startupGraceMs: 0,
+    reconnectBackoffMs: [25],
+  });
+  try {
+    const { accountId, transport } = await hM.createAccount({ watch: true });
+    await waitFor(() => hM.service.getWatcher().getSummary(accountId, true).status === "watching");
+    transport.state.handlers.onOverflow({ connGen: 1, watchGen: 1, dropped: 3 });
+    await waitFor(() => transport.state.watchStartCalls >= 2, 1500);
+    assert.equal(transport.state.watchStartOpts[1]?.forceReconnect, true);
+    const staleGen = (transport.state.watchStartOpts[1]?.watchGen ?? 2) - 1;
+    // Stale watchGen disconnect must be ignored completely
+    transport.state.handlers.onDisconnected({
+      connGen: 1,
+      watchGen: staleGen,
+      reason: "stale disconnect",
+      isAuthError: true,
+    });
+    await delay(80);
+    assert.equal(transport.state.watchStartCalls, 2);
+  } finally {
+    hM.cleanup();
+  }
+
+  // H5: auth error, prolonged outage, VM rotation, and failed auditHistory are NOT auto-acked
+  for (const mode of ["auth", "prolonged", "vm_rotate", "history_fail"]) {
+    const hH5 = createHarness({
+      coverageLostGraceMs: 20,
+      startupGraceMs: 0,
+      reconnectBackoffMs: [120],
+      transientAutoAckMaxMs: mode === "prolonged" ? 40 : 180_000,
+    });
+    try {
+      const { accountId, transport } = await hH5.createAccount({ watch: true });
+      await waitFor(() => hH5.service.getWatcher().getSummary(accountId, true).status === "watching");
+      if (mode === "history_fail") {
+        transport.state.historyErrorByThread.set("primary-1", {
+          ok: false,
+          error: "500 temporary error",
+          httpStatus: 500,
+        });
+      }
+      if (mode === "vm_rotate") {
+        const origWatchStart = transport.watchStart.bind(transport);
+        let rotateOnce = true;
+        transport.watchStart = async (opts) => {
+          if (rotateOnce) {
+            rotateOnce = false;
+            transport.state.vmId = "vm-two";
+          }
+          return origWatchStart(opts);
+        };
+      }
+      transport.state.handlers.onDisconnected({
+        connGen: 1,
+        reason: mode === "auth" ? "401 cookie expired" : "chat.subscribe reset 5: response body error",
+        isAuthError: mode === "auth",
+      });
+      await waitFor(() => hH5.service.getWatcher().getSummary(accountId, true).status === "coverage_lost", 1500);
+      if (mode === "history_fail") {
+        await waitFor(() => transport.state.watchStartCalls >= 2, 2500);
+        await delay(100);
+        assert.equal(hH5.service.getWatcher().getSummary(accountId, true).status, "coverage_lost");
+      } else {
+        await waitFor(
+          () => transport.state.watchStartCalls >= 2 && hH5.service.getWatcher().getSummary(accountId, true).status === "watching",
+          2500,
+        );
+        await delay(100);
+      }
+      const audit = await (await hH5.apiReq(`/api/muse/audit?accountId=${accountId}`)).json();
+      const covAlerts = audit.alerts.filter((a) => a.kind === "coverage_lost");
+      assert.ok(covAlerts.length >= 1, `${mode}: expected coverage_lost alert`);
+      assert.ok(
+        covAlerts.every((a) => a.acknowledgedAt === null),
+        `${mode}: coverage_lost must NOT be auto-acked`,
+      );
+    } finally {
+      hH5.cleanup();
+    }
+  }
+
+  // M6: stale poll finishing after a fresh disconnect must NOT overwrite coverage_lost back to watching
+  const hM6 = createHarness({
+    coverageLostGraceMs: 10,
+    startupGraceMs: 0,
+    reconnectBackoffMs: [5_000],
+  });
+  try {
+    const { accountId, transport } = await hM6.createAccount({ watch: true });
+    await waitFor(() => hM6.service.getWatcher().getSummary(accountId, true).status === "watching");
+    let releasePoll;
+    const origAuditHistory = transport.auditHistory.bind(transport);
+    transport.auditHistory = async (tid, limit) => {
+      await new Promise((r) => {
+        releasePoll = r;
+      });
+      return origAuditHistory(tid, limit);
+    };
+    const watcher = hM6.service.getWatcher();
+    const pollPromise = watcher.runPollCycle(watcher.loops.get(accountId));
+    await waitFor(() => Boolean(releasePoll), 1000);
+    transport.state.handlers.onDisconnected({
+      connGen: 1,
+      reason: "stream dropped during poll",
+      isAuthError: false,
+    });
+    await waitFor(() => watcher.getSummary(accountId, true).status === "coverage_lost", 1500);
+    releasePoll();
+    await pollPromise;
+    assert.equal(watcher.getSummary(accountId, true).status, "coverage_lost");
+  } finally {
+    hM6.cleanup();
+  }
+
+  // M3: BOM whitespace normalization matches Python + touchTurnIntent refreshes sent_at
+  const { createHash } = await import("node:crypto");
+  assert.equal(
+    hashMusePrompt("  hello\nworld\ufeff "),
+    createHash("sha256").update("hello\nworld", "utf8").digest("hex"),
+  );
+  const hM3 = createHarness();
+  try {
+    const { accountId } = await hM3.createAccount({ watch: true });
+    const watcher = hM3.service.getWatcher();
+    const intent = watcher.recordTurnIntent({
+      accountId,
+      threadId: "t-bom",
+      turnId: "turn-bom",
+      promptText: "  hello\nworld\ufeff ",
+      deviceId: "node-1",
+    });
+    hM3.db
+      .prepare("UPDATE muse_audit_outbound_intents SET sent_at = ? WHERE intent_id = ?")
+      .run(Date.now() - 180_000, intent.intentId);
+    watcher.touchTurnIntent({ intentId: intent.intentId, threadId: "t-bom", vmId: "vm-one" });
+    const matched = watcher.auditStore.matchOutboundIntent({
+      accountId,
+      sessionId: "t-bom",
+      promptSha256: intent.promptSha256,
+      deviceId: "node-1",
+      ourNodeId: "node-1",
+      messageId: "m-bom-1",
+    });
+    assert.equal(matched, true);
+  } finally {
+    hM3.cleanup();
+  }
+});
+
+test("Đợt 2 watcher: M1 monotonic watchGen, M2 baseline/poll history guards, H5 verifyThreadBeforeTurn fail-closed", async () => {
+  // M1: stopping and restarting account watch loop keeps watchGen strictly monotonic
+  const hM1 = createHarness({ startupGraceMs: 0, reconnectBackoffMs: [5_000] });
+  try {
+    const { accountId, transport } = await hM1.createAccount({ watch: true });
+    const stopCalls = [];
+    transport.watchStop = async (opts) => {
+      stopCalls.push(opts ?? null);
+      return { ok: true };
+    };
+    const watcher = hM1.service.getWatcher();
+    await waitFor(() => watcher.getSummary(accountId, true).status === "watching");
+    const firstGen = transport.state.watchStartOpts[transport.state.watchStartOpts.length - 1]?.watchGen ?? 0;
+    assert.ok(firstGen >= 1);
+
+    watcher.stopAccount(accountId);
+    assert.ok(stopCalls.length >= 1);
+    const stopGen = stopCalls[stopCalls.length - 1]?.watchGen ?? 0;
+    assert.ok(stopGen > firstGen, `stopGen (${stopGen}) must exceed firstGen (${firstGen})`);
+
+    watcher.syncAccountWatch(accountId, 0);
+    await waitFor(() => transport.state.watchStartOpts.length >= 2);
+    const restartedGen = transport.state.watchStartOpts[transport.state.watchStartOpts.length - 1]?.watchGen ?? 0;
+    assert.ok(restartedGen > stopGen, `restartedGen (${restartedGen}) must exceed stopGen (${stopGen})`);
+  } finally {
+    hM1.cleanup();
+  }
+
+  // M2a: captureBaseline with failed auditHistory leaves status coverage_lost (not watching) & baseline unset
+  const hM2a = createHarness({
+    startupGraceMs: 0,
+    reconnectBackoffMs: [5_000],
+    transportOpts: {
+      sessions: [{ sessionId: "primary-1", isPrimary: true, isThread: false, archived: false, updatedAtMs: 1000 }],
+    },
+  });
+  try {
+    const { accountId, transport } = await hM2a.createAccount({ watch: false });
+    const watcher = hM2a.service.getWatcher();
+    transport.auditHistory = async () => ({ ok: false, error: "transient timeout" });
+    hM2a.service.store.updateAccount(accountId, { intrusionWatchEnabled: true });
+    watcher.syncAccountWatch(accountId, 0);
+    await waitFor(() => watcher.getSummary(accountId, true).status === "coverage_lost", 2000);
+    const st = watcher.auditStore.getState(accountId, "vm-one");
+    assert.equal(st?.baseline_captured_at ?? null, null);
+    assert.equal(st?.status, "coverage_lost");
+  } finally {
+    hM2a.cleanup();
+  }
+
+  // M2b: reconcileThreadHistory with failed wider(50) fetch returns fetchFailed:true and prevents clean watching
+  const hM2b = createHarness({ startupGraceMs: 0, coverageLostGraceMs: 10, reconnectBackoffMs: [5_000] });
+  try {
+    const { accountId, transport } = await hM2b.createAccount({ watch: true });
+    const watcher = hM2b.service.getWatcher();
+    await waitFor(() => watcher.getSummary(accountId, true).status === "watching");
+    const origHist = transport.auditHistory.bind(transport);
+    watcher.auditStore.upsertThread({
+      accountId,
+      vmId: "vm-one",
+      sessionId: "primary-1",
+      origin: "baseline",
+      isPrimary: true,
+      lastMaxSeq: 1,
+    });
+    transport.auditHistory = async (_tid, limit) => {
+      if (limit >= 50) return { ok: false, error: "wider fetch failed" };
+      return {
+        ok: true,
+        transcriptRevision: 2,
+        hasMore: true,
+        events: [{ seq: 25, eventName: "message.assistant", role: "assistant" }],
+      };
+    };
+    const r = await watcher.reconcileThreadHistory(accountId, "vm-one", "primary-1", "poll", transport, "node-1");
+    assert.equal(r.fetchFailed, true);
+    await watcher.runPollCycle(watcher.loops.get(accountId));
+    assert.equal(watcher.getSummary(accountId, true).status, "coverage_lost");
+    transport.auditHistory = origHist;
+  } finally {
+    hM2b.cleanup();
+  }
+
+  // H5: verifyThreadBeforeTurn fails closed when watcher is enabled and state/transport/history unavailable
+  const hH5 = createHarness({ startupGraceMs: 0, reconnectBackoffMs: [5_000] });
+  try {
+    const { accountId, transport } = await hH5.createAccount({ watch: false });
+    const watcher = hH5.service.getWatcher();
+    // Enable flag without active loop or vmId
+    hH5.service.store.updateAccount(accountId, { intrusionWatchEnabled: true });
+    const noVm = await watcher.verifyThreadBeforeTurn(accountId, "t-1");
+    assert.equal(noVm.ok, false);
+    assert.equal(noVm.status, "unavailable");
+
+    // Start watching normally -> verified
+    watcher.syncAccountWatch(accountId, 0);
+    await waitFor(() => watcher.getSummary(accountId, true).status === "watching");
+    const okRes = await watcher.verifyThreadBeforeTurn(accountId, "primary-1");
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.status, "verified");
+
+    // History fetch error -> unavailable (fail-closed)
+    const origHist = transport.auditHistory.bind(transport);
+    transport.auditHistory = async () => ({ ok: false, error: "network down" });
+    const failHist = await watcher.verifyThreadBeforeTurn(accountId, "primary-1");
+    assert.equal(failHist.ok, false);
+    assert.equal(failHist.status, "unavailable");
+    transport.auditHistory = origHist;
+  } finally {
+    hH5.cleanup();
   }
 });

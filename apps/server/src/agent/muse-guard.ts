@@ -196,6 +196,32 @@ export function isBlockedMusePath(relPath: string): boolean {
   return false;
 }
 
+const WRITE_PROTECTED_SEGMENTS = new Set([
+  ".agents",
+  ".claude",
+  ".cursor",
+  ".vscode",
+  ".husky",
+]);
+
+export function isWriteProtectedMusePath(relPath: string): boolean {
+  if (typeof relPath !== "string" || !relPath) return false;
+  let normalized = relPath.replace(/\\/g, "/");
+  while (normalized.startsWith("./")) normalized = normalized.slice(2);
+  const segments = normalized
+    .split("/")
+    .filter(Boolean)
+    .map((s) => s.toLowerCase());
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i]!;
+    if (WRITE_PROTECTED_SEGMENTS.has(seg)) return true;
+    if (seg === ".github" && (segments[i + 1] === "workflows" || segments[i + 1] === "actions")) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function isBlockedMuseNodePath(nodePath: string): boolean {
   if (typeof nodePath !== "string" || !nodePath || /[\x00-\x1f\x7f]/.test(nodePath)) {
     return true;
@@ -395,10 +421,13 @@ function runRedactionPipeline(
   for (const { regex, replace } of TOKEN_REPLACEMENTS) {
     out = out.replace(regex, (...args) => {
       redactedCount += 1;
-      if (replace.includes("$1")) {
-        return replace.replace("$1", String(args[1] ?? ""));
-      }
-      return replace;
+      if (!replace.includes("$")) return replace;
+      const captureEnd =
+        typeof args[args.length - 1] === "object" ? args.length - 3 : args.length - 2;
+      return replace.replace(/\$(\d+)/g, (_, numStr: string) => {
+        const idx = Number(numStr);
+        return idx >= 1 && idx < captureEnd ? String(args[idx] ?? "") : "";
+      });
     });
   }
 
@@ -458,7 +487,8 @@ export function redactObjectDeep(val: unknown, redactContext?: RedactContext, de
   if (typeof val === "object") {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
-      out[k] = redactObjectDeep(v, redactContext, depth + 1);
+      const safeKey = redactMuseText(k, redactContext).text;
+      out[safeKey] = redactObjectDeep(v, redactContext, depth + 1);
     }
     return out;
   }

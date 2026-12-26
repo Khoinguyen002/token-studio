@@ -334,7 +334,7 @@ class IntrusionWatcherWorkerTests(unittest.TestCase):
 
         try:
             worker.emit = lambda obj: emitted.append(obj)
-            ctrl.ensure_gateway = lambda force_reconnect=False: (fake_conn, {"nodeId": "node-1"})
+            ctrl.ensure_gateway = lambda force_reconnect=False, **_kw: (fake_conn, {"nodeId": "node-1"})
             ctrl._gw = fake_conn
             ctrl._conn_gen = 3
             ctrl.handle_watch_start("req-w1")
@@ -401,7 +401,7 @@ class IntrusionWatcherWorkerTests(unittest.TestCase):
 
         fake_conn = FakeConn()
 
-        def fake_ensure_gateway(force_reconnect=False):
+        def fake_ensure_gateway(force_reconnect=False, **_kwargs):
             force_calls.append(bool(force_reconnect))
             return fake_conn, {"nodeId": "node-1"}
 
@@ -430,6 +430,226 @@ class IntrusionWatcherWorkerTests(unittest.TestCase):
             ctrl._stop_watcher(notify_disconnect=False)
         finally:
             ctrl._active = None
+            ctrl._stop_watcher(notify_disconnect=False)
+            worker.emit = orig_emit
+            ctrl.ensure_gateway = orig_gw
+
+    def test_h4_force_reconnect_defers_when_turn_starts_before_conn_lock(self):
+        import threading
+
+        ctrl = worker.WorkerController()
+        closed_flags = []
+
+        class FakeGw:
+            closed = False
+            vm_id = "vm-h4"
+
+            def close(self):
+                closed_flags.append(True)
+                self.closed = True
+
+        gw = FakeGw()
+        orig_load = worker.load_auth_config
+        try:
+            ctrl._gw = gw
+            ctrl._cfg = {"nodeId": "node-1", "cookie": "c"}
+            ctrl._conn_gen = 1
+            # Simulate turn acquiring _active right before ensure_gateway checks under _conn_lock
+            ctrl._active = {
+                "reqId": "turn-h4",
+                "threadId": "t-h4",
+                "cancel": threading.Event(),
+                "done": threading.Event(),
+            }
+            got_gw, _ = ctrl.ensure_gateway(
+                force_reconnect=True,
+                defer_if_turn_busy=True,
+                stop_watcher=False,
+            )
+            self.assertIs(got_gw, gw)
+            self.assertEqual(closed_flags, [])
+        finally:
+            ctrl._active = None
+            worker.load_auth_config = orig_load
+
+    def test_m4_m5_watch_gen_and_overflow_invalidates_stream(self):
+        import json
+        import queue
+        import time
+
+        ctrl = worker.WorkerController()
+        emitted = []
+        open_calls = []
+        callbacks = []
+        orig_emit = worker.emit
+        orig_gw = ctrl.ensure_gateway
+
+        class FakeConn:
+            vm_id = "vm-m4"
+            closed = False
+
+            def open_request(self, *args, **kwargs):
+                open_calls.append(kwargs.get("stream_kind"))
+                callbacks.append(kwargs.get("on_overflow"))
+                q = queue.Queue()
+                sf = worker.gw.ServiceFrame(stream_id=len(open_calls))
+                sf.response.status = 200
+                sf.response.body = (
+                    json.dumps({"event": "res", "payload": {"session_id": "p-m4", "subscribed": True}}) + "\n"
+                ).encode()
+                q.put(sf)
+                return len(open_calls), q
+
+            def close_stream(self, sid, send_reset=False):
+                pass
+
+        fake_conn = FakeConn()
+        try:
+            worker.emit = lambda obj: emitted.append(obj)
+            ctrl.ensure_gateway = lambda force_reconnect=False, **_kw: (fake_conn, {"nodeId": "node-1"})
+            ctrl._gw = fake_conn
+            ctrl._conn_gen = 1
+
+            ctrl.handle_watch_start("req-g5", force_reconnect=False, watch_gen=5)
+            deadline = time.time() + 1.0
+            while time.time() < deadline and not any(e.get("reqId") == "req-g5" for e in emitted):
+                time.sleep(0.01)
+            self.assertEqual(len(open_calls), 1)
+            self.assertEqual([e for e in emitted if e.get("reqId") == "req-g5"][0]["watchGen"], 5)
+
+            # Stale watchGen < 5 must be rejected as superseded
+            ctrl.handle_watch_start("req-g4", force_reconnect=False, watch_gen=4)
+            stale = [e for e in emitted if e.get("reqId") == "req-g4"]
+            self.assertEqual(len(stale), 1)
+            self.assertEqual(stale[0]["ok"], False)
+            self.assertEqual(stale[0]["error"], "superseded")
+
+            # Overflow invalidates current watcher so next watch_start opens a fresh subscription
+            callbacks[0]()
+            ovfs = [e for e in emitted if e.get("type") == "watcher_overflow"]
+            self.assertEqual(len(ovfs), 1)
+            self.assertEqual(ovfs[0]["watchGen"], 5)
+
+            ctrl.handle_watch_start("req-g6", force_reconnect=False, watch_gen=6)
+            deadline = time.time() + 1.0
+            while time.time() < deadline and not any(e.get("reqId") == "req-g6" for e in emitted):
+                time.sleep(0.01)
+            self.assertEqual(len(open_calls), 2)
+            self.assertEqual([e for e in emitted if e.get("reqId") == "req-g6"][0]["watchGen"], 6)
+        finally:
+            ctrl._stop_watcher(notify_disconnect=False)
+            worker.emit = orig_emit
+            ctrl.ensure_gateway = orig_gw
+
+    def test_m3_history_structured_content_and_bom_normalization(self):
+        import hashlib
+
+        ctrl = worker.WorkerController()
+        emitted = []
+        orig_emit = worker.emit
+        orig_gw = ctrl.ensure_gateway
+
+        class FakeConn:
+            vm_id = "vm-m3"
+            closed = False
+
+            def call_json(self, method, body=None, timeout=15):
+                return {
+                    "chat_events": [
+                        {
+                            "seq": 1,
+                            "event_name": "message.user",
+                            "payload": {
+                                "message_id": "m-1",
+                                "content": [
+                                    {"type": "text", "text": "  hello"},
+                                    {"type": "image", "url": "ignored"},
+                                    {"type": "text", "text": "world\ufeff "},
+                                ],
+                            },
+                        }
+                    ]
+                }
+
+        try:
+            worker.emit = lambda obj: emitted.append(obj)
+            ctrl.ensure_gateway = lambda force_reconnect=False, **_kw: (FakeConn(), {"nodeId": "node-1"})
+            ctrl.handle_audit_history("req-h1", "thread-1", 10)
+            res = [e for e in emitted if e.get("reqId") == "req-h1"][0]
+            expected = hashlib.sha256("hello\nworld".encode("utf-8")).hexdigest()
+            self.assertEqual(res["events"][0]["contentSha256"], expected)
+        finally:
+            worker.emit = orig_emit
+            ctrl.ensure_gateway = orig_gw
+
+    def test_m1_stale_watch_stop_ignored_and_stopped_gen_blocks_old_start(self):
+        import json
+        import queue
+        import time
+
+        ctrl = worker.WorkerController()
+        emitted = []
+        orig_emit = worker.emit
+        orig_gw = ctrl.ensure_gateway
+
+        class FakeConn:
+            vm_id = "vm-m1"
+            closed = False
+
+            def open_request(self, *args, **kwargs):
+                q = queue.Queue()
+                sf = worker.gw.ServiceFrame(stream_id=11)
+                sf.response.status = 200
+                sf.response.body = (
+                    json.dumps({"event": "res", "payload": {"session_id": "p-m1", "subscribed": True}}) + "\n"
+                ).encode()
+                q.put(sf)
+                return 11, q
+
+            def close_stream(self, sid, send_reset=False):
+                pass
+
+        fake_conn = FakeConn()
+        try:
+            worker.emit = lambda obj: emitted.append(obj)
+            ctrl.ensure_gateway = lambda force_reconnect=False, **_kw: (fake_conn, {"nodeId": "node-1"})
+            ctrl._gw = fake_conn
+            ctrl._conn_gen = 1
+
+            # Start watcher at gen 5
+            ctrl.handle_watch_start("req-m1-5", force_reconnect=False, watch_gen=5)
+            deadline = time.time() + 1.0
+            while time.time() < deadline and not any(e.get("reqId") == "req-m1-5" for e in emitted):
+                time.sleep(0.01)
+            self.assertIsNotNone(ctrl._watch)
+
+            # Stale watch_stop(gen=4) must NOT stop active watcher
+            ctrl.handle_watch_stop("req-stop-4", watch_gen=4)
+            stop4 = [e for e in emitted if e.get("reqId") == "req-stop-4"][0]
+            self.assertEqual(stop4.get("stale"), True)
+            self.assertIsNotNone(ctrl._watch)
+
+            # Current watch_stop(gen=5) stops active watcher and records _stopped_watch_gen=5
+            ctrl.handle_watch_stop("req-stop-5", watch_gen=5)
+            stop5 = [e for e in emitted if e.get("reqId") == "req-stop-5"][0]
+            self.assertNotIn("stale", stop5)
+            self.assertIsNone(ctrl._watch)
+
+            # Replayed watch_start(gen=5) after stop(gen=5) is rejected as superseded
+            ctrl.handle_watch_start("req-m1-5b", force_reconnect=False, watch_gen=5)
+            replay = [e for e in emitted if e.get("reqId") == "req-m1-5b"][0]
+            self.assertEqual(replay.get("ok"), False)
+            self.assertEqual(replay.get("error"), "superseded")
+
+            # Next watch_start(gen=6) succeeds
+            ctrl.handle_watch_start("req-m1-6", force_reconnect=False, watch_gen=6)
+            deadline = time.time() + 1.0
+            while time.time() < deadline and not any(e.get("reqId") == "req-m1-6" for e in emitted):
+                time.sleep(0.01)
+            start6 = [e for e in emitted if e.get("reqId") == "req-m1-6"][0]
+            self.assertEqual(start6.get("ok"), True)
+            self.assertIsNotNone(ctrl._watch)
+        finally:
             ctrl._stop_watcher(notify_disconnect=False)
             worker.emit = orig_emit
             ctrl.ensure_gateway = orig_gw

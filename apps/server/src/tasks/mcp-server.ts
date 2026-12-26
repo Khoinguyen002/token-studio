@@ -29,6 +29,7 @@ export interface TaskMcpTurnContext {
   nodeProjectPath?: string;
   turnGate?: TurnToolGate;
   graceTimer?: NodeJS.Timeout;
+  revoked?: boolean;
 }
 
 const RunBackgroundCommandArgsSchema = z.object({
@@ -200,6 +201,7 @@ export class TaskMcpServer {
   revokeTurnToken(token: string): void {
     const entry = this.tokens.get(token);
     if (!entry) return;
+    entry.revoked = true;
     if (entry.graceTimer) clearTimeout(entry.graceTimer);
     entry.graceTimer = setTimeout(() => {
       this.tokens.delete(token);
@@ -761,7 +763,7 @@ export class TaskMcpServer {
     const authHeader = c.req.header("authorization") ?? "";
     const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
     const ctx = token ? this.tokens.get(token) : undefined;
-    if (!ctx) {
+    if (!ctx || ctx.revoked) {
       return c.json({ error: "Unauthorized MCP token" }, 401);
     }
 
@@ -786,6 +788,9 @@ export class TaskMcpServer {
       body = (await c.req.json()) as typeof body;
     } catch {
       return c.json(jsonRpcError(null, -32700, "Parse error"), 400);
+    }
+    if (ctx.revoked || !this.tokens.has(token)) {
+      return c.json({ error: "Unauthorized MCP token" }, 401);
     }
 
     const rpcMethod = body.method ?? "";
@@ -838,6 +843,9 @@ export class TaskMcpServer {
         );
       }
       try {
+        if (ctx.revoked || !this.tokens.has(token)) {
+          return c.json({ error: "Unauthorized MCP token" }, 401);
+        }
         const result = await this.handleToolCall(ctx, toolName, args);
         return c.json(jsonRpcResult(id, result));
       } finally {

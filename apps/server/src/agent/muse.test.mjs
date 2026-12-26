@@ -1451,32 +1451,41 @@ test("muse-planner: approval-gated subagent orchestration, nested subagent block
     })).json();
     assert.equal(bypassReject.result.isError, true);
 
-    // Auto-approved spawn executes immediately with default acceptEdits and allowElevatedFromMusePlanner
+    // H1: In plan (read-only) mode, explicit acceptEdits is rejected; omitted permissionMode defaults to plan
+    const elevReject = await (await mcpCall({
+      jsonrpc: "2.0",
+      id: 71,
+      method: "tools/call",
+      params: { name: "spawn_subagent", arguments: { leaseToken: lt, role: "Impl", prompt: "edit code", permissionMode: "acceptEdits" } },
+    })).json();
+    assert.equal(elevReject.result.isError, true);
+    assert.match(elevReject.result.content[0].text, /plan mode.*acceptEdits/i);
+
     const okSpawnRes = await (await mcpCall({
       jsonrpc: "2.0",
       id: 8,
       method: "tools/call",
-      params: { name: "spawn_subagent", arguments: { leaseToken: lt, role: "Implementer", prompt: "edit code" } },
+      params: { name: "spawn_subagent", arguments: { leaseToken: lt, role: "Reviewer", prompt: "read code" } },
     })).json();
     const appAfterSpawn = await (await app.request("/api/muse/s1/approvals", { headers: { host: HOST } })).json();
     assert.equal(appAfterSpawn.approval, null);
     assert.equal(okSpawnRes.result.isError, false);
     assert.equal(spawnCalls.length, 1);
-    assert.equal(spawnCalls[0].ctx.allowElevatedFromMusePlanner, true);
-    assert.equal(spawnCalls[0].ctx.permissionMode, "acceptEdits");
-    assert.equal(spawnCalls[0].args.permissionMode, "acceptEdits");
+    assert.equal(spawnCalls[0].ctx.allowElevatedFromMusePlanner, undefined);
+    assert.equal(spawnCalls[0].ctx.permissionMode, "plan");
+    assert.equal(spawnCalls[0].args.permissionMode, "plan");
 
-    // Auto-approved send_to_subagent executes immediately with acceptEdits cap + turnId
+    // send_to_subagent in plan mode passes plan ceiling + turnId without elevation flag
     const okSendRes = await (await mcpCall({
       jsonrpc: "2.0",
       id: 9,
       method: "tools/call",
-      params: { name: "send_to_subagent", arguments: { leaseToken: lt, subagentId: "sub-1", message: "fix typo" } },
+      params: { name: "send_to_subagent", arguments: { leaseToken: lt, subagentId: "sub-1", message: "review typo" } },
     })).json();
     assert.equal(okSendRes.result.isError, false);
     assert.equal(sendCalls.length, 1);
-    assert.equal(sendCalls[0].ctx.allowElevatedFromMusePlanner, true);
-    assert.equal(sendCalls[0].ctx.permissionMode, "acceptEdits");
+    assert.equal(sendCalls[0].ctx.allowElevatedFromMusePlanner, undefined);
+    assert.equal(sendCalls[0].ctx.permissionMode, "plan");
     assert.equal(sendCalls[0].ctx.turnId, "t1");
 
     // read_subagent redacts secret tokens
@@ -2282,7 +2291,8 @@ test("muse-sandbox: arg validator, hardened docker command builder, and output r
   assert.match(cmd, /--read-only/);
   assert.match(cmd, /--cap-drop=ALL/);
   assert.match(cmd, /--security-opt=no-new-privileges:true/);
-  assert.match(cmd, /\.git:\/workspace\/\.git:ro/);
+  assert.match(cmd, /\[\[ "\$base_lc" == "\.git" \]\]/);
+  assert.match(cmd, /-v "\$entry:\/workspace\/\$rel:ro"/);
   assert.match(cmd, /node_modules\/\.pnpm:\/workspace\/node_modules\/\.pnpm:ro/);
   assert.match(cmd, /\/dev\/null:\/workspace\/\$rel:ro/);
   assert.match(cmd, /type=tmpfs,dst=\/workspace\/\$rel,readonly,tmpfs-size=1m/);
@@ -3341,7 +3351,8 @@ test("muse: Planner and Sandbox modeInstruction and subagent tool descriptions i
       isSubagent: false,
     });
     assert.match(capturedPrompt, /list_subagents/);
-    assert.match(capturedPrompt, /send_to_subagent \(cho sửa tiếp theo feedback, commit, push, build, deploy\)/);
+    assert.match(capturedPrompt, /tái sử dụng lại qua send_to_subagent/);
+    assert.match(capturedPrompt, /permissionMode='plan'/);
     assert.match(capturedPrompt, /KHÔNG đóng subagent ngay sau mỗi bước trung gian/);
     assert.match(capturedPrompt, /close_subagent khi toàn bộ luồng việc đã hoàn tất hẳn hoặc khi chuyển sang task hoàn toàn khác/);
 

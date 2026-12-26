@@ -1618,21 +1618,37 @@ test("muse subagent: project-only list/spawn, forced plan mode, and separate con
       ),
       /deadlock/i,
     );
+    // H1: Muse Planner (plan mode) CANNOT spawn acceptEdits even if allowElevatedFromMusePlanner is passed;
+    // it may only spawn read-only plan subagents, and sendToSubagent caps existing subagents down to plan.
     const execSub = await subagentManager.spawnSubagent(
       {
         sessionId: musePlanner.id,
-        turnId: "t-mp-ok",
+        turnId: "t-mp-plan",
         permissionMode: "acceptEdits",
         allowElevatedFromMusePlanner: true,
       },
-      { role: "Implementer", prompt: "write code", permissionMode: "acceptEdits" },
+      { role: "Reviewer", prompt: "inspect code", permissionMode: "plan" },
     );
     assert.notEqual(execSub.adapterId, "muse");
-    assert.equal(execSub.permissionMode, "acceptEdits");
+    assert.equal(execSub.permissionMode, "plan");
     await waitUntil(() => spawned.length === prevSpawned + 1, 2000);
-    assert.equal(spawned[prevSpawned].permissionMode, "acceptEdits");
+    assert.equal(spawned[prevSpawned].permissionMode, "plan");
 
-    // sendToSubagent with allowElevatedFromMusePlanner preserves sub.permissionMode
+    await assert.rejects(
+      subagentManager.spawnSubagent(
+        {
+          sessionId: musePlanner.id,
+          turnId: "t-mp-elev",
+          permissionMode: "acceptEdits",
+          allowElevatedFromMusePlanner: true,
+        },
+        { role: "Implementer", prompt: "write code", permissionMode: "acceptEdits" },
+      ),
+      /plan mode.*write permissions/i,
+    );
+
+    // sendToSubagent from plan parent caps even an acceptEdits subagent down to plan
+    repo.updateSession(execSub.subagentId, { permissionMode: "acceptEdits" });
     await subagentManager.sendToSubagent(
       {
         sessionId: musePlanner.id,
@@ -1642,7 +1658,7 @@ test("muse subagent: project-only list/spawn, forced plan mode, and separate con
       { subagentId: execSub.subagentId, message: "keep going", mode: "queue" },
     );
     await waitUntil(() => spawned.length === prevSpawned + 2, 2000);
-    assert.equal(spawned[prevSpawned + 1].permissionMode, "acceptEdits");
+    assert.equal(spawned[prevSpawned + 1].permissionMode, "plan");
   } finally {
     wakeupDispatcher.disposeAll();
     scheduleManager.shutdownAll();
@@ -1775,10 +1791,10 @@ test("SubagentManager orders providers by providerOrder, promotes pinned models,
       workDir: root,
       isScratch: true,
       nodeId: "node-1",
-      title: "Muse Pin Planner",
+      title: "Muse Pin Sandbox",
       adapterId: "muse",
       model: "Muse Web",
-      permissionMode: "plan",
+      permissionMode: "acceptEdits",
     });
 
     const cats = await subagentManager.listValidModels({

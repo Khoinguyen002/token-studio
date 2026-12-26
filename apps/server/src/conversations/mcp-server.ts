@@ -23,8 +23,10 @@ export interface ConversationsMcpTurnContext {
   token: string;
   sessionId: string;
   turnId: string;
+  scopedProjectId?: string;
   turnGate?: TurnToolGate;
   graceTimer?: NodeJS.Timeout;
+  revoked?: boolean;
 }
 
 const SearchConversationsArgsSchema = z.object({
@@ -154,6 +156,7 @@ export class ConversationsMcpServer {
   registerTurnToken(params: {
     sessionId: string;
     turnId: string;
+    scopedProjectId?: string;
     turnGate?: TurnToolGate;
   }): ConversationsMcpConfig {
     const token = `ts-conv-${crypto.randomBytes(24).toString("hex")}`;
@@ -161,6 +164,7 @@ export class ConversationsMcpServer {
       token,
       sessionId: params.sessionId,
       turnId: params.turnId,
+      scopedProjectId: params.scopedProjectId,
       turnGate: params.turnGate,
     });
     return {
@@ -173,6 +177,7 @@ export class ConversationsMcpServer {
   revokeTurnToken(token: string): void {
     const entry = this.tokens.get(token);
     if (!entry) return;
+    entry.revoked = true;
     if (entry.graceTimer) clearTimeout(entry.graceTimer);
     entry.graceTimer = setTimeout(() => {
       this.tokens.delete(token);
@@ -196,10 +201,20 @@ export class ConversationsMcpServer {
 
   private resolveSessionByIdOrPrefix(
     rawSessionId: string,
+    scopedProjectId?: string,
   ): { ok: true; session: SessionSummary } | { ok: false; error: string } {
     const trimmed = rawSessionId.trim();
     const exact = this.repo.getSession(trimmed);
-    if (exact) return { ok: true, session: exact };
+    if (exact) {
+      if (scopedProjectId && exact.projectId !== scopedProjectId) {
+        return {
+          ok: false,
+          error:
+            "Access denied: conversation belongs to a different project (restricted to current project).",
+        };
+      }
+      return { ok: true, session: exact };
+    }
 
     if (trimmed.length < 6) {
       return {
@@ -208,11 +223,14 @@ export class ConversationsMcpServer {
       };
     }
 
-    const candidates = this.repo.findSessionsByIdPrefix(trimmed, {
+    const rawCandidates = this.repo.findSessionsByIdPrefix(trimmed, {
       includeSubagents: true,
       includeArchived: true,
-      limit: 6,
+      limit: scopedProjectId ? 25 : 6,
     });
+    const candidates = rawCandidates
+      .filter((s) => !scopedProjectId || s.projectId === scopedProjectId)
+      .slice(0, 6);
     if (candidates.length === 0) {
       return { ok: false, error: `Conversation not found for sessionId "${trimmed}".` };
     }
@@ -397,14 +415,30 @@ export class ConversationsMcpServer {
 
       let targetSessionId: string | undefined;
       if (d.sessionId) {
-        const resolved = this.resolveSessionByIdOrPrefix(d.sessionId);
+        const resolved = this.resolveSessionByIdOrPrefix(d.sessionId, ctx.scopedProjectId);
         if (!resolved.ok) return mcpToolErr(resolved.error);
         targetSessionId = resolved.session.id;
       }
 
-      const resolvedProjectId = d.projectId;
+      if (ctx.scopedProjectId && d.projectId && d.projectId !== ctx.scopedProjectId) {
+        return mcpToolErr(
+          "Access denied: searching conversations outside the current project is blocked.",
+        );
+      }
+      const resolvedProjectId = ctx.scopedProjectId ?? d.projectId;
       let resolvedProjectIds: string[] | undefined;
-      if (!resolvedProjectId && d.projectName) {
+      if (ctx.scopedProjectId && d.projectName) {
+        const curProj = this.repo.getProject(ctx.scopedProjectId);
+        if (!curProj || !curProj.name.toLowerCase().includes(d.projectName.toLowerCase())) {
+          return mcpToolOk({
+            mode: d.query?.trim() ? "search" : "list",
+            query: d.query ?? null,
+            matchCount: 0,
+            matches: [],
+            note: `Current project does not match projectName filter "${d.projectName}".`,
+          });
+        }
+      } else if (!resolvedProjectId && d.projectName) {
         const needle = d.projectName.toLowerCase();
         const projects = this.repo.listProjects();
         const matchingProjects = projects.filter((p) => p.name.toLowerCase().includes(needle));
@@ -426,6 +460,9 @@ export class ConversationsMcpServer {
           ? (() => {
               const s = this.repo.getSession(targetSessionId);
               if (!s) return [];
+              if (ctx.scopedProjectId && s.projectId !== ctx.scopedProjectId) {
+                return [];
+              }
               if (resolvedProjectIds && (!s.projectId || !resolvedProjectIds.includes(s.projectId))) {
                 return [];
               }
@@ -585,12 +622,15 @@ export class ConversationsMcpServer {
       if (!parsed.success) {
         return mcpToolErr(`Invalid arguments: ${parsed.error.issues.map((i) => i.message).join("; ")}`);
       }
-      const resolved = this.resolveSessionByIdOrPrefix(parsed.data.sessionId);
+      const resolved = this.resolveSessionByIdOrPrefix(parsed.data.sessionId, ctx.scopedProjectId);
       if (!resolved.ok) return mcpToolErr(resolved.error);
 
       const liveDetail = this.getLiveSession?.(resolved.session.id) ?? null;
       const detail = liveDetail ?? this.repo.getSessionWithTurns(resolved.session.id);
       if (!detail) return mcpToolErr(`Conversation not found: ${resolved.session.id}`);
+      if (ctx.scopedProjectId && detail.projectId !== ctx.scopedProjectId) {
+        return mcpToolErr("Access denied: conversation belongs to a different project.");
+      }
 
       const visibleTurns = detail.turns.filter((t) => t.id !== ctx.turnId);
       const ordered = parsed.data.order === "desc" ? [...visibleTurns].reverse() : visibleTurns;
@@ -666,12 +706,15 @@ export class ConversationsMcpServer {
         return mcpToolErr(`Invalid arguments: ${parsed.error.issues.map((i) => i.message).join("; ")}`);
       }
       const d = parsed.data;
-      const resolved = this.resolveSessionByIdOrPrefix(d.sessionId);
+      const resolved = this.resolveSessionByIdOrPrefix(d.sessionId, ctx.scopedProjectId);
       if (!resolved.ok) return mcpToolErr(resolved.error);
 
       const liveDetail = this.getLiveSession?.(resolved.session.id) ?? null;
       const detail = liveDetail ?? this.repo.getSessionWithTurns(resolved.session.id);
       if (!detail) return mcpToolErr(`Conversation not found: ${resolved.session.id}`);
+      if (ctx.scopedProjectId && detail.projectId !== ctx.scopedProjectId) {
+        return mcpToolErr("Access denied: conversation belongs to a different project.");
+      }
 
       const visibleTurns = detail.turns.filter((t) => t.id !== ctx.turnId);
       let turn: StoredTurn | undefined;
@@ -805,12 +848,17 @@ export class ConversationsMcpServer {
   }
 
   async invokeTool(
-    ctx: { sessionId: string; turnId: string },
+    ctx: { sessionId: string; turnId: string; scopedProjectId?: string },
     toolName: string,
     rawArgs: unknown,
   ): Promise<ReturnType<typeof mcpToolOk>> {
     return this.handleToolCall(
-      { token: "", sessionId: ctx.sessionId, turnId: ctx.turnId },
+      {
+        token: "",
+        sessionId: ctx.sessionId,
+        turnId: ctx.turnId,
+        scopedProjectId: ctx.scopedProjectId,
+      },
       toolName,
       rawArgs,
     );
@@ -826,7 +874,7 @@ export class ConversationsMcpServer {
     const authHeader = c.req.header("authorization") ?? "";
     const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
     const ctx = token ? this.tokens.get(token) : undefined;
-    if (!ctx) {
+    if (!ctx || ctx.revoked) {
       return c.json({ error: "Unauthorized MCP token" }, 401);
     }
 
@@ -845,6 +893,9 @@ export class ConversationsMcpServer {
       body = (await c.req.json()) as typeof body;
     } catch {
       return c.json(jsonRpcError(null, -32700, "Parse error"), 400);
+    }
+    if (ctx.revoked || !this.tokens.has(token)) {
+      return c.json({ error: "Unauthorized MCP token" }, 401);
     }
 
     const rpcMethod = body.method ?? "";
@@ -893,6 +944,9 @@ export class ConversationsMcpServer {
         );
       }
       try {
+        if (ctx.revoked || !this.tokens.has(token)) {
+          return c.json({ error: "Unauthorized MCP token" }, 401);
+        }
         const result = await this.handleToolCall(ctx, toolName, args);
         return c.json(jsonRpcResult(id, result));
       } finally {

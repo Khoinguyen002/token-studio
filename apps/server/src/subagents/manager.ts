@@ -1782,14 +1782,24 @@ export class SubagentManager {
 
       const callerSnapshot = this.sessionHost.getActiveTurnSnapshot?.(parent.id);
       const callerAdapterId = callerSnapshot?.adapterId ?? parent.adapterId;
-      const isMuseCaller = Boolean(
-        ctx.allowElevatedFromMusePlanner && callerAdapterId === "muse",
-      );
-      const ceilingPermissionMode = isMuseCaller
-        ? capPermissionMode("acceptEdits", ctx.permissionMode)
-        : PERMISSION_RANK[ctx.permissionMode] < PERMISSION_RANK[parent.permissionMode]
+      const isMuseCaller = callerAdapterId === "muse";
+      const parentCap =
+        PERMISSION_RANK[ctx.permissionMode] < PERMISSION_RANK[parent.permissionMode]
           ? ctx.permissionMode
           : parent.permissionMode;
+      const ceilingPermissionMode = isMuseCaller
+        ? capPermissionMode("acceptEdits", parentCap)
+        : parentCap;
+      if (
+        isMuseCaller &&
+        ceilingPermissionMode === "plan" &&
+        args.permissionMode &&
+        args.permissionMode !== "plan"
+      ) {
+        throw new Error(
+          "Muse plan mode (read-only) cannot spawn subagents with write permissions. Switch session to Sandbox/Accept Edits or spawn a read-only (plan) subagent.",
+        );
+      }
       const requestedPermissionMode = capPermissionMode(ceilingPermissionMode, args.permissionMode);
 
       if (callerAdapterId === "muse" && resolvedSpec.adapterId === "muse") {
@@ -1983,24 +1993,24 @@ export class SubagentManager {
         pruneAllMessages: true,
       });
     }
-    const parent = ctx.allowElevatedFromMusePlanner
-      ? this.repo.getSession(ctx.sessionId)
-      : null;
+    const parent = this.repo.getSession(ctx.sessionId);
     const callerSnapshot = this.sessionHost.getActiveTurnSnapshot?.(ctx.sessionId);
     const callerAdapterId = callerSnapshot?.adapterId ?? parent?.adapterId;
-    const museElevated = Boolean(
-      ctx.allowElevatedFromMusePlanner &&
-        callerAdapterId === "muse" &&
-        parent?.sessionType !== "sub",
-    );
+    const isMuseCaller = callerAdapterId === "muse" && parent?.sessionType !== "sub";
+    const parentEffectiveCap = parent
+      ? PERMISSION_RANK[ctx.permissionMode] < PERMISSION_RANK[parent.permissionMode]
+        ? ctx.permissionMode
+        : parent.permissionMode
+      : ctx.permissionMode;
+    const callerCap = isMuseCaller
+      ? capPermissionMode("acceptEdits", parentEffectiveCap)
+      : ctx.permissionMode;
     const effectivePermissionMode: PermissionMode =
       sub.adapterId === "muse"
         ? "plan"
-        : museElevated
-          ? capPermissionMode("acceptEdits", sub.permissionMode)
-          : PERMISSION_RANK[ctx.permissionMode] < PERMISSION_RANK[sub.permissionMode]
-            ? ctx.permissionMode
-            : sub.permissionMode;
+        : PERMISSION_RANK[callerCap] < PERMISSION_RANK[sub.permissionMode]
+          ? callerCap
+          : sub.permissionMode;
 
     if (sub.adapterId === "muse") {
       const project = sub.projectId ? this.repo.getProject(sub.projectId) : null;
@@ -2042,11 +2052,11 @@ export class SubagentManager {
     }
 
     const parentTurn =
-      museElevated && ctx.turnId ? this.repo.getTurnById(ctx.sessionId, ctx.turnId) : null;
-    const recentUserTurns = museElevated
+      isMuseCaller && ctx.turnId ? this.repo.getTurnById(ctx.sessionId, ctx.turnId) : null;
+    const recentUserTurns = isMuseCaller
       ? this.repo.getRecentUserTurns(ctx.sessionId, { limit: 5, upToSeq: parentTurn?.seq })
       : [];
-    const effectiveMessage = museElevated
+    const effectiveMessage = isMuseCaller
       ? wrapMuseDelegatedPrompt({
           trustedUserTurns: recentUserTurns.map((t) => ({ seq: t.seq, prompt: t.prompt })),
           delegatedPrompt: args.message,

@@ -108,7 +108,9 @@ export interface SessionTaskServices {
 }
 
 import {
+  formatMuseSystemPromptPayload,
   getDefaultMuseService,
+  MAX_MUSE_SYSTEM_PROMPT_CHARS,
   MuseAccountNotFoundError,
   MuseThreadNotFoundError,
   runMuse,
@@ -686,11 +688,20 @@ export class AgentSessionManager {
   private readonly openAiCompatTitleQueues = new Map<string, Promise<void>>();
   private readonly queueDrainTimers = new Map<string, NodeJS.Timeout>();
   private readonly deletingSessions = new Set<string>();
-  private readonly lastMuseMandatoryRulesFingerprint = new Map<string, string>();
-  private readonly lastMuseWorkspaceContextFingerprint = new Map<string, string>();
-  private readonly lastMuseSystemPromptFingerprint = new Map<string, string>();
-  private readonly musePartialMandatoryRulesSessions = new Set<string>();
-  private readonly lastMuseMcpFingerprint = new Map<string, string>();
+  private readonly museThreadContextCache = new Map<
+    string,
+    {
+      accountId: string;
+      threadId: string;
+      mandatoryRulesFp?: string;
+      workspaceContextFp?: string;
+      systemPromptFp?: string;
+      modeInstructionFp?: string;
+      mcpFp?: string;
+      partialMandatoryRules: boolean;
+      needsFullResync: boolean;
+    }
+  >();
   private readonly subscribers = new Set<(event: StudioEvent) => void>();
   private readonly registry: AdapterRegistry;
   private readonly repo: StudioRepository;
@@ -1764,11 +1775,7 @@ export class AgentSessionManager {
       }
       this.taskServices?.agyManager?.forgetSession(sessionId);
     }
-    this.lastMuseMandatoryRulesFingerprint.delete(sessionId);
-    this.lastMuseWorkspaceContextFingerprint.delete(sessionId);
-    this.lastMuseSystemPromptFingerprint.delete(sessionId);
-    this.musePartialMandatoryRulesSessions.delete(sessionId);
-    this.lastMuseMcpFingerprint.delete(sessionId);
+    this.museThreadContextCache.delete(sessionId);
 
     const removed = detail.turns.filter((t) => t.seq >= target.seq);
     const remaining = detail.turns.filter((t) => t.seq < target.seq);
@@ -1910,11 +1917,7 @@ export class AgentSessionManager {
         }
         await this.taskServices?.agyManager?.closeSession(id);
         this.taskServices?.agyManager?.forgetSession(id);
-        this.lastMuseMandatoryRulesFingerprint.delete(id);
-        this.lastMuseWorkspaceContextFingerprint.delete(id);
-        this.lastMuseSystemPromptFingerprint.delete(id);
-        this.musePartialMandatoryRulesSessions.delete(id);
-        this.lastMuseMcpFingerprint.delete(id);
+        this.museThreadContextCache.delete(id);
         await this.taskServices?.taskManager.killSessionTasks(id);
         this.taskServices?.scheduleManager.cancelSessionJobs(id);
         this.taskServices?.wakeupDispatcher.clearSession(id);
@@ -3329,21 +3332,21 @@ export class AgentSessionManager {
           session.externalSessionAdapterId === "muse" &&
           (!ownerAccountId || !resolvedAccountId || ownerAccountId === resolvedAccountId);
         const initialMuseThreadId = sameMuseOwner ? externalSessionId : undefined;
-        const prevRulesFp = initialMuseThreadId
-          ? this.lastMuseMandatoryRulesFingerprint.get(session.id)
+        const cacheAccountKey = resolvedAccountId ?? "default";
+        const cached = initialMuseThreadId
+          ? this.museThreadContextCache.get(session.id)
           : undefined;
-        const prevWorkspaceFp = initialMuseThreadId
-          ? this.lastMuseWorkspaceContextFingerprint.get(session.id)
-          : undefined;
-        const prevMcpFp = initialMuseThreadId
-          ? this.lastMuseMcpFingerprint.get(session.id)
-          : undefined;
-        const prevSystemPromptFp = initialMuseThreadId
-          ? this.lastMuseSystemPromptFingerprint.get(session.id)
-          : undefined;
-        const hadPartialRules = Boolean(
-          initialMuseThreadId && this.musePartialMandatoryRulesSessions.has(session.id),
+        const cacheMatchesThread = Boolean(
+          cached && cached.accountId === cacheAccountKey && cached.threadId === initialMuseThreadId,
         );
+        const forceResync = Boolean(cacheMatchesThread && cached!.needsFullResync);
+        const prevRulesFp = cacheMatchesThread ? cached!.mandatoryRulesFp : undefined;
+        const prevWorkspaceFp = cacheMatchesThread ? cached!.workspaceContextFp : undefined;
+        const prevMcpFp = cacheMatchesThread ? cached!.mcpFp : undefined;
+        const prevSystemPromptFp = cacheMatchesThread ? cached!.systemPromptFp : undefined;
+        const prevModeInstructionFp =
+          cacheMatchesThread && !forceResync ? cached!.modeInstructionFp : undefined;
+        const hadPartialRules = Boolean(cacheMatchesThread && cached!.partialMandatoryRules);
         const stored = loadStoredConfig();
         const museNodeOverride = session.nodeId ? stored.nodeOverrides?.[session.nodeId] : undefined;
         const museEffectiveSystemPrompt = resolveEffectiveSystemPrompt({
@@ -3351,20 +3354,24 @@ export class AgentSessionManager {
           nodeOverride: museNodeOverride,
           project,
         });
-        const museSystemPromptFp = museEffectiveSystemPrompt
-          ? crypto.createHash("sha256").update(museEffectiveSystemPrompt).digest("hex")
-          : "";
-        const museSystemPromptRemoved = Boolean(!museSystemPromptFp && prevSystemPromptFp);
-        const museSystemPromptBlock = museEffectiveSystemPrompt
-          ? [
-              "[SYSTEM INSTRUCTIONS]",
-              "Ưu tiên tuân theo chỉ dẫn và phong cách/xưng hô dưới đây trong suốt hội thoại (không vượt qua giới hạn quyền và bảo mật của K Studio):",
-              "",
-              museEffectiveSystemPrompt,
-            ].join("\n")
-          : museSystemPromptRemoved
-            ? "[SYSTEM INSTRUCTIONS UPDATE]\nPreviously supplied custom system instructions have been cleared. Do not apply previous custom system instructions unless re-supplied."
-            : "";
+        const museSysPayload = formatMuseSystemPromptPayload(
+          museEffectiveSystemPrompt,
+          this.obs?.redactContext,
+        );
+        if (museSysPayload.truncated) {
+          this.obs?.bus.warn(
+            "agent",
+            "muse.system_prompt_truncated",
+            `Effective system prompt exceeded ${MAX_MUSE_SYSTEM_PROMPT_CHARS} chars and was truncated for Muse.`,
+            { traceId, sessionId: session.id, turnId, adapterId: params.adapterId },
+          );
+        }
+        const museSystemPromptFp = museSysPayload.fingerprint;
+        const museSystemPromptClearNotice =
+          "[SYSTEM INSTRUCTIONS UPDATE]\nPreviously supplied custom system instructions have been cleared. Do not apply previous custom system instructions unless re-supplied.";
+        const museSystemPromptRemoved = Boolean(
+          !museSystemPromptFp && (prevSystemPromptFp || (forceResync && initialMuseThreadId)),
+        );
         const museWidgetsAvailable = Boolean(
           session.sessionType !== "sub" &&
             museSvc?.hasWidgetMcp() &&
@@ -3407,6 +3414,9 @@ export class AgentSessionManager {
             previousWorkspaceContextFingerprint: prevWorkspaceFp,
             hadPriorPartialMandatoryRules: hadPartialRules,
             forceRefresh: true,
+            writable,
+            sandboxExec: isMuseSandbox,
+            isSubagent: session.sessionType === "sub",
             signal: abortController.signal,
           });
           if (museExt.projectSkillsError) {
@@ -3445,6 +3455,8 @@ export class AgentSessionManager {
             widgetsAvailable: museWidgetsAvailable,
             tasksAvailable: museTasksAvailable,
             extMcpAvailable: museExtMcpAvailable,
+            writable,
+            isSubagent: session.sessionType === "sub",
           });
           if (museMcp.projectMcpError) {
             this.obs?.bus.warn(
@@ -3484,12 +3496,22 @@ export class AgentSessionManager {
         let sentWorkspaceContext = false;
         let sentMcpContext = false;
         let sentSystemPrompt = false;
+        let museSendAttempted = false;
         const invokeMuse = (threadId: string | undefined, handover: string | undefined) => {
+          const forceThisInvoke = Boolean(forceResync && threadId);
+          const effectiveSystemPromptBlock =
+            museSysPayload.block ||
+            (threadId && museSystemPromptRemoved ? museSystemPromptClearNotice : "");
           const shouldSendSystemPrompt = Boolean(
-            museSystemPromptBlock &&
-              (!threadId || museSystemPromptFp !== prevSystemPromptFp || museSystemPromptRemoved),
+            effectiveSystemPromptBlock &&
+              (!threadId ||
+                forceThisInvoke ||
+                museSystemPromptFp !== prevSystemPromptFp ||
+                museSystemPromptRemoved),
           );
-          const combinedSystemPromptContext = shouldSendSystemPrompt ? museSystemPromptBlock : "";
+          const combinedSystemPromptContext = shouldSendSystemPrompt
+            ? effectiveSystemPromptBlock
+            : "";
           sentSystemPrompt = Boolean(combinedSystemPromptContext);
           const scanCompleteForRules = Boolean(
             museExt &&
@@ -3497,24 +3519,42 @@ export class AgentSessionManager {
               !museExt.discoveryIncomplete &&
               !museExt.rulesCapped,
           );
+          const workspaceEmptyClearNotice =
+            forceThisInvoke && museExt && scanCompleteForRules && !museExt.workspaceContext
+              ? "[WORKSPACE CONTEXT UPDATE]\nPreviously supplied workspace mandatory rules and skills/rules index have been cleared or disabled. Do not apply previously supplied workspace rules unless re-supplied."
+              : "";
           const shouldSendWorkspaceContext = Boolean(
-            museExt &&
-              museExt.workspaceContext &&
-              (!threadId ||
-                museExt.mandatoryRulesFingerprint !== prevRulesFp ||
-                museExt.rulesRemovedNotice ||
-                museExt.workspaceContextRemovedNotice ||
-                (scanCompleteForRules && museExt.workspaceContextFingerprint !== prevWorkspaceFp) ||
-                (hadPartialRules && scanCompleteForRules)),
+            workspaceEmptyClearNotice ||
+              (museExt &&
+                museExt.workspaceContext &&
+                (!threadId ||
+                  forceThisInvoke ||
+                  museExt.mandatoryRulesFingerprint !== prevRulesFp ||
+                  museExt.rulesRemovedNotice ||
+                  museExt.workspaceContextRemovedNotice ||
+                  (scanCompleteForRules && museExt.workspaceContextFingerprint !== prevWorkspaceFp) ||
+                  (hadPartialRules && scanCompleteForRules))),
           );
-          const combinedWorkspaceContext = shouldSendWorkspaceContext ? museExt!.workspaceContext : "";
+          const combinedWorkspaceContext = shouldSendWorkspaceContext
+            ? workspaceEmptyClearNotice || museExt!.workspaceContext
+            : "";
           sentWorkspaceContext = Boolean(combinedWorkspaceContext);
+          const mcpEmptyClearNotice =
+            forceThisInvoke && museMcp && !museMcp.projectMcpError && !museMcp.mcpContext
+              ? "[AVAILABLE MCP SERVERS UPDATE]\nAll previously listed optional MCP servers have been disabled or removed. Do not call previously listed optional MCP servers unless re-supplied."
+              : "";
           const shouldSendMcpContext = Boolean(
-            museMcp &&
-              museMcp.mcpContext &&
-              (!threadId || museMcp.mcpFingerprint !== prevMcpFp || museMcp.mcpRemovedNotice),
+            mcpEmptyClearNotice ||
+              (museMcp &&
+                museMcp.mcpContext &&
+                (!threadId ||
+                  forceThisInvoke ||
+                  museMcp.mcpFingerprint !== prevMcpFp ||
+                  museMcp.mcpRemovedNotice)),
           );
-          const combinedMcpContext = shouldSendMcpContext ? museMcp!.mcpContext : "";
+          const combinedMcpContext = shouldSendMcpContext
+            ? mcpEmptyClearNotice || museMcp!.mcpContext
+            : "";
           sentMcpContext = Boolean(combinedMcpContext);
           const museInput = {
             sessionId: session.id,
@@ -3532,12 +3572,15 @@ export class AgentSessionManager {
             nodePlatform: museNodePlatform,
             permissionMode: params.permissionMode,
             systemPromptContext: combinedSystemPromptContext || undefined,
+            previousModeInstructionFingerprint:
+              threadId && !forceThisInvoke ? prevModeInstructionFp : undefined,
             workspaceSkillsContext: combinedWorkspaceContext || undefined,
             activatedSkillsContext: museExt?.activatedSkillsContext || undefined,
             mcpContext: combinedMcpContext || undefined,
             activatedMcpContext: museMcp?.activatedMcpContext || undefined,
             todosContext: museTodosContext || undefined,
             mcpBridgeServers: museMcp?.bridgeServers ?? undefined,
+            allowedExternalMcpNames: museMcp?.activatedExternalServerNames ?? undefined,
             includeTasksMcp: museTasksAvailable,
             externalSessionId: threadId,
             node: session.nodeId!,
@@ -3550,6 +3593,9 @@ export class AgentSessionManager {
             isSubagent: session.sessionType === "sub",
             redactPromptInsteadOfThrow: trigger === "subagent",
             requestSessionTitle: Boolean(museTitlePlaceholder),
+            onSendStarted: () => {
+              museSendAttempted = true;
+            },
             onSessionTitle: museTitlePlaceholder
               ? (rawTitle: string) => {
                   const title = rawTitle.replace(/\s+/g, " ").trim().slice(0, 80);
@@ -3596,7 +3642,9 @@ export class AgentSessionManager {
           };
           return museSvc ? museSvc.runTurn(museInput) : runMuse(museInput);
         };
-        let museRes: { threadId: string | null } | undefined;
+        let museRes:
+          | { threadId: string | null; modeInstructionFingerprint?: string }
+          | undefined;
         try {
           museRes = await invokeMuse(initialMuseThreadId, museHandoverContext);
         } catch (err) {
@@ -3605,6 +3653,18 @@ export class AgentSessionManager {
             !initialMuseThreadId ||
             abortController.signal.aborted
           ) {
+            if (museSendAttempted) {
+              if (cacheMatchesThread && cached) {
+                cached.needsFullResync = true;
+              } else if (initialMuseThreadId) {
+                this.museThreadContextCache.set(session.id, {
+                  accountId: cacheAccountKey,
+                  threadId: initialMuseThreadId,
+                  partialMandatoryRules: false,
+                  needsFullResync: true,
+                });
+              }
+            }
             throw err;
           }
           // Upstream thread vanished before prompt was sent: build sanitized handover & retry once.
@@ -3645,63 +3705,76 @@ export class AgentSessionManager {
           }
           nextExternalSessionId = undefined;
           usedFreshMuseThread = true;
+          this.museThreadContextCache.delete(session.id);
           museRes = await invokeMuse(undefined, retryHandover);
         }
-        if (museExt) {
-          const scanCompleteForRules =
-            !museExt.projectSkillsError &&
-            !museExt.discoveryIncomplete &&
-            !museExt.rulesCapped;
-          if (
-            scanCompleteForRules &&
-            museExt.mandatoryRulesIncluded &&
-            (sentWorkspaceContext ||
-              (!museExt.mandatoryRulesFingerprint && !prevRulesFp && !hadPartialRules))
-          ) {
-            this.lastMuseMandatoryRulesFingerprint.set(
-              session.id,
-              museExt.mandatoryRulesFingerprint,
-            );
-            this.musePartialMandatoryRulesSessions.delete(session.id);
-          } else if (sentWorkspaceContext && museExt.mandatoryRulesFingerprint) {
-            // Keep authoritative fingerprint unchanged, but mark thread as carrying partial mandatory rules
-            // so the next complete scan forces resync or emits [MANDATORY RULES UPDATE].
-            this.musePartialMandatoryRulesSessions.add(session.id);
-          } else if (usedFreshMuseThread && !museExt.mandatoryRulesFingerprint) {
-            this.lastMuseMandatoryRulesFingerprint.delete(session.id);
-            this.musePartialMandatoryRulesSessions.delete(session.id);
-          }
-          if (scanCompleteForRules) {
-            if (sentWorkspaceContext && museExt.workspaceContextFingerprint) {
-              this.lastMuseWorkspaceContextFingerprint.set(
-                session.id,
-                museExt.workspaceContextFingerprint,
-              );
-            } else if (
-              (sentWorkspaceContext && !museExt.workspaceContextFingerprint) ||
-              (usedFreshMuseThread && !museExt.workspaceContextFingerprint)
+        const finalThreadId = museRes?.threadId ?? initialMuseThreadId ?? "";
+        if (!finalThreadId) {
+          this.museThreadContextCache.delete(session.id);
+        } else {
+          const nextCache =
+            cacheMatchesThread && !usedFreshMuseThread && cached
+              ? { ...cached, threadId: finalThreadId, needsFullResync: false }
+              : {
+                  accountId: cacheAccountKey,
+                  threadId: finalThreadId,
+                  partialMandatoryRules: false,
+                  needsFullResync: false,
+                };
+          if (museExt) {
+            const scanCompleteForRules =
+              !museExt.projectSkillsError &&
+              !museExt.discoveryIncomplete &&
+              !museExt.rulesCapped;
+            if (
+              scanCompleteForRules &&
+              museExt.mandatoryRulesIncluded &&
+              (sentWorkspaceContext ||
+                (!museExt.mandatoryRulesFingerprint && !prevRulesFp && !hadPartialRules))
             ) {
-              this.lastMuseWorkspaceContextFingerprint.delete(session.id);
+              nextCache.mandatoryRulesFp = museExt.mandatoryRulesFingerprint;
+              nextCache.partialMandatoryRules = false;
+            } else if (sentWorkspaceContext && museExt.mandatoryRulesFingerprint) {
+              // Keep authoritative fingerprint unchanged, but mark thread as carrying partial mandatory rules
+              // so the next complete scan forces resync or emits [MANDATORY RULES UPDATE].
+              nextCache.partialMandatoryRules = true;
+            } else if (usedFreshMuseThread && !museExt.mandatoryRulesFingerprint) {
+              delete nextCache.mandatoryRulesFp;
+              nextCache.partialMandatoryRules = false;
+            }
+            if (scanCompleteForRules) {
+              if (sentWorkspaceContext && museExt.workspaceContextFingerprint) {
+                nextCache.workspaceContextFp = museExt.workspaceContextFingerprint;
+              } else if (
+                (sentWorkspaceContext && !museExt.workspaceContextFingerprint) ||
+                (usedFreshMuseThread && !museExt.workspaceContextFingerprint)
+              ) {
+                delete nextCache.workspaceContextFp;
+              }
             }
           }
-        }
-        if (museMcp && !museMcp.projectMcpError) {
-          if (sentMcpContext && museMcp.mcpFingerprint) {
-            this.lastMuseMcpFingerprint.set(session.id, museMcp.mcpFingerprint);
-          } else if (
-            (sentMcpContext && !museMcp.mcpFingerprint) ||
-            (usedFreshMuseThread && !museMcp.mcpFingerprint)
-          ) {
-            this.lastMuseMcpFingerprint.delete(session.id);
+          if (museMcp && !museMcp.projectMcpError) {
+            if (sentMcpContext && museMcp.mcpFingerprint) {
+              nextCache.mcpFp = museMcp.mcpFingerprint;
+            } else if (
+              (sentMcpContext && !museMcp.mcpFingerprint) ||
+              (usedFreshMuseThread && !museMcp.mcpFingerprint)
+            ) {
+              delete nextCache.mcpFp;
+            }
           }
-        }
-        if (sentSystemPrompt && museSystemPromptFp) {
-          this.lastMuseSystemPromptFingerprint.set(session.id, museSystemPromptFp);
-        } else if (
-          (sentSystemPrompt && !museSystemPromptFp) ||
-          (usedFreshMuseThread && !museSystemPromptFp)
-        ) {
-          this.lastMuseSystemPromptFingerprint.delete(session.id);
+          if (sentSystemPrompt && museSystemPromptFp) {
+            nextCache.systemPromptFp = museSystemPromptFp;
+          } else if (
+            (sentSystemPrompt && !museSystemPromptFp) ||
+            (usedFreshMuseThread && !museSystemPromptFp)
+          ) {
+            delete nextCache.systemPromptFp;
+          }
+          if (museRes?.modeInstructionFingerprint) {
+            nextCache.modeInstructionFp = museRes.modeInstructionFingerprint;
+          }
+          this.museThreadContextCache.set(session.id, nextCache);
         }
         if (museRes?.threadId) nextExternalSessionId = museRes.threadId;
       } else if (isNodeThinClientAgy) {
@@ -3837,6 +3910,18 @@ export class AgentSessionManager {
               ? { kind: "local", workDir, projectId: project?.id }
               : undefined;
 
+      const isMuseOriginatedSubagent = (() => {
+        if (session.sessionType !== "sub" || !session.parentSessionId) return false;
+        const parentSession = this.repo.getSession(session.parentSessionId);
+        const parentTurn = session.parentTurnId
+          ? this.repo.getTurnById(session.parentSessionId, session.parentTurnId)
+          : null;
+        if (parentTurn?.adapterId === "muse" || parentSession?.adapterId === "muse") {
+          return true;
+        }
+        const activeParent = this.activeTurns.get(session.parentSessionId);
+        return activeParent?.adapterId === "muse";
+      })();
       const availableBuiltins: string[] = [];
       if (useHubMcp && this.taskServices?.mcpServer) availableBuiltins.push("studio_tasks");
       if (useHubMcp && session.nodeId && this.taskServices?.nodeMcpServer) {
@@ -3870,7 +3955,13 @@ export class AgentSessionManager {
         availableBuiltins,
         forceEagerBuiltins,
         lazyBridgeAvailable: Boolean(useHubMcp && this.taskServices?.extMcpProxy),
+        excludeStudioSf: isMuseOriginatedSubagent,
       });
+      if (isMuseOriginatedSubagent) {
+        resolvedExt.mcpServers = resolvedExt.mcpServers.filter(
+          (s) => s.name.trim().toLowerCase() !== "studio_sf",
+        );
+      }
 
       const hasLazyBridge = Boolean(useHubMcp && this.taskServices?.extMcpProxy);
       const isBuiltinActive = (name: string) => resolvedExt.activeBuiltinMcps.includes(name);
@@ -3977,6 +4068,9 @@ export class AgentSessionManager {
           const convCfg = this.taskServices.conversationsMcpServer.registerTurnToken({
             sessionId: session.id,
             turnId,
+            scopedProjectId: isMuseOriginatedSubagent
+              ? (session.projectId ?? "__muse_no_project__")
+              : undefined,
             turnGate: rt.toolGate,
           });
           if (canEager) {
@@ -4113,14 +4207,7 @@ export class AgentSessionManager {
               ? "disabled"
               : "unavailable";
       const museOriginGuardBlock = (() => {
-        if (session.sessionType !== "sub" || !session.parentSessionId) return "";
-        const parentSession = this.repo.getSession(session.parentSessionId);
-        const parentTurn = session.parentTurnId
-          ? this.repo.getTurnById(session.parentSessionId, session.parentTurnId)
-          : null;
-        if (parentTurn?.adapterId !== "muse" && parentSession?.adapterId !== "muse") {
-          return "";
-        }
+        if (!isMuseOriginatedSubagent || !session.parentSessionId) return "";
         const recentUserTurns = this.repo.getRecentUserTurns(session.parentSessionId, { limit: 5 });
         return buildMuseOriginSubagentSystemGuard({
           trustedUserTurns: recentUserTurns.map((t) => ({ seq: t.seq, prompt: t.prompt })),

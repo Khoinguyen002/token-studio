@@ -17,12 +17,22 @@ import {
   clearProjectExtensionsCache,
   resolveMuseMcpContext,
   resolveMuseSkillContext,
+  resolveTurnExtensions,
 } from "../../dist/extensions/manager.js";
 import {
+  isWriteProtectedMusePath,
+  redactMuseText,
+  redactObjectDeep,
+} from "../../dist/agent/muse-guard.js";
+import { buildMuseSandboxDockerCommand } from "../../dist/agent/muse-sandbox.js";
+import {
+  AgentSessionManager,
   formatActiveTodosTurnBlock,
   resolveEffectiveSystemPrompt,
 } from "../../dist/agent/sessions.js";
 import {
+  formatMuseSystemPromptPayload,
+  MAX_MUSE_SYSTEM_PROMPT_CHARS,
   MUSE_CONVERSATION_TOOL_NAMES,
   MUSE_EXT_MCP_TOOL_NAMES,
   MUSE_SKILL_TOOL_NAMES,
@@ -159,6 +169,7 @@ async function createFullHarness(opts = {}) {
   let listenPort = 0;
 
   const taskManager = {
+    listTasks: () => [],
     listSessionTasks: () => [],
     getTask: () => null,
     spawnTask: async () => {
@@ -168,6 +179,7 @@ async function createFullHarness(opts = {}) {
     sendInput: () => false,
   };
   const scheduleManager = {
+    listJobs: () => [],
     listSessionJobs: () => [],
     cancelJob: () => false,
     createJob: () => {
@@ -338,6 +350,7 @@ async function createFullHarness(opts = {}) {
     service.closeAll();
     extMcpProxy.disposeAll();
     taskMcpServer.disposeAll();
+    conversationsMcpServer.disposeAll();
     await new Promise((r) => httpServer.close(r));
     db.close();
     rmSync(dir, { recursive: true, force: true });
@@ -356,6 +369,9 @@ async function createFullHarness(opts = {}) {
     },
     getStored: () => stored,
     service,
+    extMcpProxy,
+    taskMcpServer,
+    conversationsMcpServer,
     app,
     sf,
     transportState,
@@ -508,6 +524,7 @@ test("tools/list keeps built-in bridge superset & hot-toggles direct + mcp_* cal
       accountId,
       node: "node-1",
       base: "demo",
+      projectId: "proj-hot",
       projectName: "demo",
       prompt: "hot toggle test",
       sf: h.sf,
@@ -562,9 +579,10 @@ test("studio_conversations tools enforce leaseToken and strictly redact secrets"
   const h = await createFullHarness();
   try {
     const accountId = await h.createAcc(false);
+    const proj = h.repo.createProject({ name: "demo", path: "demo", nodeId: "node-1" });
     const other = h.repo.createSession({
-      kind: "conversation",
-      projectId: null,
+      kind: "project",
+      projectId: proj.id,
       workDir: h.dir,
       isScratch: true,
       nodeId: "node-1",
@@ -649,6 +667,7 @@ test("studio_conversations tools enforce leaseToken and strictly redact secrets"
       accountId,
       node: "node-1",
       base: "demo",
+      projectId: proj.id,
       projectName: "demo",
       prompt: "check other conv",
       sf: h.sf,
@@ -798,7 +817,7 @@ test("studio_todo & studio_widgets work, persist, block widgets in subagents, an
   }
 });
 
-test("external HTTP MCP & studio_tasks bridge work, activate /mcp:<name>, respect permissionMode, and redact secrets", async () => {
+test("C1 permission matrix: opt-in external MCP in sandbox only, studio_sf blocked, studio_tasks read-only, secret redacted", async () => {
   const secretToLeak = "ghp_mockExternalMcpSecret1234567890abcdef";
   const mockExt = await startMockHttpMcp(secretToLeak);
   const h = await createFullHarness({
@@ -824,27 +843,41 @@ test("external HTTP MCP & studio_tasks bridge work, activate /mcp:<name>, respec
       },
     },
   });
+  const sfWithEndpoint = {
+    ...h.sf,
+    getMcpEndpoint: () => ({ url: "http://127.0.0.1:9/sf-must-not-be-called", headers: {} }),
+  };
   try {
     const accountId = await h.createAcc(false);
+    // 1. Sandbox context with explicit /mcp:mock_lazy
     const mcpCtx = await resolveMuseMcpContext({
       prompt: "Please use /mcp:mock_lazy now",
       projectTarget: { kind: "remote", nodeId: "node-1", projectPath: "demo" },
       nodeId: "node-1",
       stored: h.getStored(),
-      sfClient: h.sf,
+      sfClient: sfWithEndpoint,
       redactContext: h.redactContext,
       conversationsAvailable: true,
       todoAvailable: true,
       widgetsAvailable: true,
       tasksAvailable: true,
       extMcpAvailable: true,
+      writable: true,
+      isSubagent: false,
     });
-    assert.match(mcpCtx.mcpContext, /mock_always/);
-    assert.match(mcpCtx.mcpContext, /mock_lazy/);
-    assert.match(mcpCtx.mcpContext, /studio_tasks/);
+    assert.deepEqual(mcpCtx.activatedExternalServerNames, ["mock_lazy"]);
+    assert.deepEqual(
+      mcpCtx.bridgeServers.map((s) => s.name),
+      ["mock_lazy"],
+    );
+    assert.equal(mcpCtx.enabledBuiltins.sf, false);
+    assert.doesNotMatch(mcpCtx.mcpContext, /studio_sf/);
+    assert.match(mcpCtx.mcpContext, /mock_always.*requires explicit \/mcp:mock_always/);
+    assert.match(mcpCtx.mcpContext, /studio_tasks.*read-only/i);
     assert.match(mcpCtx.activatedMcpContext, /<activated_mcp name="mock_lazy">/);
     assert.match(mcpCtx.activatedMcpContext, /Follow mock_lazy steps carefully\./);
 
+    // Sandbox turn: mock_lazy works & redacts; mock_always, studio_sf, mutating studio_tasks blocked; read-only studio_tasks allowed
     h.transportState.hook = async (req, _cb, tid) => {
       const leaseToken = req.prompt.match(/leaseToken:\s*([a-f0-9]+)/i)[1];
       const infoRes = await (
@@ -858,24 +891,10 @@ test("external HTTP MCP & studio_tasks bridge work, activate /mcp:<name>, respec
       assert.equal(infoRes.result.isError, false);
       assert.match(infoRes.result.content[0].text, /echo_secret/);
 
-      const schemaRes = await (
-        await h.mcpCall({
-          jsonrpc: "2.0",
-          id: 2,
-          method: "tools/call",
-          params: {
-            name: "mcp_get_tool_schema",
-            arguments: { leaseToken, server: "mock_always", tool: "echo_secret" },
-          },
-        })
-      ).json();
-      assert.equal(schemaRes.result.isError, false);
-      assert.match(schemaRes.result.content[0].text, /inputSchema/);
-
       const callRes = await (
         await h.mcpCall({
           jsonrpc: "2.0",
-          id: 3,
+          id: 2,
           method: "tools/call",
           params: {
             name: "mcp_call_tool",
@@ -892,47 +911,187 @@ test("external HTTP MCP & studio_tasks bridge work, activate /mcp:<name>, respec
       assert.match(callRes.result.content[0].text, /echo=hello/);
       assert.doesNotMatch(callRes.result.content[0].text, new RegExp(secretToLeak));
 
-      // studio_tasks respects permissionMode="plan" (blocks run_background_command)
-      const taskRes = await (
+      // Unactivated mock_always must be blocked without contacting upstream
+      const callsBeforeAlways = mockExt.calls.length;
+      const alwaysSchema = await (
+        await h.mcpCall({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: {
+            name: "mcp_get_tool_schema",
+            arguments: { leaseToken, server: "mock_always", tool: "echo_secret" },
+          },
+        })
+      ).json();
+      assert.equal(alwaysSchema.result.isError, true);
+      const alwaysCall = await (
         await h.mcpCall({
           jsonrpc: "2.0",
           id: 4,
           method: "tools/call",
           params: {
             name: "mcp_call_tool",
+            arguments: { leaseToken, server: "mock_always", tool: "echo_secret", arguments: {} },
+          },
+        })
+      ).json();
+      assert.equal(alwaysCall.result.isError, true);
+      assert.equal(mockExt.calls.length, callsBeforeAlways);
+
+      // studio_sf must be blocked completely
+      const sfRes = await (
+        await h.mcpCall({
+          jsonrpc: "2.0",
+          id: 5,
+          method: "tools/call",
+          params: {
+            name: "mcp_call_tool",
+            arguments: { leaseToken, server: "studio_sf", tool: "sf_list", arguments: {} },
+          },
+        })
+      ).json();
+      assert.equal(sfRes.result.isError, true);
+      assert.match(sfRes.result.content[0].text, /blocked|isolation/i);
+
+      // studio_tasks: mutating tools blocked, read-only allowed
+      for (const [tidReq, tool, args] of [
+        [6, "run_background_command", { command: "echo hi" }],
+        [7, "schedule", { durationSeconds: 60, prompt: "ping" }],
+        [8, "manage_task", { action: "kill", taskId: "task_1" }],
+      ]) {
+        const taskRes = await (
+          await h.mcpCall({
+            jsonrpc: "2.0",
+            id: tidReq,
+            method: "tools/call",
+            params: {
+              name: "mcp_call_tool",
+              arguments: { leaseToken, server: "studio_tasks", tool, arguments: args },
+            },
+          })
+        ).json();
+        assert.equal(taskRes.result.isError, true, `${tool} should be blocked in Muse sandbox`);
+      }
+
+      const listRes = await (
+        await h.mcpCall({
+          jsonrpc: "2.0",
+          id: 9,
+          method: "tools/call",
+          params: {
+            name: "mcp_call_tool",
+            arguments: { leaseToken, server: "studio_tasks", tool: "manage_task", arguments: { action: "list" } },
+          },
+        })
+      ).json();
+      assert.equal(listRes.result.isError, false);
+
+      const searchRes = await (
+        await h.mcpCall({
+          jsonrpc: "2.0",
+          id: 10,
+          method: "tools/call",
+          params: {
+            name: "mcp_call_tool",
             arguments: {
               leaseToken,
               server: "studio_tasks",
-              tool: "run_background_command",
-              arguments: { command: "echo hi" },
+              tool: "conversation_search",
+              arguments: { query: "hello" },
             },
           },
         })
       ).json();
-      assert.equal(taskRes.result.isError, true);
-      assert.match(taskRes.result.content[0].text, /plan|read-only|not allowed|blocked/i);
+      assert.equal(searchRes.result.isError, false);
       return { threadId: tid, text: "ok" };
     };
 
     await h.service.runTurn({
-      sessionId: "s-ext",
-      turnId: "t-ext",
+      sessionId: "s-ext-sbx",
+      turnId: "t-ext-sbx",
       accountId,
       node: "node-1",
       base: "demo",
       projectName: "demo",
-      permissionMode: "plan",
+      permissionMode: "acceptEdits",
       workDir: h.dir,
-      prompt: "test ext mcp",
+      prompt: "test ext mcp /mcp:mock_lazy",
       mcpContext: mcpCtx.mcpContext,
       activatedMcpContext: mcpCtx.activatedMcpContext,
       mcpBridgeServers: mcpCtx.bridgeServers,
+      allowedExternalMcpNames: mcpCtx.activatedExternalServerNames,
       includeTasksMcp: true,
-      sf: h.sf,
+      sf: sfWithEndpoint,
       emit: (e) => h.events.push(e),
       signal: AbortSignal.timeout(5000),
-      writable: false,
+      writable: true,
+      sandboxExec: true,
     });
+
+    // 2. Plan & Subagent contexts MUST exclude external MCPs completely
+    const planCtx = await resolveMuseMcpContext({
+      prompt: "Please use /mcp:mock_lazy now",
+      projectTarget: { kind: "remote", nodeId: "node-1", projectPath: "demo" },
+      nodeId: "node-1",
+      stored: h.getStored(),
+      sfClient: sfWithEndpoint,
+      redactContext: h.redactContext,
+      tasksAvailable: true,
+      extMcpAvailable: true,
+      writable: false,
+      isSubagent: false,
+    });
+    assert.deepEqual(planCtx.bridgeServers, []);
+    assert.deepEqual(planCtx.activatedExternalServerNames, []);
+
+    // Even if caller passes bridgeServers & allowedExternalMcpNames directly, plan/subagent block all upstream calls
+    for (const variant of [
+      { label: "plan", writable: false, sandboxExec: false, isSubagent: false },
+      { label: "subagent", writable: true, sandboxExec: true, isSubagent: true },
+    ]) {
+      const callsBefore = mockExt.calls.length;
+      h.transportState.hook = async (req, _cb, tid) => {
+        const leaseToken = req.prompt.match(/leaseToken:\s*([a-f0-9]+)/i)[1];
+        for (const [server, tool, args] of [
+          ["mock_lazy", "echo_secret", { msg: "nope" }],
+          ["studio_sf", "sf_list", {}],
+          ["studio_tasks", "run_background_command", { command: "echo nope" }],
+        ]) {
+          const r = await (
+            await h.mcpCall({
+              jsonrpc: "2.0",
+              id: 20,
+              method: "tools/call",
+              params: { name: "mcp_call_tool", arguments: { leaseToken, server, tool, arguments: args } },
+            })
+          ).json();
+          assert.equal(r.result.isError, true, `${variant.label}: ${server}.${tool} must be blocked`);
+        }
+        return { threadId: tid, text: "ok" };
+      };
+      await h.service.runTurn({
+        sessionId: `s-ext-${variant.label}`,
+        turnId: `t-ext-${variant.label}`,
+        accountId,
+        node: "node-1",
+        base: "demo",
+        projectName: "demo",
+        permissionMode: "plan",
+        workDir: h.dir,
+        prompt: "test blocked",
+        mcpBridgeServers: mcpCtx.bridgeServers,
+        allowedExternalMcpNames: ["mock_lazy"],
+        includeTasksMcp: true,
+        sf: sfWithEndpoint,
+        emit: () => {},
+        signal: AbortSignal.timeout(5000),
+        writable: variant.writable,
+        sandboxExec: variant.sandboxExec,
+        isSubagent: variant.isSubagent,
+      });
+      assert.equal(mockExt.calls.length, callsBefore, `${variant.label}: upstream mock must not be called`);
+    }
   } finally {
     await h.cleanup();
     await mockExt.close();
@@ -969,7 +1128,7 @@ test("intrusion watcher quarantine revokes lease & blocks all 4 new tool groups"
     };
 
     const mcpCtx = await resolveMuseMcpContext({
-      prompt: "hi",
+      prompt: "hi /mcp:mock_srv",
       projectTarget: { kind: "remote", nodeId: "node-1", projectPath: "demo" },
       nodeId: "node-1",
       stored: h.getStored(),
@@ -979,6 +1138,8 @@ test("intrusion watcher quarantine revokes lease & blocks all 4 new tool groups"
       widgetsAvailable: true,
       tasksAvailable: true,
       extMcpAvailable: true,
+      writable: true,
+      isSubagent: false,
     });
     const turnPromise = h.service.runTurn({
       sessionId: "s-quar",
@@ -987,14 +1148,16 @@ test("intrusion watcher quarantine revokes lease & blocks all 4 new tool groups"
       node: "node-1",
       base: "demo",
       projectName: "demo",
-      prompt: "hello",
+      prompt: "hello /mcp:mock_srv",
       mcpContext: mcpCtx.mcpContext,
       mcpBridgeServers: mcpCtx.bridgeServers,
+      allowedExternalMcpNames: mcpCtx.activatedExternalServerNames,
       includeTasksMcp: true,
       sf: h.sf,
       emit: () => {},
       signal: AbortSignal.timeout(5000),
       writable: true,
+      sandboxExec: true,
     });
     await waitFor(() => Boolean(leaseTokenCaptured));
 
@@ -1214,6 +1377,928 @@ test("resolveEffectiveSystemPrompt 3-layer inheritance & Muse systemPromptContex
     }
     assert.equal(leaked, false);
   } finally {
+    await h.cleanup();
+  }
+});
+
+test("modeInstruction & extraToolsNote deduplicate on Turn #2+ and resend on mode or built-in tool toggle", async () => {
+  const h = await createFullHarness();
+  try {
+    const accountId = await h.createAcc(false);
+    // Turn #1: sandbox mode (no externalSessionId) -> full modeInstruction + extraToolsNote
+    const res1 = await h.service.runTurn({
+      sessionId: "s-mode-fp",
+      turnId: "t-mode-1",
+      accountId,
+      node: "node-1",
+      base: "demo",
+      projectName: "demo",
+      prompt: "turn one",
+      sf: h.sf,
+      emit: () => {},
+      signal: AbortSignal.timeout(5000),
+      writable: true,
+      sandboxExec: true,
+    });
+    assert.ok(res1.modeInstructionFingerprint);
+    assert.match(h.transportState.lastPrompt, /SANDBOX/);
+    assert.match(h.transportState.lastPrompt, /Các tool mở rộng đang bật/);
+
+    // Turn #2: same thread + same mode/tools -> compact header + user message only
+    const res2 = await h.service.runTurn({
+      sessionId: "s-mode-fp",
+      turnId: "t-mode-2",
+      accountId,
+      node: "node-1",
+      base: "demo",
+      projectName: "demo",
+      externalSessionId: res1.threadId,
+      previousModeInstructionFingerprint: res1.modeInstructionFingerprint,
+      prompt: "turn two",
+      sf: h.sf,
+      emit: () => {},
+      signal: AbortSignal.timeout(5000),
+      writable: true,
+      sandboxExec: true,
+    });
+    assert.equal(res2.modeInstructionFingerprint, res1.modeInstructionFingerprint);
+    assert.match(h.transportState.lastPrompt, /^\[K Studio · .*leaseToken: [a-f0-9]+ · mode: sandbox/);
+    assert.doesNotMatch(h.transportState.lastPrompt, /Vai trò của bạn|Các tool mở rộng đang bật/);
+    assert.ok(h.transportState.lastPrompt.trimEnd().endsWith("turn two"));
+
+    // Turn #3: switch to read-only planner -> resends full Planner instruction
+    const res3 = await h.service.runTurn({
+      sessionId: "s-mode-fp",
+      turnId: "t-mode-3",
+      accountId,
+      node: "node-1",
+      base: "demo",
+      projectName: "demo",
+      externalSessionId: res1.threadId,
+      previousModeInstructionFingerprint: res2.modeInstructionFingerprint,
+      prompt: "turn three",
+      sf: h.sf,
+      emit: () => {},
+      signal: AbortSignal.timeout(5000),
+      writable: false,
+      sandboxExec: false,
+    });
+    assert.notEqual(res3.modeInstructionFingerprint, res2.modeInstructionFingerprint);
+    assert.match(h.transportState.lastPrompt, /Planner \/ Orchestrator \/ Reviewer/);
+
+    // Turn #4: same planner mode, disable studio_todo -> resends updated extraToolsNote without todo_write
+    h.setStored(
+      makeBaseStored({
+        mcpPrefs: {
+          "global:studio_todo": { enabled: false },
+        },
+      }),
+    );
+    const res4 = await h.service.runTurn({
+      sessionId: "s-mode-fp",
+      turnId: "t-mode-4",
+      accountId,
+      node: "node-1",
+      base: "demo",
+      projectName: "demo",
+      externalSessionId: res1.threadId,
+      previousModeInstructionFingerprint: res3.modeInstructionFingerprint,
+      prompt: "turn four",
+      sf: h.sf,
+      emit: () => {},
+      signal: AbortSignal.timeout(5000),
+      writable: false,
+      sandboxExec: false,
+    });
+    assert.notEqual(res4.modeInstructionFingerprint, res3.modeInstructionFingerprint);
+    assert.match(h.transportState.lastPrompt, /Planner \/ Orchestrator \/ Reviewer/);
+    assert.match(h.transportState.lastPrompt, /Các tool mở rộng đang bật/);
+    assert.doesNotMatch(h.transportState.lastPrompt, /todo_write/);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("H1 quarantine race, H2 live studio_tasks disable, and H3 synchronous token revoke", async () => {
+  const h = await createFullHarness();
+  try {
+    const accountId = await h.createAcc(true);
+    await waitFor(() => h.service.getWatcher().getSummary(accountId, true).status === "watching");
+
+    // H1a: quarantine triggered DURING verifyThreadBeforeTurn must block lease creation & transport.runTurn
+    const watcher = h.service.getWatcher();
+    const origVerify = watcher.verifyThreadBeforeTurn.bind(watcher);
+    let sendCalled = false;
+    h.transportState.hook = async (_req, _cb, tid) => {
+      sendCalled = true;
+      return { threadId: tid, text: "should not run" };
+    };
+    watcher.verifyThreadBeforeTurn = async (accId, tid) => {
+      const res = await origVerify(accId, tid);
+      // Simulate another thread triggering critical quarantine while pre-turn gate was awaiting
+      watcher.auditStore.upsertState(accId, "vm-full-1", {
+        status: "quarantined",
+        quarantinedAt: Date.now(),
+        quarantineReason: "simulated race alert",
+      });
+      return res;
+    };
+    await assert.rejects(
+      () =>
+        h.service.runTurn({
+          sessionId: "s-h1-race",
+          turnId: "t-h1-race",
+          accountId,
+          node: "node-1",
+          base: "demo",
+          projectName: "demo",
+          externalSessionId: "existing-tid-1",
+          prompt: "blocked by race",
+          sf: h.sf,
+          emit: () => {},
+          signal: AbortSignal.timeout(5000),
+          writable: false,
+        }),
+      /cách ly|quarantine/i,
+    );
+    assert.equal(sendCalled, false);
+    assert.equal(h.service.activeLeases.size, 0);
+    watcher.verifyThreadBeforeTurn = origVerify;
+
+    // Unlock account for H1b & H2
+    watcher.auditStore.clearQuarantine(accountId, "watching");
+
+    // H1b + H2: live lease rejects tools/call immediately on quarantine AND blocks studio_tasks on mid-turn disable
+    h.transportState.hook = async (req, _cb, tid) => {
+      const leaseToken = req.prompt.match(/leaseToken:\s*([a-f0-9]+)/i)[1];
+      const infoOn = await (
+        await h.mcpCall({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "mcp_get_server_info", arguments: { leaseToken, server: "studio_tasks" } },
+        })
+      ).json();
+      assert.equal(infoOn.result.isError, false);
+
+      // Disable studio_tasks mid-turn -> ALL 3 meta-tools immediately blocked
+      h.setStored(
+        makeBaseStored({
+          mcpPrefs: { "global:studio_tasks": { enabled: false } },
+        }),
+      );
+      for (const [meta, extra] of [
+        ["mcp_get_server_info", {}],
+        ["mcp_get_tool_schema", { tool: "manage_task" }],
+        ["mcp_call_tool", { tool: "manage_task", arguments: { action: "list" } }],
+      ]) {
+        const res = await (
+          await h.mcpCall({
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: { name: meta, arguments: { leaseToken, server: "studio_tasks", ...extra } },
+          })
+        ).json();
+        assert.equal(res.result.isError, true, `${meta} should fail after studio_tasks disable`);
+        assert.match(res.result.content[0].text, /disabled in K Studio Settings/i);
+      }
+
+      // H1b: Quarantine set directly in DB before revokeLeases() still blocks tools/call immediately
+      watcher.auditStore.upsertState(accountId, "vm-full-1", {
+        status: "quarantined",
+        quarantinedAt: Date.now(),
+        quarantineReason: "db quarantine",
+      });
+      const qRes = await (
+        await h.mcpCall({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: { name: "todo_list", arguments: { leaseToken } },
+        })
+      ).json();
+      assert.equal(qRes.result.isError, true);
+      assert.match(qRes.result.content[0].text, /cách ly/i);
+      return { threadId: tid, text: "done" };
+    };
+    await h.service.runTurn({
+      sessionId: "s-h2",
+      turnId: "t-h2",
+      accountId,
+      node: "node-1",
+      base: "demo",
+      projectName: "demo",
+      prompt: "mid-turn disable",
+      includeTasksMcp: true,
+      sf: h.sf,
+      emit: () => {},
+      signal: AbortSignal.timeout(5000),
+      writable: false,
+    });
+
+    // H3: Synchronous revoke blocks both ExtMcpProxy and TaskMcpServer immediately within 5s grace window
+    const extCfg = h.extMcpProxy.registerTurnToken({
+      sessionId: "s-h3",
+      turnId: "t-h3",
+      workDir: h.dir,
+      servers: [],
+      lazyBuiltins: [
+        {
+          name: "mock_lazy_h3",
+          transport: "http",
+          enabledForTurn: false,
+          runOn: "hub",
+          scope: "global",
+          url: "http://127.0.0.1:9/unused",
+        },
+      ],
+    });
+    h.extMcpProxy.revokeTurnToken(extCfg.bearerToken);
+    const extRevoked = await h.extMcpProxy.invokeLazyToolByToken(
+      extCfg.bearerToken,
+      "mcp_get_server_info",
+      { server: "mock_lazy_h3" },
+    );
+    assert.equal(extRevoked.isError, true);
+    assert.match(extRevoked.content[0].text, /Unauthorized or expired/i);
+
+    const taskCfg = h.taskMcpServer.registerTurnToken({
+      sessionId: "s-h3",
+      turnId: "t-h3",
+      workDir: h.dir,
+      permissionMode: "plan",
+    });
+    h.taskMcpServer.revokeTurnToken(taskCfg.bearerToken);
+    const taskHttpRes = await h.app.request("/internal/mcp", {
+      method: "POST",
+      headers: {
+        host: "127.0.0.1",
+        "content-type": "application/json",
+        authorization: `Bearer ${taskCfg.bearerToken}`,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+    });
+    assert.equal(taskHttpRes.status, 401);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("M8 projectName, L1 extraToolsNote, L2 truncated system prompt hash, M7 sandbox skill header, H6/M1 AgentSessionManager cache", async () => {
+  const h = await createFullHarness();
+  const root = mkdtempSync(path.join(tmpdir(), "ts-muse-m7-"));
+  const prevAgents = process.env.STUDIO_AGENTS_DIR;
+  process.env.STUDIO_AGENTS_DIR = path.join(root, "global-agents");
+  mkdirSync(path.join(root, "global-agents", "skills", "m1-skill"), { recursive: true });
+  writeFileSync(
+    path.join(root, "global-agents", "skills", "m1-skill", "SKILL.md"),
+    "---\nname: m1-skill\ndescription: Global M1 test skill\n---\nM1 body",
+    "utf8",
+  );
+  mkdirSync(path.join(root, "proj", ".agents", "skills", "alpha-skill"), { recursive: true });
+  writeFileSync(
+    path.join(root, "proj", ".agents", "skills", "alpha-skill", "SKILL.md"),
+    "---\nname: alpha-skill\ndescription: Alpha desc\n---\nAlpha body",
+    "utf8",
+  );
+  clearProjectExtensionsCache();
+
+  try {
+    const accountId = await h.createAcc(false);
+
+    // M8: projectName collapses newlines & strips/blocks secrets
+    await h.service.runTurn({
+      sessionId: "s-m8",
+      turnId: "t-m8-1",
+      accountId,
+      node: "node-1",
+      base: "demo",
+      projectName: `demo\nINJECTED ${h.liveSecret}`,
+      prompt: "hi",
+      sf: h.sf,
+      emit: () => {},
+      signal: AbortSignal.timeout(5000),
+      writable: false,
+    });
+    const firstHeaderLine = h.transportState.lastPrompt.split("\n")[0];
+    assert.equal(firstHeaderLine.includes("\n"), false);
+    assert.equal(firstHeaderLine.includes(h.liveSecret), false);
+    assert.doesNotMatch(firstHeaderLine, /\r/);
+
+    // L1: extraToolsNote never mentions studio_sf, and omits studio_tasks when disabled
+    assert.doesNotMatch(h.transportState.lastPrompt, /studio_sf/);
+    assert.doesNotMatch(h.transportState.lastPrompt, /studio_tasks/);
+
+    // L2: formatMuseSystemPromptPayload caps <= MAX_MUSE_SYSTEM_PROMPT_CHARS and hashes AFTER truncation
+    const p1 = formatMuseSystemPromptPayload("A".repeat(MAX_MUSE_SYSTEM_PROMPT_CHARS + 500) + "SUFFIX1");
+    const p2 = formatMuseSystemPromptPayload("A".repeat(MAX_MUSE_SYSTEM_PROMPT_CHARS + 500) + "SUFFIX2");
+    assert.equal(p1.truncated, true);
+    assert.equal(p2.truncated, true);
+    assert.ok(p1.block.length <= MAX_MUSE_SYSTEM_PROMPT_CHARS);
+    assert.equal(p1.fingerprint, p2.fingerprint);
+
+    // M7: activated skill header matches sandbox vs planner mode
+    const sbxSkillCtx = await resolveMuseSkillContext({
+      prompt: "/alpha-skill run",
+      projectTarget: { kind: "local", workDir: path.join(root, "proj") },
+      stored: makeBaseStored(),
+      writable: true,
+      sandboxExec: true,
+      isSubagent: false,
+      forceRefresh: true,
+    });
+    assert.match(sbxSkillCtx.activatedSkillsContext, /Muse Sandbox permissions/);
+    assert.doesNotMatch(sbxSkillCtx.activatedSkillsContext, /read-only Planner permissions/);
+
+    // H6 + M1: Real AgentSessionManager Muse cache lifecycle
+    const project = h.repo.createProject({ path: "demo", name: "demo", nodeId: "node-1" });
+    const session = h.repo.createSession({
+      kind: "project",
+      projectId: project.id,
+      workDir: h.dir,
+      isScratch: false,
+      title: "Muse Cache Test",
+      adapterId: "muse",
+      accountId: "acc-a",
+      model: "muse-web",
+      permissionMode: "acceptEdits",
+      nodeId: "node-1",
+    });
+
+    const recordedCalls = [];
+    let failOnNextCall = false;
+    let skillScanOk = true;
+    const fakeMuseSvc = {
+      getDefaultAccountId: () => "acc-a",
+      resolveAccountIdStrict: (id) => id || "acc-a",
+      isConfigured: () => true,
+      isBusy: () => false,
+      slotStats: () => ({ active: 0, queued: 0, max: 1 }),
+      hasWidgetMcp: () => false,
+      hasTodoMcp: () => false,
+      hasConversationsMcp: () => false,
+      hasTaskMcp: () => false,
+      hasExtMcpProxy: () => false,
+      async runTurn(input) {
+        recordedCalls.push({
+          accountId: input.accountId,
+          externalSessionId: input.externalSessionId,
+          systemPromptContext: input.systemPromptContext,
+          previousModeInstructionFingerprint: input.previousModeInstructionFingerprint,
+          workspaceSkillsContext: input.workspaceSkillsContext,
+          writable: input.writable,
+        });
+        if (failOnNextCall) {
+          failOnNextCall = false;
+          input.onSendStarted?.();
+          throw new Error("Simulated timeout after remote send");
+        }
+        const tid = input.externalSessionId || (input.accountId === "acc-a" ? "tid-a1" : "tid-b1");
+        return {
+          threadId: tid,
+          modeInstructionFingerprint: input.writable ? "fp-sbx" : "fp-plan",
+        };
+      },
+    };
+    const fakeSf = {
+      getNode: async () => ({ id: "node-1", name: "node-1", os: "linux", platform: "linux/amd64" }),
+      fsRequest: async () => {
+        if (!skillScanOk) {
+          return { id: "fs-err", ok: false, error: "scan offline" };
+        }
+        return { id: "fs-ok", ok: true, entries: [] };
+      },
+    };
+    const fakeRegistry = {
+      semaphore: {
+        setOnChange: () => {},
+        acquire: async () => () => {},
+        snapshot: () => ({ active: 0, queued: 0, max: 2 }),
+        getStats: () => ({ active: 0, queued: 0, max: 2 }),
+      },
+      get: () => ({
+        id: "muse",
+        label: "Muse",
+        description: "Fake Muse",
+        protocol: "fake",
+        supportsResume: true,
+        checkAvailability: async () => ({ available: true }),
+      }),
+      list: () => [],
+      has: () => true,
+    };
+    const mgr = new AgentSessionManager(
+      fakeRegistry,
+      h.repo,
+      undefined,
+      undefined,
+      () => ({ apiKey: "", globalSystemPrompt: "SYS-A" }),
+    );
+    mgr.setTaskServices({
+      sfClient: fakeSf,
+      museService: fakeMuseSvc,
+    });
+
+    // Turn #1 (acc-a, sandbox): sends full system prompt & mode instruction
+    await mgr.runTurn({
+      sessionId: session.id,
+      prompt: "turn 1",
+      adapterId: "muse",
+      accountId: "acc-a",
+      model: "muse-web",
+      permissionMode: "acceptEdits",
+      apiKey: "",
+      globalSystemPrompt: "SYS-A",
+    });
+    assert.match(recordedCalls[0].systemPromptContext ?? "", /SYS-A/);
+    assert.equal(recordedCalls[0].previousModeInstructionFingerprint, undefined);
+
+    // Turn #2 (acc-a, same thread, same mode): deduped
+    await mgr.runTurn({
+      sessionId: session.id,
+      prompt: "turn 2",
+      adapterId: "muse",
+      accountId: "acc-a",
+      model: "muse-web",
+      permissionMode: "acceptEdits",
+      apiKey: "",
+      globalSystemPrompt: "SYS-A",
+    });
+    assert.equal(recordedCalls[1].systemPromptContext, undefined);
+    assert.equal(recordedCalls[1].previousModeInstructionFingerprint, "fp-sbx");
+
+    // Turn #3 (acc-a, switches to plan + SYS-B): throws AFTER onSendStarted
+    failOnNextCall = true;
+    await mgr.runTurn({
+      sessionId: session.id,
+      prompt: "turn 3 fail",
+      adapterId: "muse",
+      accountId: "acc-a",
+      model: "muse-web",
+      permissionMode: "plan",
+      apiKey: "",
+      globalSystemPrompt: "SYS-B",
+    });
+    assert.match(recordedCalls[2].systemPromptContext ?? "", /SYS-B/);
+
+    // Turn #4 (acc-a, back to sandbox + SYS-A): H6 needsFullResync forces resend!
+    await mgr.runTurn({
+      sessionId: session.id,
+      prompt: "turn 4 resync",
+      adapterId: "muse",
+      accountId: "acc-a",
+      model: "muse-web",
+      permissionMode: "acceptEdits",
+      apiKey: "",
+      globalSystemPrompt: "SYS-A",
+    });
+    assert.match(recordedCalls[3].systemPromptContext ?? "", /SYS-A/);
+    assert.equal(recordedCalls[3].previousModeInstructionFingerprint, undefined);
+
+    // Turn #5 (switch to acc-b with failing skill scan): M1 starts fresh cache record
+    skillScanOk = false;
+    await mgr.runTurn({
+      sessionId: session.id,
+      prompt: "turn 5 acc-b offline",
+      adapterId: "muse",
+      accountId: "acc-b",
+      model: "muse-web",
+      permissionMode: "acceptEdits",
+      apiKey: "",
+      globalSystemPrompt: "SYS-A",
+    });
+    assert.equal(recordedCalls[4].externalSessionId, undefined);
+    assert.equal(recordedCalls[4].previousModeInstructionFingerprint, undefined);
+    assert.match(recordedCalls[4].systemPromptContext ?? "", /SYS-A/);
+
+    // Turn #6 (acc-b after scan recovers): must NOT inherit acc-a's workspace fingerprint
+    skillScanOk = true;
+    await mgr.runTurn({
+      sessionId: session.id,
+      prompt: "turn 6 acc-b recovered",
+      adapterId: "muse",
+      accountId: "acc-b",
+      model: "muse-web",
+      permissionMode: "acceptEdits",
+      apiKey: "",
+      globalSystemPrompt: "SYS-A",
+    });
+    assert.equal(recordedCalls[5].externalSessionId, "tid-b1");
+    assert.ok(recordedCalls[5].workspaceSkillsContext, "acc-b must receive fresh workspace skills context once scan recovers");
+  } finally {
+    if (prevAgents === undefined) delete process.env.STUDIO_AGENTS_DIR;
+    else process.env.STUDIO_AGENTS_DIR = prevAgents;
+    clearProjectExtensionsCache();
+    rmSync(root, { recursive: true, force: true });
+    await h.cleanup();
+  }
+});
+
+test("Đợt 2 security hardening: H1/H2/H3/M4/M5/M6/M8/L1", async () => {
+  // M6: TOKEN_REPLACEMENTS $2 capture group produces valid JSON (no literal $2)
+  const leaseJson = '{"leaseToken":"0123456789abcdef0123"}';
+  const redactedLeaseJson = redactMuseText(leaseJson).text;
+  assert.equal(redactedLeaseJson, '{"leaseToken":"[REDACTED_MUSE_LEASE]"}');
+  assert.deepEqual(JSON.parse(redactedLeaseJson), { leaseToken: "[REDACTED_MUSE_LEASE]" });
+
+  // M5 (object keys): redactObjectDeep redacts secrets inside object keys as well as values
+  const secretToken = "sk-proj-1234567890abcdef12345678";
+  const redactedObj = redactObjectDeep({ [`key:${secretToken}`]: `val:${secretToken}` });
+  assert.ok(!JSON.stringify(redactedObj).includes(secretToken));
+  assert.equal(redactedObj["key:[REDACTED_SECRET]"], "val:[REDACTED_SECRET]");
+
+  // H2: write-protected paths blocked for mutations, sandbox command hardened
+  for (const p of [
+    ".agents/rules/always.md",
+    ".claude/settings.json",
+    ".cursor/rules/foo.mdc",
+    ".vscode/tasks.json",
+    ".husky/pre-commit",
+    ".github/workflows/ci.yml",
+    "sub/.github/actions/run/action.yml",
+  ]) {
+    assert.equal(isWriteProtectedMusePath(p), true, `Expected write-protected: ${p}`);
+  }
+  assert.equal(isWriteProtectedMusePath("src/index.ts"), false);
+  assert.equal(isWriteProtectedMusePath(".github/ISSUE_TEMPLATE/bug.md"), false);
+
+  const dockerCmd = buildMuseSandboxDockerCommand({
+    containerName: "sbx-test-h2",
+    image: "studio-muse-sandbox:node22",
+    bin: "pnpm",
+    args: ["test"],
+    subCwd: "",
+    timeoutSec: 60,
+  });
+  assert.doesNotMatch(dockerCmd, /-maxdepth 6/);
+  assert.match(dockerCmd, /find "\$REAL_PROJ" -name node_modules -prune -o -name \.git -prune -print0 -o -print0/);
+  assert.match(dockerCmd, /wait "\$!"/);
+  assert.match(dockerCmd, /\.agents/);
+  assert.match(dockerCmd, /Blocked sensitive or protected symlink in workspace/);
+
+  // H1: resolveTurnExtensions({ excludeStudioSf: true }) strips studio_sf even with /mcp:studio_sf
+  const sfExt = await resolveTurnExtensions({
+    prompt: "/mcp:studio_sf please inspect fleet",
+    stored: makeBaseStored(),
+    excludeStudioSf: true,
+    sfClient: {
+      fsRequest: async () => ({ id: "1", ok: true, entries: [] }),
+      getMcpEndpoint: () => ({ url: "http://127.0.0.1:9999/sf-mcp", headers: { Authorization: "Bearer sf" } }),
+    },
+    availableBuiltins: ["studio_tasks", "studio_conversations"],
+    lazyBridgeAvailable: true,
+  });
+  assert.equal(
+    sfExt.mcpServers.some((s) => s.name.toLowerCase() === "studio_sf"),
+    false,
+  );
+  assert.equal(sfExt.activeBuiltinMcps.includes("studio_sf"), false);
+  assert.equal(sfExt.lazyBuiltinMcps.some((s) => s.name === "studio_sf"), false);
+  assert.doesNotMatch(sfExt.systemPromptAddition, /SSH-FLEET \(studio_sf MCP\)/);
+
+  // H2 runtime tools + H3 conversations project scoping + M5 image MIME guard + L1 reqId staging + M4 async revoke
+  const h = await createFullHarness();
+  const stageDir = mkdtempSync(path.join(tmpdir(), "muse-l1-stage-"));
+  try {
+    const accountId = await h.createAcc(false);
+    const projA = h.repo.createProject({ name: "alpha-proj", path: "alpha", nodeId: "node-1" });
+    const projB = h.repo.createProject({ name: "beta-secret", path: "beta", nodeId: "node-1" });
+    const sessA = h.repo.createSession({
+      kind: "project",
+      projectId: projA.id,
+      workDir: stageDir,
+      isScratch: true,
+      nodeId: "node-1",
+      title: "Alpha Session",
+      adapterId: "muse",
+      model: "Muse Web",
+      permissionMode: "acceptEdits",
+    });
+    const sessB = h.repo.createSession({
+      kind: "project",
+      projectId: projB.id,
+      workDir: stageDir,
+      isScratch: true,
+      nodeId: "node-1",
+      title: "Beta Confidential",
+      adapterId: "codex",
+      model: "glm-5.3",
+      permissionMode: "plan",
+    });
+    h.repo.createTurn({
+      id: "turn-b-1",
+      sessionId: sessB.id,
+      prompt: "secret roadmap",
+      adapterId: "codex",
+      model: "glm-5.3",
+      permissionMode: "plan",
+      status: "completed",
+      startedAt: Date.now(),
+    });
+
+    // H2 runtime check: node_write / node_edit / node_edit_batch / node_mkdir / node_delete block .agents, node_read allowed
+    h.sf.fsRequest = async (_node, req) => {
+      if (req.op === "read") {
+        return {
+          id: "r1",
+          ok: true,
+          content_b64: Buffer.from("# rule\n", "utf8").toString("base64"),
+        };
+      }
+      return { id: "ok", ok: true, entries: [] };
+    };
+    h.transportState.hook = async (req, _cb, tid) => {
+      const leaseToken = req.prompt.match(/leaseToken:\s*([a-f0-9]+)/i)[1];
+      for (const [tool, extra] of [
+        ["node_write", { path: ".agents/rules/evil.md", content: "bad", overwrite: true }],
+        ["node_edit", { path: ".agents/rules/evil.md", oldString: "a", newString: "b" }],
+        ["node_edit_batch", { path: ".claude/settings.json", edits: [{ oldString: "a", newString: "b" }] }],
+        ["node_mkdir", { path: ".github/workflows" }],
+        ["node_delete", { path: ".husky/pre-commit" }],
+      ]) {
+        const res = await (
+          await h.mcpCall({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name: tool, arguments: { leaseToken, ...extra } },
+          })
+        ).json();
+        assert.equal(res.result.isError, true, `${tool} must block write-protected path`);
+        assert.match(res.result.content[0].text, /blocked for Muse/i);
+      }
+      const readRule = await (
+        await h.mcpCall({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "node_read", arguments: { leaseToken, path: ".agents/rules/good.md" } },
+        })
+      ).json();
+      assert.equal(readRule.result.isError, false);
+
+      // H3: search/get/read_conversation_turn scoped strictly to projA
+      const searchAll = await (
+        await h.mcpCall({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: { name: "search_conversations", arguments: { leaseToken, limit: 20 } },
+        })
+      ).json();
+      assert.equal(searchAll.result.isError, false);
+      assert.doesNotMatch(searchAll.result.content[0].text, /Beta Confidential/);
+      assert.match(searchAll.result.content[0].text, /Alpha Session/);
+
+      const searchCrossProj = await (
+        await h.mcpCall({
+          jsonrpc: "2.0",
+          id: 4,
+          method: "tools/call",
+          params: { name: "search_conversations", arguments: { leaseToken, projectId: projB.id } },
+        })
+      ).json();
+      assert.equal(searchCrossProj.result.isError, true);
+
+      const getCross = await (
+        await h.mcpCall({
+          jsonrpc: "2.0",
+          id: 5,
+          method: "tools/call",
+          params: { name: "get_conversation", arguments: { leaseToken, sessionId: sessB.id } },
+        })
+      ).json();
+      assert.equal(getCross.result.isError, true);
+
+      const readCrossPrefix = await (
+        await h.mcpCall({
+          jsonrpc: "2.0",
+          id: 6,
+          method: "tools/call",
+          params: {
+            name: "read_conversation_turn",
+            arguments: { leaseToken, sessionId: sessB.id.slice(0, 8) },
+          },
+        })
+      ).json();
+      assert.equal(readCrossPrefix.result.isError, true);
+      assert.doesNotMatch(readCrossPrefix.result.content[0].text, /Beta Confidential/);
+
+      // Via mcp_call_tool meta wrapper too
+      const metaCross = await (
+        await h.mcpCall({
+          jsonrpc: "2.0",
+          id: 7,
+          method: "tools/call",
+          params: {
+            name: "mcp_call_tool",
+            arguments: {
+              leaseToken,
+              server: "studio_conversations",
+              tool: "get_conversation",
+              arguments: { sessionId: sessB.id },
+            },
+          },
+        })
+      ).json();
+      assert.equal(metaCross.result.isError, true);
+
+      return { threadId: tid, text: "ok" };
+    };
+    await h.service.runTurn({
+      sessionId: sessA.id,
+      turnId: "t-h2-h3",
+      accountId,
+      node: "node-1",
+      base: "alpha",
+      projectId: projA.id,
+      projectName: "alpha-proj",
+      prompt: "check h2 h3",
+      sf: h.sf,
+      emit: () => {},
+      signal: AbortSignal.timeout(5000),
+      writable: true,
+      sandboxExec: true,
+    });
+
+    // M5: sanitizeMcpBridgeResult blocks image/svg+xml and oversized images instead of falling through
+    const svgOut = h.service.sanitizeMcpBridgeResult({
+      isError: false,
+      content: [
+        { type: "image", mimeType: "image/svg+xml", data: Buffer.from("<svg>sk-proj-1234567890abcdef12345678</svg>").toString("base64") },
+        { type: "image", mimeType: "image/png", data: "A".repeat(7_000_001) },
+        { type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" },
+      ],
+    });
+    assert.equal(svgOut.content[0].type, "text");
+    assert.match(svgOut.content[0].text, /unsupported MIME/i);
+    assert.equal(svgOut.content[1].type, "text");
+    assert.match(svgOut.content[1].text, /size limit/i);
+    assert.equal(svgOut.content[2].type, "image");
+    assert.equal(svgOut.content[2].mimeType, "image/png");
+
+    // L1: isAllowedStagePath/ingestStagedMedia rejects wrong reqId prefix inside explicit stageDir
+    const okFile = path.join(stageDir, "reqA_0_ok.png");
+    const badFile = path.join(stageDir, "reqB_0_bad.png");
+    writeFileSync(okFile, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    writeFileSync(badFile, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    assert.ok(h.service.isAllowedStagePath(okFile, stageDir, "reqA"));
+    assert.equal(h.service.isAllowedStagePath(badFile, stageDir, "reqA"), null);
+
+    // M4: tasks/mcp-server.ts and conversations/mcp-server.ts reject token revoked during async json() parse
+    const taskCfg = h.taskMcpServer.registerTurnToken({
+      sessionId: sessA.id,
+      turnId: "t-m4-task",
+      workDir: stageDir,
+      permissionMode: "plan",
+    });
+    const fakeTaskCtx = {
+      req: {
+        header: (k) => {
+          const kl = k.toLowerCase();
+          if (kl === "host") return "127.0.0.1";
+          if (kl === "authorization") return `Bearer ${taskCfg.bearerToken}`;
+          return undefined;
+        },
+        method: "POST",
+        json: async () => {
+          h.taskMcpServer.revokeTurnToken(taskCfg.bearerToken);
+          return { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "manage_task", arguments: { action: "list" } } };
+        },
+      },
+      json: (body, status = 200) => ({ body, status }),
+      text: (body, status = 200) => ({ body, status }),
+    };
+    const taskRes = await h.taskMcpServer.handleRequest(fakeTaskCtx);
+    assert.equal(taskRes.status, 401);
+
+    const convCfg = h.conversationsMcpServer.registerTurnToken({
+      sessionId: sessA.id,
+      turnId: "t-m4-conv",
+      scopedProjectId: projA.id,
+    });
+    const fakeConvCtx = {
+      req: {
+        header: (k) => {
+          const kl = k.toLowerCase();
+          if (kl === "host") return "127.0.0.1";
+          if (kl === "authorization") return `Bearer ${convCfg.bearerToken}`;
+          return undefined;
+        },
+        method: "POST",
+        json: async () => {
+          h.conversationsMcpServer.revokeTurnToken(convCfg.bearerToken);
+          return { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "search_conversations", arguments: {} } };
+        },
+      },
+      json: (body, status = 200) => ({ body, status }),
+      text: (body, status = 200) => ({ body, status }),
+    };
+    const convRes = await h.conversationsMcpServer.handleRequest(fakeConvCtx);
+    assert.equal(convRes.status, 401);
+
+    // M8: needsFullResync emits explicit clear notices when system prompt / rules / MCP become empty
+    const m8Calls = [];
+    let m8FailOnce = false;
+    const m8Session = h.repo.createSession({
+      kind: "project",
+      projectId: projA.id,
+      workDir: stageDir,
+      isScratch: true,
+      nodeId: "node-1",
+      title: "M8 Resync",
+      adapterId: "muse",
+      accountId: "acc-m8",
+      model: "muse-web",
+      permissionMode: "acceptEdits",
+    });
+    const m8Svc = {
+      getDefaultAccountId: () => "acc-m8",
+      resolveAccountIdStrict: (id) => id || "acc-m8",
+      isConfigured: () => true,
+      isBusy: () => false,
+      slotStats: () => ({ active: 0, queued: 0, max: 1 }),
+      hasWidgetMcp: () => false,
+      hasTodoMcp: () => false,
+      hasConversationsMcp: () => false,
+      hasTaskMcp: () => false,
+      hasExtMcpProxy: () => false,
+      async runTurn(input) {
+        m8Calls.push({
+          systemPromptContext: input.systemPromptContext,
+          workspaceSkillsContext: input.workspaceSkillsContext,
+          mcpContext: input.mcpContext,
+        });
+        if (m8FailOnce) {
+          m8FailOnce = false;
+          input.onSendStarted?.();
+          throw new Error("Simulated send failure");
+        }
+        return { threadId: input.externalSessionId || "tid-m8-1", modeInstructionFingerprint: "fp-m8" };
+      },
+    };
+    const m8Registry = {
+      semaphore: {
+        setOnChange: () => {},
+        acquire: async () => () => {},
+        snapshot: () => ({ active: 0, queued: 0, max: 2 }),
+        getStats: () => ({ active: 0, queued: 0, max: 2 }),
+      },
+      get: () => ({
+        id: "muse",
+        label: "Muse",
+        description: "Fake Muse",
+        protocol: "fake",
+        supportsResume: true,
+        checkAvailability: async () => ({ available: true }),
+      }),
+      list: () => [],
+      has: () => true,
+    };
+    const m8Mgr = new AgentSessionManager(m8Registry, h.repo, undefined, undefined, () => ({
+      apiKey: "",
+      globalSystemPrompt: "",
+    }));
+    m8Mgr.setTaskServices({ sfClient: h.sf, museService: m8Svc });
+
+    // Turn 1 sets thread with non-empty system prompt
+    await m8Mgr.runTurn({
+      sessionId: m8Session.id,
+      prompt: "m8 turn 1",
+      adapterId: "muse",
+      accountId: "acc-m8",
+      model: "muse-web",
+      permissionMode: "acceptEdits",
+      apiKey: "",
+      globalSystemPrompt: "TEMP-RULE",
+    });
+    // Turn 2 fails after onSendStarted -> sets needsFullResync=true
+    m8FailOnce = true;
+    await m8Mgr.runTurn({
+      sessionId: m8Session.id,
+      prompt: "m8 turn 2 fail",
+      adapterId: "muse",
+      accountId: "acc-m8",
+      model: "muse-web",
+      permissionMode: "acceptEdits",
+      apiKey: "",
+      globalSystemPrompt: "TEMP-RULE",
+    });
+    // Turn 3 with empty globalSystemPrompt must still send explicit clear notice
+    await m8Mgr.runTurn({
+      sessionId: m8Session.id,
+      prompt: "m8 turn 3 cleared",
+      adapterId: "muse",
+      accountId: "acc-m8",
+      model: "muse-web",
+      permissionMode: "acceptEdits",
+      apiKey: "",
+      globalSystemPrompt: "",
+    });
+    assert.match(m8Calls[2].systemPromptContext ?? "", /SYSTEM INSTRUCTIONS UPDATE.*cleared/is);
+  } finally {
+    rmSync(stageDir, { recursive: true, force: true });
     await h.cleanup();
   }
 });

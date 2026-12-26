@@ -462,6 +462,7 @@ interface ExtMcpTurnContext {
   turnGate?: TurnToolGate;
   abortHandler?: () => void;
   graceTimer?: NodeJS.Timeout;
+  revoked?: boolean;
 }
 
 export class ExtMcpProxy {
@@ -552,6 +553,8 @@ export class ExtMcpProxy {
   revokeTurnToken(token: string): void {
     const entry = this.tokens.get(token);
     if (!entry) return;
+    entry.revoked = true;
+    void this.closeTurnSessions(entry);
     if (entry.graceTimer) clearTimeout(entry.graceTimer);
     entry.graceTimer = setTimeout(() => {
       this.cleanupTurnContext(token);
@@ -685,7 +688,7 @@ export class ExtMcpProxy {
     const authHeader = c.req.header("authorization") ?? "";
     const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
     const ctx = token ? this.tokens.get(token) : undefined;
-    if (!ctx) {
+    if (!ctx || ctx.revoked || ctx.abortSignal?.aborted) {
       return { ok: false, response: c.json({ error: "Unauthorized MCP token" }, 401) };
     }
     return { ok: true, ctx };
@@ -697,6 +700,9 @@ export class ExtMcpProxy {
     body: JsonRpcRequestPayload,
     opts?: { signal?: AbortSignal; lazy?: boolean; logCall?: boolean },
   ): Promise<{ isNotification: boolean; payload?: Record<string, unknown> }> {
+    if (ctx.revoked || ctx.abortSignal?.aborted || opts?.signal?.aborted) {
+      throw new Error("MCP bridge session revoked or aborted.");
+    }
     const rpcMethod = body.method ?? "";
     const id = body.id ?? null;
     const isNotification = rpcMethod.startsWith("notifications/");
@@ -1269,7 +1275,7 @@ export class ExtMcpProxy {
     signal?: AbortSignal,
   ): Promise<Record<string, unknown>> {
     const ctx = token ? this.tokens.get(token) : undefined;
-    if (!ctx) {
+    if (!ctx || ctx.revoked || ctx.abortSignal?.aborted || signal?.aborted) {
       return {
         content: [{ type: "text", text: "Unauthorized or expired MCP bridge session." }],
         isError: true,

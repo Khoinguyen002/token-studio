@@ -930,6 +930,19 @@ class MultiplexedGateway:
                                 on_overflow()
                             except Exception:
                                 pass
+                        kind = sf.WhichOneof("kind")
+                        is_terminal = kind == "reset" or (
+                            kind == "response" and sf.response.status >= 400
+                        )
+                        if is_terminal:
+                            try:
+                                q.get_nowait()
+                            except queue_mod.Empty:
+                                pass
+                            try:
+                                q.put_nowait(sf)
+                            except queue_mod.Full:
+                                pass
         except Exception as exc:
             self.close_error = exc
         finally:
@@ -950,7 +963,14 @@ class MultiplexedGateway:
                     try:
                         q.put_nowait(err)
                     except queue_mod.Full:
-                        pass
+                        try:
+                            q.get_nowait()
+                        except queue_mod.Empty:
+                            pass
+                        try:
+                            q.put_nowait(err)
+                        except queue_mod.Full:
+                            pass
                 self._streams.clear()
                 self._stream_meta.clear()
             try:
@@ -1274,6 +1294,51 @@ def _make_remote_upload_path(filename, idx):
     return f"workspace/user/files/{safe_stem}_{idx}_{secrets.token_hex(3)}{safe_ext}"
 
 
+def _normalize_prompt_for_hash(raw):
+    if not isinstance(raw, str):
+        return ""
+    return re.sub(r"^[\s\ufeff]+|[\s\ufeff]+$", "", raw)
+
+
+def _extract_text_val(val):
+    if isinstance(val, str):
+        return val
+    if isinstance(val, list):
+        parts = []
+        for item in val:
+            if isinstance(item, str):
+                if item:
+                    parts.append(item)
+            elif isinstance(item, dict):
+                itype = item.get("type")
+                if itype in (None, "text", "input_text"):
+                    txt = item.get("text")
+                    if not isinstance(txt, str):
+                        txt = item.get("content")
+                    if isinstance(txt, str) and txt:
+                        parts.append(txt)
+        return "\n".join(parts)
+    if isinstance(val, dict):
+        txt = val.get("text")
+        if not isinstance(txt, str):
+            txt = val.get("content")
+        return txt if isinstance(txt, str) else ""
+    return ""
+
+
+def _extract_history_text(ev, payload):
+    for candidate in (
+        payload.get("content"),
+        payload.get("items"),
+        payload.get("display_text"),
+        ev.get("display_text"),
+    ):
+        extracted = _extract_text_val(candidate)
+        if extracted:
+            return extracted
+    return ""
+
+
 def _prepare_chat_items(conn, prompt, attachments, cancel_ev):
     """Build native chat.stream items list, uploading oversized attachments via fs.write."""
     if not attachments:
@@ -1348,6 +1413,9 @@ class WorkerController:
         self._gw = None
         self._cfg = None
         self._conn_gen = 0
+        self._watch_start_lock = threading.Lock()
+        self._latest_watch_gen = 0
+        self._stopped_watch_gen = 0
         self._watch_lock = threading.Lock()
         self._watch = None
         self._active_lock = threading.Lock()
@@ -1372,12 +1440,15 @@ class WorkerController:
         if th is not None and th is not threading.current_thread():
             th.join(timeout=1.5)
         if notify_disconnect:
-            emit({
+            ev = {
                 "type": "watcher_disconnected",
                 "connGen": w.get("conn_gen"),
                 "reason": reason,
                 "isAuthError": False,
-            })
+            }
+            if w.get("watch_gen") is not None:
+                ev["watchGen"] = w.get("watch_gen")
+            emit(ev)
 
     def close_gateway(self):
         self._stop_watcher(notify_disconnect=True, reason="gateway_closed")
@@ -1390,11 +1461,16 @@ class WorkerController:
                 self._gw = None
             _clear_gateway_secrets()
 
-    def ensure_gateway(self, force_reconnect=False):
-        if force_reconnect:
+    def ensure_gateway(self, force_reconnect=False, defer_if_turn_busy=False, stop_watcher=True):
+        if force_reconnect and stop_watcher and not defer_if_turn_busy:
             self._stop_watcher(notify_disconnect=True, reason="gateway_closed")
         with self._conn_lock:
-            if force_reconnect and self._gw is not None:
+            effective_force = bool(force_reconnect)
+            if effective_force and defer_if_turn_busy:
+                with self._active_lock:
+                    if self._active is not None:
+                        effective_force = False
+            if effective_force and self._gw is not None:
                 try:
                     self._gw.close()
                 except Exception:
@@ -1413,184 +1489,296 @@ class WorkerController:
         with self._conn_lock:
             return self._conn_gen
 
-    def handle_watch_start(self, req_id, force_reconnect=False):
-        try:
-            with self._active_lock:
-                turn_busy = self._active is not None
-            do_force = bool(force_reconnect) and not turn_busy
-            if do_force:
-                self._stop_watcher(notify_disconnect=False)
-            conn, _cfg = self.ensure_gateway(force_reconnect=do_force)
-            conn_gen = self._current_conn_gen()
-            with self._watch_lock:
-                cur = self._watch
-                if cur is not None and not cur["stop"].is_set() and cur["conn_gen"] == conn_gen and cur.get("ready"):
+    def handle_watch_start(self, req_id, force_reconnect=False, watch_gen=None):
+        with self._watch_start_lock:
+            if isinstance(watch_gen, int):
+                if watch_gen < self._latest_watch_gen or watch_gen <= self._stopped_watch_gen:
                     emit({
                         "type": "watcher_ready",
                         "reqId": req_id,
-                        "ok": True,
-                        "vmId": conn.vm_id,
-                        "primarySessionId": cur.get("primary_sid"),
-                        "connGen": conn_gen,
+                        "ok": False,
+                        "error": "superseded",
+                        "watchGen": watch_gen,
                     })
                     return
-            self._stop_watcher()
+                self._latest_watch_gen = watch_gen
+            try:
+                with self._active_lock:
+                    turn_busy = self._active is not None
+                do_force = bool(force_reconnect) and not turn_busy
+                if do_force:
+                    self._stop_watcher(notify_disconnect=False)
+                conn, _cfg = self.ensure_gateway(
+                    force_reconnect=do_force,
+                    defer_if_turn_busy=True,
+                    stop_watcher=False,
+                )
+                conn_gen = self._current_conn_gen()
+                with self._watch_lock:
+                    cur = self._watch
+                    if (
+                        not do_force
+                        and cur is not None
+                        and not cur["stop"].is_set()
+                        and not cur.get("overflowed")
+                        and cur["conn_gen"] == conn_gen
+                        and cur.get("ready")
+                    ):
+                        if isinstance(watch_gen, int):
+                            cur["watch_gen"] = watch_gen
+                        ev = {
+                            "type": "watcher_ready",
+                            "reqId": req_id,
+                            "ok": True,
+                            "vmId": conn.vm_id,
+                            "primarySessionId": cur.get("primary_sid"),
+                            "connGen": conn_gen,
+                        }
+                        if cur.get("watch_gen") is not None:
+                            ev["watchGen"] = cur.get("watch_gen")
+                        emit(ev)
+                        return
+                self._stop_watcher(notify_disconnect=False)
 
-            stop_ev = threading.Event()
-            overflow_state = {"count": 0, "last_emit": 0.0}
+                stop_ev = threading.Event()
+                overflow_state = {"count": 0, "last_emit": 0.0, "tripped": False}
+                w_ref = {"state": None}
 
-            def _on_overflow():
-                overflow_state["count"] += 1
-                now_m = time.monotonic()
-                if overflow_state["count"] == 1 or now_m - overflow_state["last_emit"] >= 2.0:
-                    overflow_state["last_emit"] = now_m
-                    emit({
-                        "type": "watcher_overflow",
-                        "connGen": conn_gen,
-                        "dropped": overflow_state["count"],
-                    })
-
-            sid, q = conn.open_request(
-                "chat.subscribe",
-                body={"capabilities": ["chat_cancel", "delta_stream"]},
-                max_queue=512,
-                stream_kind="watch",
-                on_overflow=_on_overflow,
-            )
-            w_state = {
-                "stop": stop_ev,
-                "conn": conn,
-                "sid": sid,
-                "conn_gen": conn_gen,
-                "ready": False,
-                "primary_sid": None,
-                "thread": None,
-            }
-
-            def _consumer():
-                buf = b""
-                emitted_ready = False
-                try:
-                    while not stop_ev.is_set():
+                def _on_overflow():
+                    overflow_state["count"] += 1
+                    overflow_state["tripped"] = True
+                    st = w_ref["state"]
+                    emit_wgen = watch_gen
+                    sid_to_close = None
+                    if st is not None:
+                        with self._watch_lock:
+                            st["overflowed"] = True
+                            st["ready"] = False
+                            emit_wgen = st.get("watch_gen")
+                            sid_to_close = st.get("sid")
+                    stop_ev.set()
+                    now_m = time.monotonic()
+                    if overflow_state["count"] == 1 or now_m - overflow_state["last_emit"] >= 2.0:
+                        overflow_state["last_emit"] = now_m
+                        ov_ev = {
+                            "type": "watcher_overflow",
+                            "connGen": conn_gen,
+                            "dropped": overflow_state["count"],
+                        }
+                        if emit_wgen is not None:
+                            ov_ev["watchGen"] = emit_wgen
+                        emit(ov_ev)
+                    if sid_to_close is not None and not conn.closed:
                         try:
-                            sf = q.get(timeout=0.5)
-                        except queue_mod.Empty:
-                            continue
-                        if isinstance(sf, Exception):
-                            if not stop_ev.is_set():
-                                msg = _format_exc(sf)
-                                is_auth = isinstance(sf, gw.AuthError)
-                                if not emitted_ready:
-                                    emitted_ready = True
-                                    emit({"type": "watcher_ready", "reqId": req_id, "ok": False, "error": msg, "isAuthError": is_auth, "connGen": conn_gen})
-                                else:
-                                    emit({"type": "watcher_disconnected", "connGen": conn_gen, "reason": msg, "isAuthError": is_auth})
-                            break
-                        kind = sf.WhichOneof("kind")
-                        if kind == "response":
-                            status = sf.response.status
-                            if sf.response.body:
-                                buf += bytes(sf.response.body)
-                            if status and status >= 400:
-                                msg = f"chat.subscribe HTTP {status}"
-                                is_auth = status in (401, 403)
-                                if not emitted_ready:
-                                    emitted_ready = True
-                                    emit({"type": "watcher_ready", "reqId": req_id, "ok": False, "error": msg, "isAuthError": is_auth, "connGen": conn_gen})
-                                else:
-                                    emit({"type": "watcher_disconnected", "connGen": conn_gen, "reason": msg, "isAuthError": is_auth})
-                                break
-                        elif kind == "body_chunk" and sf.body_chunk.data:
-                            buf += bytes(sf.body_chunk.data)
-                        elif kind == "reset":
-                            if not stop_ev.is_set():
-                                msg = f"chat.subscribe reset {sf.reset.code}: {sf.reset.reason}"
-                                if not emitted_ready:
-                                    emitted_ready = True
-                                    emit({"type": "watcher_ready", "reqId": req_id, "ok": False, "error": msg, "isAuthError": False, "connGen": conn_gen})
-                                else:
-                                    emit({"type": "watcher_disconnected", "connGen": conn_gen, "reason": msg, "isAuthError": False})
-                            break
-                        while b"\n" in buf:
-                            line, buf = buf.split(b"\n", 1)
-                            if not line.strip():
-                                continue
-                            try:
-                                ev = json.loads(line.decode("utf-8", "replace"))
-                            except json.JSONDecodeError:
-                                continue
-                            if not isinstance(ev, dict):
-                                continue
-                            ev_type = ev.get("event") or ev.get("type")
-                            payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
-                            if not emitted_ready and (
-                                ev_type == "res"
-                                or ev.get("type") == "res"
-                                or payload.get("subscribed")
-                            ):
-                                w_state["ready"] = True
-                                w_state["primary_sid"] = payload.get("session_id")
-                                emitted_ready = True
-                                emit({
-                                    "type": "watcher_ready",
-                                    "reqId": req_id,
-                                    "ok": True,
-                                    "vmId": conn.vm_id,
-                                    "primarySessionId": w_state["primary_sid"],
-                                    "connGen": conn_gen,
-                                })
-                                continue
-                            if ev_type in ("model_lock.updated", "agent.status", "task.status", "approvals.snapshot"):
-                                continue
-                            if ev_type == "sessions.updated":
-                                sess = payload.get("session") if isinstance(payload.get("session"), dict) else None
-                                emit({
-                                    "type": "watcher_event",
-                                    "connGen": conn_gen,
-                                    "event": "sessions.updated",
-                                    "sessionId": payload.get("session_id") or (sess or {}).get("session_id"),
-                                    "change": payload.get("change"),
-                                    "hasSession": sess is not None,
-                                    "archived": sess.get("archived") if sess is not None else None,
-                                    "isPrimary": sess.get("is_primary") if sess is not None else None,
-                                    "isThread": sess.get("is_thread") if sess is not None else None,
-                                    "updatedAtMs": payload.get("updated_at_ms") or (sess or {}).get("updated_at_ms"),
-                                    "unreadCount": sess.get("unread_count") if sess is not None else None,
-                                    "seq": ev.get("seq"),
-                                    "tsMs": ev.get("ts_ms"),
-                                })
-                            elif ev_type in ("message.user", "delta.text"):
-                                emit({
-                                    "type": "watcher_event",
-                                    "connGen": conn_gen,
-                                    "event": "main_chat_activity",
-                                    "sessionId": payload.get("session_id") or w_state["primary_sid"],
-                                    "messageId": payload.get("message_id") or ev.get("message_id"),
-                                    "seq": ev.get("seq"),
-                                    "tsMs": ev.get("ts_ms"),
-                                })
-                finally:
+                            conn.close_stream(sid_to_close, send_reset=True)
+                        except Exception:
+                            pass
+
+                sid, q = conn.open_request(
+                    "chat.subscribe",
+                    body={"capabilities": ["chat_cancel", "delta_stream"]},
+                    max_queue=512,
+                    stream_kind="watch",
+                    on_overflow=_on_overflow,
+                )
+                w_state = {
+                    "stop": stop_ev,
+                    "conn": conn,
+                    "sid": sid,
+                    "conn_gen": conn_gen,
+                    "watch_gen": watch_gen,
+                    "overflowed": False,
+                    "ready": False,
+                    "primary_sid": None,
+                    "thread": None,
+                }
+                w_ref["state"] = w_state
+                if overflow_state["tripped"]:
+                    w_state["overflowed"] = True
+                    stop_ev.set()
                     try:
                         conn.close_stream(sid, send_reset=True)
                     except Exception:
                         pass
+                    ev = {
+                        "type": "watcher_ready",
+                        "reqId": req_id,
+                        "ok": False,
+                        "error": "watcher overflowed during start",
+                        "isAuthError": False,
+                        "connGen": conn_gen,
+                    }
+                    if watch_gen is not None:
+                        ev["watchGen"] = watch_gen
+                    emit(ev)
+                    return
+
+                def _wgen():
                     with self._watch_lock:
-                        if self._watch is w_state:
-                            self._watch = None
+                        return w_state.get("watch_gen")
 
-            th = threading.Thread(target=_consumer, daemon=True)
-            w_state["thread"] = th
-            with self._watch_lock:
-                self._watch = w_state
-            th.start()
-        except Exception as exc:
-            msg = _format_exc(exc)
-            is_auth = isinstance(exc, gw.AuthError)
-            emit({"type": "watcher_ready", "reqId": req_id, "ok": False, "error": msg, "isAuthError": is_auth})
+                def _emit_w(payload):
+                    wg = _wgen()
+                    if wg is not None:
+                        payload["watchGen"] = wg
+                    emit(payload)
 
-    def handle_watch_stop(self, req_id):
-        self._stop_watcher()
-        emit({"type": "watcher_stopped", "reqId": req_id, "ok": True})
+                def _consumer():
+                    buf = b""
+                    emitted_ready = False
+                    try:
+                        while not stop_ev.is_set():
+                            try:
+                                sf = q.get(timeout=0.5)
+                            except queue_mod.Empty:
+                                continue
+                            if isinstance(sf, Exception):
+                                if not stop_ev.is_set():
+                                    msg = _format_exc(sf)
+                                    is_auth = isinstance(sf, gw.AuthError)
+                                    if not emitted_ready:
+                                        emitted_ready = True
+                                        _emit_w({"type": "watcher_ready", "reqId": req_id, "ok": False, "error": msg, "isAuthError": is_auth, "connGen": conn_gen})
+                                    else:
+                                        _emit_w({"type": "watcher_disconnected", "connGen": conn_gen, "reason": msg, "isAuthError": is_auth})
+                                break
+                            kind = sf.WhichOneof("kind")
+                            if kind == "response":
+                                status = sf.response.status
+                                if sf.response.body:
+                                    buf += bytes(sf.response.body)
+                                if status and status >= 400:
+                                    msg = f"chat.subscribe HTTP {status}"
+                                    is_auth = status in (401, 403)
+                                    if not emitted_ready:
+                                        emitted_ready = True
+                                        _emit_w({"type": "watcher_ready", "reqId": req_id, "ok": False, "error": msg, "isAuthError": is_auth, "connGen": conn_gen})
+                                    else:
+                                        _emit_w({"type": "watcher_disconnected", "connGen": conn_gen, "reason": msg, "isAuthError": is_auth})
+                                    break
+                            elif kind == "body_chunk" and sf.body_chunk.data:
+                                buf += bytes(sf.body_chunk.data)
+                            elif kind == "reset":
+                                if not stop_ev.is_set():
+                                    msg = f"chat.subscribe reset {sf.reset.code}: {sf.reset.reason}"
+                                    if not emitted_ready:
+                                        emitted_ready = True
+                                        _emit_w({"type": "watcher_ready", "reqId": req_id, "ok": False, "error": msg, "isAuthError": False, "connGen": conn_gen})
+                                    else:
+                                        _emit_w({"type": "watcher_disconnected", "connGen": conn_gen, "reason": msg, "isAuthError": False})
+                                break
+                            while b"\n" in buf:
+                                line, buf = buf.split(b"\n", 1)
+                                if not line.strip():
+                                    continue
+                                try:
+                                    ev = json.loads(line.decode("utf-8", "replace"))
+                                except json.JSONDecodeError:
+                                    continue
+                                if not isinstance(ev, dict):
+                                    continue
+                                ev_type = ev.get("event") or ev.get("type")
+                                payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+                                if not emitted_ready and (
+                                    ev_type == "res"
+                                    or ev.get("type") == "res"
+                                    or payload.get("subscribed")
+                                ):
+                                    with self._watch_lock:
+                                        if w_state.get("overflowed") or stop_ev.is_set():
+                                            break
+                                        w_state["ready"] = True
+                                        w_state["primary_sid"] = payload.get("session_id")
+                                    emitted_ready = True
+                                    _emit_w({
+                                        "type": "watcher_ready",
+                                        "reqId": req_id,
+                                        "ok": True,
+                                        "vmId": conn.vm_id,
+                                        "primarySessionId": w_state["primary_sid"],
+                                        "connGen": conn_gen,
+                                    })
+                                    continue
+                                if ev_type in ("model_lock.updated", "agent.status", "task.status", "approvals.snapshot"):
+                                    continue
+                                if ev_type == "sessions.updated":
+                                    sess = payload.get("session") if isinstance(payload.get("session"), dict) else None
+                                    _emit_w({
+                                        "type": "watcher_event",
+                                        "connGen": conn_gen,
+                                        "event": "sessions.updated",
+                                        "sessionId": payload.get("session_id") or (sess or {}).get("session_id"),
+                                        "change": payload.get("change"),
+                                        "hasSession": sess is not None,
+                                        "archived": sess.get("archived") if sess is not None else None,
+                                        "isPrimary": sess.get("is_primary") if sess is not None else None,
+                                        "isThread": sess.get("is_thread") if sess is not None else None,
+                                        "updatedAtMs": payload.get("updated_at_ms") or (sess or {}).get("updated_at_ms"),
+                                        "unreadCount": sess.get("unread_count") if sess is not None else None,
+                                        "seq": ev.get("seq"),
+                                        "tsMs": ev.get("ts_ms"),
+                                    })
+                                elif ev_type in ("message.user", "delta.text"):
+                                    _emit_w({
+                                        "type": "watcher_event",
+                                        "connGen": conn_gen,
+                                        "event": "main_chat_activity",
+                                        "sessionId": payload.get("session_id") or w_state["primary_sid"],
+                                        "messageId": payload.get("message_id") or ev.get("message_id"),
+                                        "seq": ev.get("seq"),
+                                        "tsMs": ev.get("ts_ms"),
+                                    })
+                    finally:
+                        if not emitted_ready and w_state.get("overflowed"):
+                            emitted_ready = True
+                            _emit_w({
+                                "type": "watcher_ready",
+                                "reqId": req_id,
+                                "ok": False,
+                                "error": "watcher queue overflow",
+                                "isAuthError": False,
+                                "connGen": conn_gen,
+                            })
+                        try:
+                            conn.close_stream(sid, send_reset=True)
+                        except Exception:
+                            pass
+                        with self._watch_lock:
+                            if self._watch is w_state:
+                                self._watch = None
+
+                th = threading.Thread(target=_consumer, daemon=True)
+                w_state["thread"] = th
+                with self._watch_lock:
+                    self._watch = w_state
+                th.start()
+            except Exception as exc:
+                msg = _format_exc(exc)
+                is_auth = isinstance(exc, gw.AuthError)
+                ev = {"type": "watcher_ready", "reqId": req_id, "ok": False, "error": msg, "isAuthError": is_auth}
+                if watch_gen is not None:
+                    ev["watchGen"] = watch_gen
+                emit(ev)
+
+    def handle_watch_stop(self, req_id, watch_gen=None):
+        with self._watch_start_lock:
+            if isinstance(watch_gen, int):
+                if watch_gen < self._latest_watch_gen:
+                    emit({
+                        "type": "watcher_stopped",
+                        "reqId": req_id,
+                        "ok": True,
+                        "stale": True,
+                        "watchGen": watch_gen,
+                    })
+                    return
+                self._latest_watch_gen = watch_gen
+                self._stopped_watch_gen = max(self._stopped_watch_gen, watch_gen)
+            self._stop_watcher(notify_disconnect=False)
+            ev = {"type": "watcher_stopped", "reqId": req_id, "ok": True}
+            if watch_gen is not None:
+                ev["watchGen"] = watch_gen
+            emit(ev)
 
     def handle_audit_sessions(self, req_id):
         try:
@@ -1649,10 +1837,8 @@ class WorkerController:
                     p.get("chat_context") if isinstance(p.get("chat_context"), dict) else {}
                 )
                 meta = p.get("metadata") if isinstance(p.get("metadata"), dict) else {}
-                raw_text = p.get("content") or p.get("display_text") or ev.get("display_text") or ""
-                if not isinstance(raw_text, str):
-                    raw_text = ""
-                trimmed = raw_text.strip()
+                raw_text = _extract_history_text(ev, p)
+                trimmed = _normalize_prompt_for_hash(raw_text)
                 content_sha = hashlib.sha256(trimmed.encode("utf-8")).hexdigest() if trimmed else None
                 events_out.append({
                     "seq": ev.get("seq"),
@@ -1961,6 +2147,12 @@ class WorkerController:
                         return
 
                     sent_prompt = True
+                    emit({
+                        "type": "send_started",
+                        "reqId": req_id,
+                        "threadId": active_tid,
+                        "vmId": conn.vm_id,
+                    })
                     send_ack = conn.open_chat_stream(
                         body={
                             "items": chat_items,
@@ -2309,11 +2501,15 @@ def main():
         elif cmd == "watch_start":
             threading.Thread(
                 target=ctrl.handle_watch_start,
-                args=(msg.get("reqId"), bool(msg.get("forceReconnect", False))),
+                args=(msg.get("reqId"), bool(msg.get("forceReconnect", False)), msg.get("watchGen")),
                 daemon=True,
             ).start()
         elif cmd == "watch_stop":
-            threading.Thread(target=ctrl.handle_watch_stop, args=(msg.get("reqId"),), daemon=True).start()
+            threading.Thread(
+                target=ctrl.handle_watch_stop,
+                args=(msg.get("reqId"), msg.get("watchGen")),
+                daemon=True,
+            ).start()
         elif cmd == "audit_sessions":
             threading.Thread(target=ctrl.handle_audit_sessions, args=(msg.get("reqId"),), daemon=True).start()
         elif cmd == "audit_history":

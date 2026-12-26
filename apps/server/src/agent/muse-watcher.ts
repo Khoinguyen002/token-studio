@@ -56,6 +56,7 @@ export interface MuseAuditHistoryResult {
 
 export interface MuseWatcherEventPayload {
   connGen?: number;
+  watchGen?: number;
   event: string;
   sessionId?: string | null;
   change?: string | null;
@@ -71,24 +72,25 @@ export interface MuseWatcherEventPayload {
 }
 
 export interface MuseWatcherHandlers {
-  onReady?: (info: { vmId: string | null; primarySessionId: string | null; connGen?: number }) => void;
+  onReady?: (info: { vmId: string | null; primarySessionId: string | null; connGen?: number; watchGen?: number }) => void;
   onEvent?: (ev: MuseWatcherEventPayload) => void;
-  onOverflow?: (info: { connGen?: number; dropped?: number }) => void;
-  onDisconnected?: (info: { connGen?: number; reason?: string | null; isAuthError?: boolean }) => void;
+  onOverflow?: (info: { connGen?: number; watchGen?: number; dropped?: number }) => void;
+  onDisconnected?: (info: { connGen?: number; watchGen?: number; reason?: string | null; isAuthError?: boolean }) => void;
 }
 
 export interface MuseWatcherTransportLike {
   isConnected(): boolean;
   setWatcherHandlers?(handlers: MuseWatcherHandlers | null): void;
-  watchStart?(opts?: { forceReconnect?: boolean }): Promise<{
+  watchStart?(opts?: { forceReconnect?: boolean; watchGen?: number }): Promise<{
     ok: boolean;
     vmId?: string | null;
     primarySessionId?: string | null;
     connGen?: number;
+    watchGen?: number;
     error?: string | null;
     isAuthError?: boolean;
   }>;
-  watchStop?(): Promise<{ ok: boolean }>;
+  watchStop?(opts?: { watchGen?: number }): Promise<{ ok: boolean }>;
   auditSessions?(): Promise<MuseAuditSessionsResult>;
   auditHistory?(threadId: string | null, limit?: number): Promise<MuseAuditHistoryResult>;
 }
@@ -133,7 +135,8 @@ function sanitizeAlertDetails(raw?: Record<string, unknown>): Record<string, unk
 }
 
 export function hashMusePrompt(raw: string): string {
-  return createHash("sha256").update((raw ?? "").trim(), "utf8").digest("hex");
+  const normalized = (raw ?? "").replace(/^[\s\uFEFF]+|[\s\uFEFF]+$/g, "");
+  return createHash("sha256").update(normalized, "utf8").digest("hex");
 }
 
 function isAuthErrorText(err?: string | null): boolean {
@@ -657,6 +660,24 @@ export class MuseAuditStore {
     return true;
   }
 
+  touchOutboundIntent(input: {
+    intentId: string;
+    sessionId?: string | null;
+    vmId?: string | null;
+  }): void {
+    const now = Date.now();
+    this.db
+      .prepare(
+        `UPDATE muse_audit_outbound_intents
+         SET sent_at = ?,
+             updated_at = ?,
+             session_id = COALESCE(session_id, ?),
+             vm_id = COALESCE(vm_id, ?)
+         WHERE intent_id = ? AND status = 'pending'`,
+      )
+      .run(now, now, input.sessionId ?? null, input.vmId ?? null, input.intentId);
+  }
+
   resolveOutboundIntentByTurn(input: {
     intentId?: string | null;
     accountId: string;
@@ -801,15 +822,21 @@ export class MuseAuditStore {
     return Number(info.changes ?? 0);
   }
 
-  ackTransientCoverageAlerts(accountId: string): number {
+  ackCoverageAlertsByIds(accountId: string, vmId: string, alertIds: string[]): number {
+    if (alertIds.length === 0) return 0;
     const now = Date.now();
+    const placeholders = alertIds.map(() => "?").join(", ");
     const info = this.db
       .prepare(
         `UPDATE muse_audit_alerts
          SET acknowledged_at = COALESCE(acknowledged_at, ?)
-         WHERE account_id = ? AND kind = 'coverage_lost' AND acknowledged_at IS NULL`,
+         WHERE account_id = ?
+           AND vm_id = ?
+           AND kind = 'coverage_lost'
+           AND acknowledged_at IS NULL
+           AND id IN (${placeholders})`,
       )
-      .run(now, accountId);
+      .run(now, accountId, vmId, ...alertIds);
     return Number(info.changes ?? 0);
   }
 
@@ -883,6 +910,18 @@ interface AccountWatchLoop {
   outageStartedAt: number | null;
   outageAlerted: boolean;
   pendingForceReconnect: boolean;
+  watchGen: number;
+  outageGen: number;
+  currentOutageAlertIds: string[];
+  currentOutageIsAuth: boolean;
+  currentOutageVmId: string | null;
+  lastRecoveredOutage: {
+    outageGen: number;
+    alertIds: string[];
+    vmId: string;
+    durationMs: number;
+    isAuth: boolean;
+  } | null;
   startupGraceUntil: number;
   baselineRunning: boolean;
   pollRunning: boolean;
@@ -894,6 +933,7 @@ const BACKOFF_STEPS_MS = [1_000, 3_000, 10_000, 30_000, 60_000];
 const MAX_BACKOFF_MS = 300_000;
 const COALESCE_DELAY_MS = 300;
 const MAX_BASELINE_THREADS = 50;
+const DEFAULT_TRANSIENT_AUTO_ACK_MAX_MS = 180_000;
 const UNKNOWN_VM_ID = "__unknown__";
 
 function isStreamResetOrTransportError(reason?: string | null): boolean {
@@ -919,6 +959,7 @@ export interface MuseIntrusionWatcherOptions {
   pollJitterMs?: number;
   coverageLostGraceMs?: number;
   startupGraceMs?: number;
+  transientAutoAckMaxMs?: number;
   roundRobinPerPoll?: number;
   reconnectBackoffMs?: number[];
 }
@@ -936,13 +977,21 @@ export class MuseIntrusionWatcher {
   private readonly pollJitterMs: number;
   private readonly coverageLostGraceMs: number;
   private readonly startupGraceMs: number;
+  private readonly transientAutoAckMaxMs: number;
   private readonly roundRobinPerPoll: number;
   private readonly reconnectBackoffMs: number[];
 
   private readonly loops = new Map<string, AccountWatchLoop>();
   private readonly globalInFlightNewThreads = new Map<string, number>();
+  private readonly watchGenByAccount = new Map<string, number>();
   private nextGen = 1;
   private shuttingDown = false;
+
+  private nextWatchGen(accountId: string): number {
+    const next = (this.watchGenByAccount.get(accountId) ?? 0) + 1;
+    this.watchGenByAccount.set(accountId, next);
+    return next;
+  }
 
   constructor(opts: MuseIntrusionWatcherOptions) {
     this.auditStore = new MuseAuditStore(opts.db);
@@ -957,6 +1006,7 @@ export class MuseIntrusionWatcher {
     this.pollJitterMs = opts.pollJitterMs ?? 15_000;
     this.coverageLostGraceMs = opts.coverageLostGraceMs ?? 30_000;
     this.startupGraceMs = opts.startupGraceMs ?? 10_000;
+    this.transientAutoAckMaxMs = opts.transientAutoAckMaxMs ?? DEFAULT_TRANSIENT_AUTO_ACK_MAX_MS;
     this.roundRobinPerPoll = opts.roundRobinPerPoll ?? 3;
     this.reconnectBackoffMs =
       opts.reconnectBackoffMs && opts.reconnectBackoffMs.length > 0
@@ -1107,6 +1157,12 @@ export class MuseIntrusionWatcher {
       outageStartedAt: null,
       outageAlerted: false,
       pendingForceReconnect: false,
+      watchGen: this.watchGenByAccount.get(accountId) ?? 0,
+      outageGen: 0,
+      currentOutageAlertIds: [],
+      currentOutageIsAuth: false,
+      currentOutageVmId: null,
+      lastRecoveredOutage: null,
       startupGraceUntil: Date.now() + this.startupGraceMs,
       baselineRunning: false,
       pollRunning: false,
@@ -1149,7 +1205,9 @@ export class MuseIntrusionWatcher {
         // ignore
       }
       try {
-        void loop.transport.watchStop?.();
+        const stopGen = this.nextWatchGen(accountId);
+        loop.watchGen = stopGen;
+        void loop.transport.watchStop?.({ watchGen: stopGen });
       } catch {
         // ignore
       }
@@ -1184,20 +1242,33 @@ export class MuseIntrusionWatcher {
       return;
     }
 
+    const myWatchGen = this.nextWatchGen(loop.accountId);
+    loop.watchGen = myWatchGen;
     transport.setWatcherHandlers?.({
       onReady: (info) => {
         if (!this.isLoopActive(loop)) return;
+        if (typeof info.watchGen === "number" && info.watchGen !== loop.watchGen) return;
         if (info.vmId) loop.vmId = info.vmId;
         if (info.primarySessionId) loop.primarySessionId = info.primarySessionId;
       },
       onEvent: (ev) => {
         if (!this.isLoopActive(loop)) return;
+        if (typeof ev.watchGen === "number" && ev.watchGen !== loop.watchGen) return;
         this.handleLiveEvent(loop, ev);
       },
       onOverflow: (info) => {
         if (!this.isLoopActive(loop)) return;
+        if (typeof info.watchGen === "number" && info.watchGen !== loop.watchGen) return;
+        loop.pendingForceReconnect = true;
+        loop.lastRecoveredOutage = null;
         if (loop.outageStartedAt === null) {
           loop.outageStartedAt = Date.now();
+          loop.outageGen += 1;
+          loop.currentOutageAlertIds = [];
+          loop.currentOutageIsAuth = false;
+          loop.currentOutageVmId = loop.vmId || UNKNOWN_VM_ID;
+        } else {
+          loop.outageGen += 1;
         }
         this.raiseCoverageAlert(
           loop,
@@ -1209,6 +1280,10 @@ export class MuseIntrusionWatcher {
       },
       onDisconnected: (info) => {
         if (!this.isLoopActive(loop)) return;
+        if (typeof info.watchGen === "number" && info.watchGen !== loop.watchGen) return;
+        if (info.isAuthError || isStreamResetOrTransportError(info.reason)) {
+          loop.pendingForceReconnect = true;
+        }
         if (Date.now() < loop.startupGraceUntil && !info.isAuthError) {
           this.scheduleReconnect(loop, false);
           return;
@@ -1224,8 +1299,10 @@ export class MuseIntrusionWatcher {
     try {
       const forceReconnect = loop.pendingForceReconnect;
       loop.pendingForceReconnect = false;
-      const res = await transport.watchStart(forceReconnect ? { forceReconnect: true } : undefined);
-      if (!this.isLoopActive(loop)) return;
+      const res = await transport.watchStart(
+        forceReconnect ? { forceReconnect: true, watchGen: myWatchGen } : { watchGen: myWatchGen },
+      );
+      if (!this.isLoopActive(loop) || loop.watchGen !== myWatchGen) return;
       if (!res.ok) {
         this.handleOutage(
           loop,
@@ -1239,9 +1316,22 @@ export class MuseIntrusionWatcher {
       loop.vmId = vmId;
       if (res.primarySessionId) loop.primarySessionId = res.primarySessionId;
       const hadOutage = loop.outageStartedAt !== null;
+      if (hadOutage && loop.outageStartedAt !== null) {
+        const durationMs = Math.max(0, Date.now() - loop.outageStartedAt);
+        loop.lastRecoveredOutage = {
+          outageGen: loop.outageGen,
+          alertIds: [...loop.currentOutageAlertIds],
+          vmId: loop.currentOutageVmId ?? vmId,
+          durationMs,
+          isAuth: loop.currentOutageIsAuth,
+        };
+      }
       loop.backoffIdx = 0;
       loop.outageStartedAt = null;
       loop.outageAlerted = false;
+      loop.currentOutageAlertIds = [];
+      loop.currentOutageIsAuth = false;
+      loop.currentOutageVmId = null;
       if (loop.coverageTimer) {
         clearTimeout(loop.coverageTimer);
         loop.coverageTimer = null;
@@ -1260,22 +1350,27 @@ export class MuseIntrusionWatcher {
         this.emitStatus(loop.accountId);
         await this.captureBaseline(loop, vmId);
       } else {
-        this.auditStore.upsertState(loop.accountId, vmId, {
-          status: isQuarantined ? "quarantined" : "watching",
-          primarySessionId: loop.primarySessionId,
-          coverageLostSince: null,
-          coverageLostReason: null,
-          lastError: null,
-        });
-        this.emitStatus(loop.accountId);
         if (hadOutage || !state.last_poll_at) {
+          this.auditStore.upsertState(loop.accountId, vmId, {
+            primarySessionId: loop.primarySessionId,
+          });
+          this.emitStatus(loop.accountId);
           await this.runPollCycle(loop);
+        } else {
+          this.auditStore.upsertState(loop.accountId, vmId, {
+            status: isQuarantined ? "quarantined" : "watching",
+            primarySessionId: loop.primarySessionId,
+            coverageLostSince: null,
+            coverageLostReason: null,
+            lastError: null,
+          });
+          this.emitStatus(loop.accountId);
         }
       }
 
       this.scheduleNextPoll(loop);
     } catch (err) {
-      if (!this.isLoopActive(loop)) return;
+      if (!this.isLoopActive(loop) || loop.watchGen !== myWatchGen) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.handleOutage(loop, msg, isAuthErrorText(msg));
     }
@@ -1284,8 +1379,15 @@ export class MuseIntrusionWatcher {
   private handleOutage(loop: AccountWatchLoop, reason: string, isAuthError: boolean): void {
     const vmId = loop.vmId || UNKNOWN_VM_ID;
     const now = Date.now();
+    loop.lastRecoveredOutage = null;
     if (loop.outageStartedAt === null) {
       loop.outageStartedAt = now;
+      loop.outageGen += 1;
+      loop.currentOutageAlertIds = [];
+      loop.currentOutageIsAuth = isAuthError;
+      loop.currentOutageVmId = vmId;
+    } else if (isAuthError) {
+      loop.currentOutageIsAuth = true;
     }
     if (isAuthError || isStreamResetOrTransportError(reason) || loop.backoffIdx >= 1) {
       loop.pendingForceReconnect = true;
@@ -1304,10 +1406,17 @@ export class MuseIntrusionWatcher {
     if (elapsed >= this.coverageLostGraceMs) {
       this.raiseCoverageAlert(loop, "coverage_lost", reason, { reason: reason.slice(0, 200) });
     } else if (!loop.coverageTimer && !loop.outageAlerted) {
+      const timerOutageGen = loop.outageGen;
       const waitMs = Math.max(50, this.coverageLostGraceMs - elapsed);
       loop.coverageTimer = setTimeout(() => {
         loop.coverageTimer = null;
-        if (!this.isLoopActive(loop) || loop.outageStartedAt === null) return;
+        if (
+          !this.isLoopActive(loop) ||
+          loop.outageStartedAt === null ||
+          loop.outageGen !== timerOutageGen
+        ) {
+          return;
+        }
         this.raiseCoverageAlert(loop, "coverage_lost", reason, { reason: reason.slice(0, 200) });
       }, waitMs);
       loop.coverageTimer.unref?.();
@@ -1344,6 +1453,9 @@ export class MuseIntrusionWatcher {
       kind,
       details,
     });
+    if (kind === "coverage_lost") {
+      loop.currentOutageAlertIds.push(alert.id);
+    }
     this.loggerBus?.warn("http", `muse.audit.${kind}`, reason, {
       data: { accountId: loop.accountId, vmIdPrefix: vmId.slice(0, 8) },
     });
@@ -1457,6 +1569,9 @@ export class MuseIntrusionWatcher {
     if (loop.baselineRunning || !loop.transport?.auditSessions || !loop.transport?.auditHistory) {
       return false;
     }
+    const startOutageGen = loop.outageGen;
+    const startWatchGen = loop.watchGen;
+    let anyHistoryFetchFailed = false;
     loop.baselineRunning = true;
     try {
       const sessRes = await loop.transport.auditSessions();
@@ -1495,7 +1610,10 @@ export class MuseIntrusionWatcher {
       for (const s of ordered.slice(0, MAX_BASELINE_THREADS)) {
         if (!this.isLoopActive(loop)) return false;
         const hRes = await loop.transport.auditHistory(s.sessionId, 20);
-        if (!hRes.ok || !hRes.events) continue;
+        if (!hRes.ok || !hRes.events) {
+          anyHistoryFetchFailed = true;
+          continue;
+        }
         let maxSeq = 0;
         for (const ev of hRes.events) {
           if (typeof ev.seq === "number" && ev.seq > maxSeq) maxSeq = ev.seq;
@@ -1529,9 +1647,30 @@ export class MuseIntrusionWatcher {
         });
       }
 
+      if (
+        !this.isLoopActive(loop) ||
+        loop.outageGen !== startOutageGen ||
+        loop.outageStartedAt !== null ||
+        loop.watchGen !== startWatchGen
+      ) {
+        return false;
+      }
       const now = Date.now();
       const state = this.auditStore.getState(loop.accountId, effectiveVm);
       const isQuarantined = state?.quarantined_at !== null && state?.quarantined_at !== undefined;
+      if (anyHistoryFetchFailed) {
+        this.auditStore.upsertState(loop.accountId, effectiveVm, {
+          status: isQuarantined ? "quarantined" : "coverage_lost",
+          primarySessionId: loop.primarySessionId,
+          lastPollAt: now,
+          coverageLostSince: state?.coverage_lost_since ?? now,
+          coverageLostReason:
+            state?.coverage_lost_reason ?? "Baseline chưa tải đủ lịch sử tất cả hội thoại.",
+          lastError: "Baseline chưa tải đủ lịch sử tất cả hội thoại.",
+        });
+        this.emitStatus(loop.accountId);
+        return false;
+      }
       this.auditStore.upsertState(loop.accountId, effectiveVm, {
         status: isQuarantined ? "quarantined" : "watching",
         primarySessionId: loop.primarySessionId,
@@ -1788,9 +1927,19 @@ export class MuseIntrusionWatcher {
     if (!this.isLoopActive(loop) || loop.pollRunning || loop.baselineRunning) return;
     if (!loop.transport?.auditSessions || !loop.transport?.auditHistory) return;
     loop.pollRunning = true;
+    const startOutageGen = loop.outageGen;
+    const startWatchGen = loop.watchGen;
+    let anyHistoryFetchFailed = false;
     try {
       const sessRes = await loop.transport.auditSessions();
       if (!this.isLoopActive(loop)) return;
+      if (
+        loop.outageGen !== startOutageGen ||
+        loop.outageStartedAt !== null ||
+        loop.watchGen !== startWatchGen
+      ) {
+        return;
+      }
       if (!sessRes.ok || !sessRes.sessions) {
         this.handleOutage(
           loop,
@@ -1887,6 +2036,8 @@ export class MuseIntrusionWatcher {
             `Hội thoại ${kt.session_id.slice(0, 10)} bị ẩn (archive) khỏi danh sách sessions.`,
             { sessionId: kt.session_id, details: { archived: true, trigger: "poll" } },
           );
+        } else {
+          anyHistoryFetchFailed = true;
         }
       }
 
@@ -1904,7 +2055,7 @@ export class MuseIntrusionWatcher {
 
       for (const sid of toCheck) {
         if (!this.isLoopActive(loop)) return;
-        await this.reconcileThreadHistory(
+        const r = await this.reconcileThreadHistory(
           loop.accountId,
           vmId,
           sid,
@@ -1912,12 +2063,35 @@ export class MuseIntrusionWatcher {
           loop.transport,
           loop.nodeId,
         );
+        if (r.fetchFailed || r.historyGap) anyHistoryFetchFailed = true;
       }
 
+      if (
+        !this.isLoopActive(loop) ||
+        loop.outageGen !== startOutageGen ||
+        loop.outageStartedAt !== null ||
+        loop.watchGen !== startWatchGen
+      ) {
+        return;
+      }
       const now = Date.now();
       const postState = this.auditStore.getState(loop.accountId, vmId);
       const quarantined =
         postState?.quarantined_at !== null && postState?.quarantined_at !== undefined;
+      if (anyHistoryFetchFailed) {
+        this.auditStore.upsertState(loop.accountId, vmId, {
+          status: quarantined ? "quarantined" : "coverage_lost",
+          primarySessionId: loop.primarySessionId,
+          lastPollAt: now,
+          coverageLostSince: postState?.coverage_lost_since ?? now,
+          coverageLostReason:
+            postState?.coverage_lost_reason ??
+            "Một số hội thoại chưa kiểm chứng đủ lịch sử trong chu kỳ quét.",
+          lastError: "Một số hội thoại chưa kiểm chứng đủ lịch sử trong chu kỳ quét.",
+        });
+        this.emitStatus(loop.accountId);
+        return;
+      }
       this.auditStore.upsertState(loop.accountId, vmId, {
         status: quarantined ? "quarantined" : "watching",
         primarySessionId: loop.primarySessionId,
@@ -1926,8 +2100,17 @@ export class MuseIntrusionWatcher {
         coverageLostReason: null,
         lastError: null,
       });
-      if (!quarantined && this.isLoopActive(loop) && loop.outageStartedAt === null) {
-        this.auditStore.ackTransientCoverageAlerts(loop.accountId);
+      if (!quarantined && loop.lastRecoveredOutage) {
+        const rec = loop.lastRecoveredOutage;
+        loop.lastRecoveredOutage = null;
+        if (
+          !rec.isAuth &&
+          rec.vmId === vmId &&
+          rec.durationMs <= this.transientAutoAckMaxMs &&
+          rec.alertIds.length > 0
+        ) {
+          this.auditStore.ackCoverageAlertsByIds(loop.accountId, vmId, rec.alertIds);
+        }
       }
       this.emitStatus(loop.accountId);
     } finally {
@@ -1942,9 +2125,15 @@ export class MuseIntrusionWatcher {
     trigger: "live" | "poll" | "pre_turn",
     transport: MuseWatcherTransportLike | null,
     ourNodeId: string,
-  ): Promise<{ ok: boolean; error?: string; triggeredCritical?: boolean }> {
+  ): Promise<{
+    ok: boolean;
+    error?: string;
+    triggeredCritical?: boolean;
+    fetchFailed?: boolean;
+    historyGap?: boolean;
+  }> {
     if (!transport?.auditHistory) {
-      return { ok: true };
+      return { ok: true, fetchFailed: true };
     }
     const thread = this.auditStore.getThread(accountId, vmId, sessionId);
     const prevRev = thread?.last_transcript_revision ?? null;
@@ -1967,9 +2156,10 @@ export class MuseIntrusionWatcher {
           triggeredCritical: true,
         };
       }
-      return { ok: true };
+      return { ok: true, fetchFailed: true };
     }
 
+    let widerFetchFailed = false;
     if (res.hasMore && prevMaxSeq !== null) {
       const minSeq = res.events.reduce<number | null>(
         (acc, e) => (typeof e.seq === "number" ? (acc === null ? e.seq : Math.min(acc, e.seq)) : acc),
@@ -1979,6 +2169,8 @@ export class MuseIntrusionWatcher {
         const wider = await transport.auditHistory(sessionId, 50);
         if (wider.ok && wider.events) {
           res = wider;
+        } else {
+          widerFetchFailed = true;
         }
       }
     }
@@ -2073,6 +2265,7 @@ export class MuseIntrusionWatcher {
     if (prevRev !== null && nextRev !== null && nextRev > prevRev && !sawEventSeqAbovePrevRev) {
       deletedTurnDetected = true;
     }
+    let historyGap = false;
     if (!res.hasMore && thread) {
       const knownIds = this.auditStore.listKnownMessageIds(accountId, vmId, sessionId);
       for (const kid of knownIds) {
@@ -2088,6 +2281,7 @@ export class MuseIntrusionWatcher {
         null,
       );
       if (minSeq !== null && minSeq > prevMaxSeq) {
+        historyGap = true;
         const loop = this.loops.get(accountId);
         if (loop) {
           this.raiseCoverageAlert(
@@ -2138,14 +2332,18 @@ export class MuseIntrusionWatcher {
             ? "kstudio"
             : "baseline",
       isPrimary,
-      lastTranscriptRevision: nextRev,
-      lastMaxSeq: maxSeq || null,
+      lastTranscriptRevision: widerFetchFailed ? prevRev : nextRev,
+      lastMaxSeq: widerFetchFailed ? prevMaxSeq : (maxSeq || null),
       lastCheckedAt: Date.now(),
     });
 
-    return triggeredCritical
-      ? { ok: false, error: firstCriticalError, triggeredCritical: true }
-      : { ok: true };
+    return {
+      ok: !triggeredCritical,
+      ...(firstCriticalError ? { error: firstCriticalError } : {}),
+      ...(triggeredCritical ? { triggeredCritical: true } : {}),
+      ...(widerFetchFailed ? { fetchFailed: true } : {}),
+      ...(historyGap ? { historyGap: true } : {}),
+    };
   }
 
   async runManualCheck(accountId: string): Promise<MuseAuditSummary> {
@@ -2181,6 +2379,12 @@ export class MuseIntrusionWatcher {
           outageStartedAt: null,
           outageAlerted: false,
           pendingForceReconnect: false,
+          watchGen: 0,
+          outageGen: 0,
+          currentOutageAlertIds: [],
+          currentOutageIsAuth: false,
+          currentOutageVmId: null,
+          lastRecoveredOutage: null,
           startupGraceUntil: 0,
           baselineRunning: false,
           pollRunning: false,
@@ -2213,22 +2417,41 @@ export class MuseIntrusionWatcher {
   async verifyThreadBeforeTurn(
     accountId: string,
     threadId: string,
-  ): Promise<{ ok: boolean; error?: string }> {
+  ): Promise<{
+    ok: boolean;
+    status?: "verified" | "unavailable" | "compromised" | "disabled";
+    error?: string;
+  }> {
     if (this.isQuarantined(accountId)) {
       return {
         ok: false,
+        status: "compromised",
         error:
           "Tài khoản Muse đang bị khóa cách ly do phát hiện hoạt động lạ. Vào Settings → Muse để kiểm tra và mở khóa.",
       };
     }
     const acc = this.store.getAccount(accountId);
-    if (!acc?.intrusionWatchEnabled) return { ok: true };
+    if (!acc?.intrusionWatchEnabled) return { ok: true, status: "disabled" };
     const state = this.auditStore.getLatestStateForAccount(accountId);
     const vmId = this.loops.get(accountId)?.vmId || state?.vm_id;
-    if (!vmId || vmId === UNKNOWN_VM_ID) return { ok: true };
+    if (!vmId || vmId === UNKNOWN_VM_ID) {
+      return {
+        ok: false,
+        status: "unavailable",
+        error:
+          "Watcher giám sát xâm nhập đang bật nhưng chưa xác định được VM của tài khoản Muse (chưa hoàn tất kết nối/baseline). Kiểm tra Settings → Muse trước khi tiếp tục thread cũ.",
+      };
+    }
     const transport = this.getTransport(accountId);
     const auth = this.store.getAuthConfig(accountId);
-    if (!transport?.auditHistory || !auth) return { ok: true };
+    if (!transport?.auditHistory || !auth) {
+      return {
+        ok: false,
+        status: "unavailable",
+        error:
+          "Watcher giám sát xâm nhập đang bật nhưng transport/xác thực Muse chưa sẵn sàng để xác minh lịch sử thread trước lượt gửi.",
+      };
+    }
     const res = await this.reconcileThreadHistory(
       accountId,
       vmId,
@@ -2237,7 +2460,26 @@ export class MuseIntrusionWatcher {
       transport,
       auth.nodeId,
     );
-    return res.ok ? { ok: true } : { ok: false, error: res.error };
+    if (!res.ok) {
+      return { ok: false, status: "compromised", error: res.error };
+    }
+    if (res.fetchFailed) {
+      return {
+        ok: false,
+        status: "unavailable",
+        error:
+          "Watcher giám sát xâm nhập đang bật nhưng không thể tải lịch sử thread Muse để xác minh trước lượt gửi. Đã chặn tái sử dụng thread cũ để bảo vệ tài khoản.",
+      };
+    }
+    if (res.historyGap) {
+      return {
+        ok: false,
+        status: "unavailable",
+        error:
+          "Lịch sử thread Muse có hơn 50 sự kiện chưa kiểm chứng hết — không thể xác minh toàn vẹn trước lượt gửi.",
+      };
+    }
+    return { ok: true, status: "verified" };
   }
 
   beginPendingThreadStart(accountId: string): () => void {
@@ -2281,6 +2523,19 @@ export class MuseIntrusionWatcher {
       deviceId: input.deviceId,
     });
     return { intentId, promptSha256 };
+  }
+
+  touchTurnIntent(input: {
+    intentId: string;
+    threadId?: string | null;
+    vmId?: string | null;
+  }): void {
+    const cleanVm = input.vmId?.trim();
+    this.auditStore.touchOutboundIntent({
+      intentId: input.intentId,
+      sessionId: input.threadId ?? null,
+      vmId: cleanVm && cleanVm !== UNKNOWN_VM_ID ? cleanVm : null,
+    });
   }
 
   onTurnThreadKnown(input: {

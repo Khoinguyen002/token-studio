@@ -91,6 +91,7 @@ import {
   containsRedactedMarker,
   isBlockedMuseNodePath,
   isBlockedMusePath,
+  isWriteProtectedMusePath,
   redactMuseText,
   redactObjectDeep,
   StreamingRedactor,
@@ -708,7 +709,7 @@ const EXT_MCP_TOOL_DEFINITIONS = [
       type: "object",
       additionalProperties: false,
       properties: {
-        server: { type: "string", description: "MCP server name (e.g. studio_sf, studio_tasks, playwright)." },
+        server: { type: "string", description: "MCP server name (e.g. studio_tasks, playwright)." },
       },
       required: ["server"],
     }),
@@ -731,7 +732,7 @@ const EXT_MCP_TOOL_DEFINITIONS = [
   {
     name: "mcp_call_tool",
     description:
-      "Invoke a tool on an external or on-demand MCP server active for this turn (including studio_sf, studio_tasks, and custom MCPs). Requires leaseToken.",
+      "Invoke a tool on an external or on-demand MCP server active for this turn (including read-only studio_tasks and opted-in custom MCPs). Requires leaseToken.",
     inputSchema: withLeaseToken({
       type: "object",
       additionalProperties: false,
@@ -1190,6 +1191,7 @@ export interface MuseMediaItem {
   kind?: string | null;
   label?: string | null;
   bytes?: number;
+  reqId?: string;
 }
 
 const MAX_WIDGETS_PER_TURN = 12;
@@ -1228,6 +1230,7 @@ export function sanitizeMuseWidget(raw: unknown, context?: RedactContext): TurnW
 
 export interface MuseTurnTransportCallbacks {
   onThread?: (threadId: string, vmId?: string | null) => void;
+  onSendStarted?: (info: { threadId?: string | null; vmId?: string | null }) => void;
   onUserMessageAck?: (ack: { threadId: string; messageId: string; vmId?: string | null }) => void;
   onStatus?: (text: string) => void;
   onDelta?: (delta: string) => void;
@@ -1242,11 +1245,12 @@ export interface MuseTransport {
   test(): Promise<{ ok: boolean; vmIdPrefix?: string | null; latencyMs?: number; error?: string | null }>;
   quota?(): Promise<{ ok: boolean; quota?: MuseQuotaSnapshot | null; error?: string | null }>;
   setWatcherHandlers?(handlers: MuseWatcherHandlers | null): void;
-  watchStart?(opts?: { forceReconnect?: boolean }): Promise<{
+  watchStart?(opts?: { forceReconnect?: boolean; watchGen?: number }): Promise<{
     ok: boolean;
     vmId?: string | null;
     primarySessionId?: string | null;
     connGen?: number;
+    watchGen?: number;
     error?: string | null;
     isAuthError?: boolean;
   }>;
@@ -1277,6 +1281,7 @@ type WorkerEvent = {
   messageId?: string | null;
   vmId?: string | null;
   connGen?: number;
+  watchGen?: number;
   isAuthError?: boolean;
   httpStatus?: number | null;
   event?: string;
@@ -1341,14 +1346,17 @@ export class PythonMuseWorkerTransport implements MuseTransport {
     }
   >();
   private watcherHandlers: MuseWatcherHandlers | null = null;
+  private activeWatchGen = 0;
   private pendingWatchStart: {
     procGen: number;
     reqId: string;
+    watchGen: number;
     resolve: (res: {
       ok: boolean;
       vmId?: string | null;
       primarySessionId?: string | null;
       connGen?: number;
+      watchGen?: number;
       error?: string | null;
       isAuthError?: boolean;
     }) => void;
@@ -1584,8 +1592,12 @@ export class PythonMuseWorkerTransport implements MuseTransport {
         return;
       }
       if (ev.type === "watcher_ready") {
-        if (this.pendingWatchStart?.procGen === myGen && (!ev.reqId || ev.reqId === this.pendingWatchStart.reqId)) {
-          const entry = this.pendingWatchStart;
+        const matchedPending =
+          this.pendingWatchStart?.procGen === myGen &&
+          (!ev.reqId || ev.reqId === this.pendingWatchStart.reqId);
+        const evWatchGen = typeof ev.watchGen === "number" ? ev.watchGen : undefined;
+        if (matchedPending) {
+          const entry = this.pendingWatchStart!;
           this.pendingWatchStart = null;
           if (ev.ok) this.connected = true;
           entry.resolve({
@@ -1593,23 +1605,28 @@ export class PythonMuseWorkerTransport implements MuseTransport {
             vmId: typeof ev.vmId === "string" ? ev.vmId : null,
             primarySessionId: typeof ev.primarySessionId === "string" ? ev.primarySessionId : null,
             connGen: typeof ev.connGen === "number" ? ev.connGen : undefined,
+            watchGen: evWatchGen,
             error: ev.error ?? null,
             isAuthError: Boolean(ev.isAuthError),
           });
         }
-        if (ev.ok) {
+        if (ev.ok && (matchedPending || (evWatchGen !== undefined && evWatchGen === this.activeWatchGen))) {
           this.watcherHandlers?.onReady?.({
             vmId: typeof ev.vmId === "string" ? ev.vmId : null,
             primarySessionId: typeof ev.primarySessionId === "string" ? ev.primarySessionId : null,
             connGen: typeof ev.connGen === "number" ? ev.connGen : undefined,
+            watchGen: evWatchGen,
           });
         }
         return;
       }
       if (ev.type === "watcher_event") {
+        const evWatchGen = typeof ev.watchGen === "number" ? ev.watchGen : undefined;
+        if (evWatchGen !== undefined && evWatchGen !== this.activeWatchGen) return;
         if (typeof ev.event === "string") {
           const payload: MuseWatcherEventPayload = {
             connGen: typeof ev.connGen === "number" ? ev.connGen : undefined,
+            watchGen: evWatchGen,
             event: ev.event,
             sessionId: typeof ev.sessionId === "string" ? ev.sessionId : null,
             change: typeof ev.change === "string" ? ev.change : null,
@@ -1628,15 +1645,21 @@ export class PythonMuseWorkerTransport implements MuseTransport {
         return;
       }
       if (ev.type === "watcher_overflow") {
+        const evWatchGen = typeof ev.watchGen === "number" ? ev.watchGen : undefined;
+        if (evWatchGen !== undefined && evWatchGen !== this.activeWatchGen) return;
         this.watcherHandlers?.onOverflow?.({
           connGen: typeof ev.connGen === "number" ? ev.connGen : undefined,
+          watchGen: evWatchGen,
           dropped: typeof ev.dropped === "number" ? ev.dropped : 1,
         });
         return;
       }
       if (ev.type === "watcher_disconnected") {
+        const evWatchGen = typeof ev.watchGen === "number" ? ev.watchGen : undefined;
+        if (evWatchGen !== undefined && evWatchGen !== this.activeWatchGen) return;
         this.watcherHandlers?.onDisconnected?.({
           connGen: typeof ev.connGen === "number" ? ev.connGen : undefined,
+          watchGen: evWatchGen,
           reason: typeof ev.reason === "string" ? ev.reason : null,
           isAuthError: Boolean(ev.isAuthError),
         });
@@ -1692,6 +1715,11 @@ export class PythonMuseWorkerTransport implements MuseTransport {
         this.connected = true;
         turn.lastThreadId = ev.threadId;
         turn.cb.onThread?.(ev.threadId, typeof ev.vmId === "string" ? ev.vmId : null);
+      } else if (ev.type === "send_started") {
+        turn.cb.onSendStarted?.({
+          threadId: typeof ev.threadId === "string" ? ev.threadId : null,
+          vmId: typeof ev.vmId === "string" ? ev.vmId : null,
+        });
       } else if (
         ev.type === "user_message_ack" &&
         typeof ev.threadId === "string" &&
@@ -1718,6 +1746,7 @@ export class PythonMuseWorkerTransport implements MuseTransport {
           kind: typeof ev.kind === "string" ? ev.kind : null,
           label: typeof ev.label === "string" ? ev.label : null,
           bytes: typeof ev.bytes === "number" ? ev.bytes : undefined,
+          reqId: turn.reqId,
         });
       } else if (ev.type === "done") {
         this.connected = true;
@@ -1841,21 +1870,35 @@ export class PythonMuseWorkerTransport implements MuseTransport {
     this.watcherHandlers = handlers;
   }
 
-  async watchStart(opts?: { forceReconnect?: boolean }): Promise<{
+  async watchStart(opts?: { forceReconnect?: boolean; watchGen?: number }): Promise<{
     ok: boolean;
     vmId?: string | null;
     primarySessionId?: string | null;
     connGen?: number;
+    watchGen?: number;
     error?: string | null;
     isAuthError?: boolean;
   }> {
     const { gen } = await this.ensureProc();
     const reqId = randomUUID();
+    const watchGen =
+      typeof opts?.watchGen === "number" ? opts.watchGen : ++this.activeWatchGen;
+    this.activeWatchGen = Math.max(this.activeWatchGen, watchGen);
+    if (this.pendingWatchStart) {
+      const prev = this.pendingWatchStart;
+      this.pendingWatchStart = null;
+      prev.resolve({ ok: false, error: "watch_start superseded" });
+    }
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
         if (this.pendingWatchStart?.reqId === reqId) {
           this.pendingWatchStart = null;
-          resolve({ ok: false, error: "watch_start timed out." });
+          try {
+            this.send({ cmd: "watch_stop", reqId: randomUUID(), watchGen });
+          } catch {
+            // best-effort cancel of timed-out watch_start
+          }
+          resolve({ ok: false, error: "watch_start timed out.", watchGen });
         }
       }, 15_000);
       timer.unref?.();
@@ -1864,30 +1907,37 @@ export class PythonMuseWorkerTransport implements MuseTransport {
         vmId?: string | null;
         primarySessionId?: string | null;
         connGen?: number;
+        watchGen?: number;
         error?: string | null;
         isAuthError?: boolean;
       }) => {
         clearTimeout(timer);
         resolve(res);
       };
-      this.pendingWatchStart = { procGen: gen, reqId, resolve: done };
+      this.pendingWatchStart = { procGen: gen, reqId, watchGen, resolve: done };
       try {
         this.send({
           cmd: "watch_start",
           reqId,
+          watchGen,
           ...(opts?.forceReconnect ? { forceReconnect: true } : {}),
         });
       } catch (err) {
         if (this.pendingWatchStart?.reqId === reqId) this.pendingWatchStart = null;
-        done({ ok: false, error: err instanceof Error ? err.message : String(err) });
+        done({ ok: false, error: err instanceof Error ? err.message : String(err), watchGen });
       }
     });
   }
 
-  async watchStop(): Promise<{ ok: boolean }> {
+  async watchStop(opts?: { watchGen?: number }): Promise<{ ok: boolean }> {
     if (!this.proc) return { ok: true };
     try {
-      this.send({ cmd: "watch_stop", reqId: randomUUID() });
+      const payload: Record<string, unknown> = { cmd: "watch_stop", reqId: randomUUID() };
+      if (typeof opts?.watchGen === "number") {
+        this.activeWatchGen = Math.max(this.activeWatchGen, opts.watchGen);
+        payload.watchGen = opts.watchGen;
+      }
+      this.send(payload);
       return { ok: true };
     } catch {
       return { ok: false };
@@ -2341,12 +2391,14 @@ export interface MuseRunInput {
   projectId?: string;
   projectName?: string;
   systemPromptContext?: string;
+  previousModeInstructionFingerprint?: string;
   workspaceSkillsContext?: string;
   activatedSkillsContext?: string;
   mcpContext?: string;
   activatedMcpContext?: string;
   todosContext?: string;
   mcpBridgeServers?: McpServerRuntimeConfig[];
+  allowedExternalMcpNames?: string[];
   includeTasksMcp?: boolean;
   turnSeq?: number;
   permissionMode?: PermissionMode;
@@ -2366,6 +2418,7 @@ export interface MuseRunInput {
   requestSessionTitle?: boolean;
   onSessionTitle?: (title: string) => void;
   onSlotAcquired?: () => void;
+  onSendStarted?: () => void;
 }
 
 type ApprovalKind = "edit" | "write" | "mkdir" | "delete" | "subagent";
@@ -2395,6 +2448,8 @@ interface MuseLease {
   turnSeq?: number;
   extMcpToken: string | null;
   taskMcpToken: string | null;
+  allowedExternalMcpNames: Set<string>;
+  registeredBridgeServers: string[];
   tokenHash: string;
   rawLeaseToken: string;
   stageDir: string | null;
@@ -2442,6 +2497,29 @@ const MUSE_CONFLICT_ERROR =
 
 function sha256Hex(raw: string): string {
   return createHash("sha256").update(raw, "utf8").digest("hex");
+}
+
+export const MAX_MUSE_SYSTEM_PROMPT_CHARS = 8_000;
+
+export function formatMuseSystemPromptPayload(
+  raw: string,
+  redactContext?: RedactContext,
+): { block: string; fingerprint: string; truncated: boolean } {
+  const trimmed = raw?.trim() ?? "";
+  if (!trimmed) return { block: "", fingerprint: "", truncated: false };
+  const wrapped = [
+    "[SYSTEM INSTRUCTIONS]",
+    "Ưu tiên tuân theo chỉ dẫn và phong cách/xưng hô dưới đây trong suốt hội thoại (không vượt qua giới hạn quyền và bảo mật của K Studio):",
+    "",
+    trimmed,
+  ].join("\n");
+  const redacted = redactMuseText(wrapped, redactContext).text;
+  const marker = "\n...[System prompt truncated]";
+  const truncated = redacted.length > MAX_MUSE_SYSTEM_PROMPT_CHARS;
+  const block = truncated
+    ? `${redacted.slice(0, Math.max(0, MAX_MUSE_SYSTEM_PROMPT_CHARS - marker.length))}${marker}`
+    : redacted;
+  return { block, fingerprint: sha256Hex(block), truncated };
 }
 
 function validateProxyUrl(raw: string): string {
@@ -2748,6 +2826,7 @@ export class MuseService {
   private sanitizeMcpBridgeResult(
     raw: Record<string, unknown>,
   ): ReturnType<typeof mcpToolOk> | ReturnType<typeof mcpToolErr> {
+    const ALLOWED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
     const isError = Boolean(raw.isError);
     const exactSecrets = this.redactContext?.getExactSecrets() ?? [];
     const scrubText = (text: string): string => {
@@ -2774,15 +2853,36 @@ export class MuseService {
       const rec = item as Record<string, unknown>;
       if (rec.type === "text" && typeof rec.text === "string") {
         content.push({ type: "text", text: scrubText(rec.text) });
-      } else if (
-        rec.type === "image" &&
-        typeof rec.data === "string" &&
-        typeof rec.mimeType === "string" &&
-        rec.data.length <= 7_000_000
-      ) {
-        content.push({ type: "image", data: rec.data, mimeType: rec.mimeType });
+      } else if (rec.type === "image") {
+        const mime =
+          typeof rec.mimeType === "string"
+            ? rec.mimeType.split(";")[0]!.trim().toLowerCase()
+            : "";
+        if (
+          typeof rec.data === "string" &&
+          ALLOWED_IMAGE_MIMES.has(mime) &&
+          rec.data.length > 0 &&
+          rec.data.length <= 7_000_000 &&
+          /^[A-Za-z0-9+/=\s]+$/.test(rec.data.slice(0, 256))
+        ) {
+          content.push({ type: "image", data: rec.data, mimeType: mime });
+        } else {
+          content.push({
+            type: "text",
+            text: `[Image omitted by Muse security guard: unsupported MIME "${scrubText(mime || "unknown")}" or size limit exceeded]`,
+          });
+        }
       } else {
-        content.push(redactObjectDeep(rec, this.redactContext) as Record<string, unknown>);
+        const redactedRec = redactObjectDeep(rec, this.redactContext) as Record<string, unknown>;
+        const serialized = JSON.stringify(redactedRec);
+        const hasExactSecret = exactSecrets.some(
+          (entry) => entry.value && entry.value.length >= 6 && serialized.includes(entry.value),
+        );
+        if (serialized.length > 60_000 || hasExactSecret) {
+          content.push({ type: "text", text: scrubText(serialized) });
+        } else {
+          content.push(redactedRec);
+        }
       }
     }
     return {
@@ -3283,8 +3383,9 @@ export class MuseService {
     sessionId: string,
     item: MuseMediaItem,
     expectedStageDir?: string | null,
+    expectedReqPrefix?: string,
   ): string | null {
-    const resolvedTemp = this.isAllowedStagePath(item.tempPath, expectedStageDir);
+    const resolvedTemp = this.isAllowedStagePath(item.tempPath, expectedStageDir, expectedReqPrefix);
     if (!resolvedTemp) {
       try {
         const resolved = path.resolve(item.tempPath);
@@ -3439,6 +3540,14 @@ export class MuseService {
       if (!lease.controller.signal.aborted) {
         lease.controller.abort(new Error("Muse lease đã bị thu hồi."));
       }
+      if (lease.extMcpToken) {
+        this.extMcpProxy?.revokeTurnToken(lease.extMcpToken);
+        lease.extMcpToken = null;
+      }
+      if (lease.taskMcpToken) {
+        this.taskMcpServer?.revokeTurnToken(lease.taskMcpToken);
+        lease.taskMcpToken = null;
+      }
       this.clearApprovals({ turnId: lease.turnId });
       toRemove.push(tokenHash);
       revoked += 1;
@@ -3453,6 +3562,15 @@ export class MuseService {
       this.bumpSecretVersion();
     }
     return revoked;
+  }
+
+  private assertNotQuarantined(accountId: string, accountLabel?: string): void {
+    if (this.watcher?.isQuarantined(accountId)) {
+      const label = accountLabel || this.store.getAccount(accountId)?.label || accountId;
+      throw new Error(
+        `Tài khoản Muse "${label}" đang bị khóa cách ly do phát hiện hoạt động lạ. Vào Settings → Muse để kiểm tra và mở khóa.`,
+      );
+    }
   }
 
   revokeLease(): void {
@@ -4210,7 +4328,9 @@ export class MuseService {
     }
   }
 
-  async runTurn(input: MuseRunInput): Promise<{ threadId: string | null }> {
+  async runTurn(
+    input: MuseRunInput,
+  ): Promise<{ threadId: string | null; modeInstructionFingerprint?: string }> {
     const targetAcc = this.store.resolveAccountForRequest(input.accountId);
     if (!targetAcc) {
       throw new Error("Chưa cấu hình tài khoản Muse. Mở Settings → Providers → Muse để thêm cookie.");
@@ -4327,11 +4447,7 @@ export class MuseService {
         leaseSignal.throwIfAborted();
 
         const transport = this.ensureTransport(op.runtime);
-        if (this.watcher?.isQuarantined(targetAcc.id)) {
-          throw new Error(
-            `Tài khoản Muse "${targetAcc.label}" đang bị khóa cách ly do phát hiện hoạt động lạ. Vào Settings → Muse để kiểm tra và mở khóa.`,
-          );
-        }
+        this.assertNotQuarantined(targetAcc.id, targetAcc.label);
         if (targetAcc.intrusionWatchEnabled && input.externalSessionId && this.watcher) {
           const gate = await this.watcher.verifyThreadBeforeTurn(
             targetAcc.id,
@@ -4344,10 +4460,31 @@ export class MuseService {
             );
           }
         }
-        const projectName =
+        this.assertNotQuarantined(targetAcc.id, targetAcc.label);
+        const rawProjectName =
           input.projectName?.trim() || path.posix.basename(scope.nodePath.replace(/\\/g, "/")) || scope.nodePath;
+        const redactedProjectName = redactMuseText(rawProjectName, this.redactContext)
+          .text.replace(/[\r\n\t]+/g, " ")
+          .replace(/[\x00-\x1f\x7f]/g, "")
+          .trim()
+          .slice(0, 80);
+        const exactSecretsForMeta = this.redactContext?.getExactSecrets() ?? [];
+        for (const entry of exactSecretsForMeta) {
+          if (entry.value && entry.value.length >= 6 && redactedProjectName.includes(entry.value)) {
+            throw new Error("Project name vẫn còn dữ liệu nhạy cảm sau khi lọc secret. Đã huỷ để bảo mật.");
+          }
+        }
+        const projectName = redactedProjectName || "project";
         const leaseToken = crypto.randomBytes(16).toString("hex");
         const tokenHash = sha256Hex(leaseToken);
+        const writableForLease = Boolean(input.writable && !input.isSubagent);
+        const allowedExternalMcpNames = new Set(
+          writableForLease
+            ? (input.allowedExternalMcpNames ?? [])
+                .map((n) => n.trim().toLowerCase())
+                .filter((n) => n && n !== "studio_sf")
+            : [],
+        );
 
         const lease: MuseLease = {
           accountId: targetAcc.id,
@@ -4357,6 +4494,8 @@ export class MuseService {
           turnSeq: input.turnSeq,
           extMcpToken: null,
           taskMcpToken: null,
+          allowedExternalMcpNames,
+          registeredBridgeServers: [],
           tokenHash,
           rawLeaseToken: leaseToken,
           stageDir: transport.getStageDir?.() ?? null,
@@ -4364,7 +4503,7 @@ export class MuseService {
           projectId: input.projectId,
           projectPath: scope.nodePath,
           projectName,
-          writable: Boolean(input.writable && !input.isSubagent),
+          writable: writableForLease,
           autoApproveWrites: Boolean(input.writable && !input.isSubagent && input.autoApproveWrites),
           sandboxExec: Boolean(input.writable && !input.isSubagent && input.sandboxExec),
           isSubagent: Boolean(input.isSubagent),
@@ -4390,6 +4529,7 @@ export class MuseService {
         };
 
         try {
+          this.assertNotQuarantined(targetAcc.id, targetAcc.label);
           this.activeLeases.set(tokenHash, lease);
           this.bumpSecretVersion();
           const storedForTurn = this.getStoredConfig();
@@ -4399,11 +4539,13 @@ export class MuseService {
             this.taskMcpServer &&
             isBuiltinMcpEnabled(storedForTurn, "studio_tasks")
           ) {
+            // C1: Always force read-only "plan" permission for studio_tasks in Muse modes
+            // (sandbox only permits Docker --network=none, never host background commands).
             const taskCfg = this.taskMcpServer.registerTurnToken({
               sessionId: input.sessionId,
               turnId: input.turnId,
               workDir: input.workDir ?? "",
-              permissionMode: input.permissionMode ?? (lease.writable ? "acceptEdits" : "plan"),
+              permissionMode: "plan",
               nodeId: input.node,
               nodeName: input.nodeName,
               nodePlatform: input.nodePlatform,
@@ -4424,23 +4566,42 @@ export class MuseService {
                 instructions: tasksMeta.instructions,
                 url: taskCfg.url,
                 headers: { Authorization: `Bearer ${taskCfg.bearerToken}` },
-                cachedTools: tasksMeta.cachedTools,
+                cachedTools: (tasksMeta.cachedTools ?? []).filter(
+                  (t) =>
+                    t.name === "manage_task" ||
+                    t.name === "conversation_search" ||
+                    t.name === "conversation_read_turn",
+                ),
               });
             }
           }
+          const filteredExternalBridgeServers = lease.writable && !lease.isSubagent
+            ? (input.mcpBridgeServers ?? [])
+                .filter((s) => {
+                  const key = s.name.trim().toLowerCase();
+                  return key !== "studio_sf" && lease.allowedExternalMcpNames.has(key);
+                })
+                .map((s) => ({ ...s, enabledForTurn: false }))
+            : [];
           if (
             this.extMcpProxy &&
-            ((input.mcpBridgeServers?.length ?? 0) > 0 || lazyBuiltins.length > 0)
+            (filteredExternalBridgeServers.length > 0 || lazyBuiltins.length > 0)
           ) {
             const extCfg = this.extMcpProxy.registerTurnToken({
               sessionId: input.sessionId,
               turnId: input.turnId,
               workDir: input.workDir ?? "",
-              servers: (input.mcpBridgeServers ?? []).map((s) => ({ ...s, enabledForTurn: false })),
+              servers: filteredExternalBridgeServers,
               lazyBuiltins,
               abortSignal: leaseSignal,
             });
             lease.extMcpToken = extCfg?.bearerToken ?? null;
+            if (extCfg) {
+              lease.registeredBridgeServers = [
+                ...filteredExternalBridgeServers.map((s) => s.name),
+                ...lazyBuiltins.map((s) => s.name),
+              ].sort();
+            }
           }
           input.onSlotAcquired?.();
           inbound = await this.prepareInboundAttachments({
@@ -4470,7 +4631,7 @@ export class MuseService {
               ? `Vai trò của bạn trong K Studio đang chạy ở chế độ SANDBOX (tự động duyệt sửa/tạo/xoá file trong project qua node_edit, node_edit_batch, node_write, node_mkdir, node_delete và chạy lệnh npm/pnpm offline qua node_sandbox_exec trong Docker --network=none, .env bị che, .git chỉ đọc). Dùng các tool của connector k-studio${skillsHintWritable} kèm đúng leaseToken trên để đọc/sửa/kiểm chứng trực tiếp trong project. Khi cần tác vụ có mạng (như pnpm install), toolchain ngoài Node/pnpm, hoặc git commit/push/deploy: trước khi spawn mới hãy kiểm tra list_subagents — nếu đã có subagent đang mở thuộc cùng task thì ƯU TIÊN giữ ấm và tái sử dụng qua send_to_subagent (cho sửa tiếp, commit, push, build, deploy) để giữ nguyên context; chỉ gọi list_subagent_models rồi spawn_subagent khi chưa có subagent phù hợp (ưu tiên pinnedModel / pinned: true nếu user không chỉ định khác, tránh provider/account có quotaStatus='exhausted' hoặc đang cooldownUntil, tối đa permissionMode='acceptEdits', KHÔNG chọn adapterId='muse'), rồi kết thúc lượt để Hub đánh thức khi subagent xong. KHÔNG đóng subagent ngay sau mỗi bước trung gian — chỉ gọi close_subagent khi toàn bộ luồng việc đã hoàn tất hẳn hoặc khi chuyển sang task hoàn toàn khác. Khi cần gửi file build/binary (như APK, ZIP, PDF <=10MB) cho user tải trực tiếp trong chat, dùng node_pull_attachment kèm leaseToken rồi dán nguyên văn link markdown trả về (KHÔNG upload lên host công cộng bên ngoài). KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt.`
               : `Khi cần xem/tìm/sửa code trong workspace hiện tại, gọi tool của connector k-studio kèm đúng leaseToken trên${skillsHintWritable}. Khi cần gửi file binary/tải về (<=10MB) cho user trong chat, dùng node_pull_attachment rồi dán nguyên văn link markdown trả về (KHÔNG upload lên host bên ngoài). KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Nếu chỉ trò chuyện bình thường thì trả lời thẳng. Trả lời ngắn gọn bằng tiếng Việt.`
             : canOrchestrateSubagents
-              ? `Vai trò của bạn trong K Studio là Planner / Orchestrator / Reviewer CHỈ ĐỌC (không có quyền tự ghi/sửa/xoá file hay chạy lệnh shell). Dùng 9 tool đọc của connector k-studio (node_tree, node_list, node_glob, node_grep, node_read, node_pull_attachment, node_git_status, node_git_diff, node_git_log)${skillsHintPlanner} kèm đúng leaseToken trên để kiểm chứng repo. Khi cần sửa code, chạy build, test, commit hoặc deploy: trước khi spawn mới hãy kiểm tra list_subagents — nếu đã có subagent đang mở thuộc cùng task thì ƯU TIÊN giữ ấm và tái sử dụng lại qua send_to_subagent (cho sửa tiếp theo feedback, commit, push, build, deploy) thay vì đóng rồi tạo con mới tốn cold-start; chỉ gọi list_subagent_models (đã sắp theo thứ tự provider của người dùng, mỗi provider có thể có pinnedModel / model có pinned: true và quotaStatus/cooldownUntil từ cache — tránh chọn provider/account đang exhausted hoặc cooldown) rồi gọi spawn_subagent khi chưa có subagent phù hợp (mặc định và tối đa permissionMode='acceptEdits', KHÔNG chọn adapterId='muse'). Chọn model theo thứ tự ưu tiên: (1) nếu người dùng đã chỉ định target qua /subagent hoặc nêu rõ model/provider thì truyền đúng adapterId/accountId/model/thinkingLevel đó; (2) nếu không, ƯU TIÊN dùng pinnedModel (model có pinned: true) của provider khả dụng đầu tiên có ghim model trong list_subagent_models (truyền đúng adapterId, model và accountId nếu có); (3) nếu chưa provider nào ghim model thì mới chọn model mặc định phù hợp. Sau khi gọi spawn_subagent hoặc send_to_subagent (tự động duyệt và chạy ngay), KẾT THÚC LƯỢT ngay (chạy bất đồng bộ) — K Studio sẽ tự đánh thức bạn kèm [SUBAGENT NOTIFICATION] khi subagent xong để bạn review lại bằng node_git_diff / node_read / read_subagent. KHÔNG đóng subagent ngay sau mỗi bước trung gian (như review xong code nhưng vẫn có thể sửa theo feedback hoặc commit/deploy tiếp) — hãy giữ nó mở để tái sử dụng qua send_to_subagent, và chỉ gọi close_subagent khi toàn bộ luồng việc đã hoàn tất hẳn hoặc khi chuyển sang task hoàn toàn khác. Khi cần gửi file kết quả/binary (APK, ZIP, PDF <=10MB) cho user tải trực tiếp trong chat, dùng node_pull_attachment rồi dán nguyên văn link markdown trả về (KHÔNG upload lên host công cộng). KHÔNG gọi node_edit/node_edit_batch/node_write/node_mkdir/node_delete/node_sandbox_exec. KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt.`
+              ? `Vai trò của bạn trong K Studio là Planner / Orchestrator / Reviewer CHỈ ĐỌC (không có quyền tự ghi/sửa/xoá file hay chạy lệnh shell). Dùng 9 tool đọc của connector k-studio (node_tree, node_list, node_glob, node_grep, node_read, node_pull_attachment, node_git_status, node_git_diff, node_git_log)${skillsHintPlanner} kèm đúng leaseToken trên để kiểm chứng repo. Trong chế độ PLAN (chỉ đọc), subagent cũng chỉ được chạy ở permissionMode='plan' (KHÔNG được spawn acceptEdits/ghi code/build/commit/deploy cho tới khi user chuyển session sang Sandbox hoặc Accept Edits). Khi cần giao việc nghiên cứu/review song song: trước khi spawn mới hãy kiểm tra list_subagents — nếu đã có subagent đang mở thuộc cùng task thì ƯU TIÊN giữ ấm và tái sử dụng lại qua send_to_subagent; chỉ gọi list_subagent_models (đã sắp theo thứ tự provider của người dùng, mỗi provider có thể có pinnedModel / model có pinned: true và quotaStatus/cooldownUntil từ cache — tránh chọn provider/account đang exhausted hoặc cooldown) rồi gọi spawn_subagent khi chưa có subagent phù hợp (bắt buộc permissionMode='plan', KHÔNG chọn adapterId='muse'). Chọn model theo thứ tự ưu tiên: (1) nếu người dùng đã chỉ định target qua /subagent hoặc nêu rõ model/provider thì truyền đúng adapterId/accountId/model/thinkingLevel đó; (2) nếu không, ƯU TIÊN dùng pinnedModel (model có pinned: true) của provider khả dụng đầu tiên có ghim model trong list_subagent_models (truyền đúng adapterId, model và accountId nếu có); (3) nếu chưa provider nào ghim model thì mới chọn model mặc định phù hợp. Sau khi gọi spawn_subagent hoặc send_to_subagent, KẾT THÚC LƯỢT ngay (chạy bất đồng bộ) — K Studio sẽ tự đánh thức bạn kèm [SUBAGENT NOTIFICATION] khi subagent xong để bạn tổng hợp hoặc review lại bằng node_git_diff / node_read / read_subagent. KHÔNG đóng subagent ngay sau mỗi bước trung gian — chỉ gọi close_subagent khi toàn bộ luồng việc đã hoàn tất hẳn hoặc khi chuyển sang task hoàn toàn khác. Khi cần gửi file kết quả/binary (APK, ZIP, PDF <=10MB) cho user tải trực tiếp trong chat, dùng node_pull_attachment rồi dán nguyên văn link markdown trả về (KHÔNG upload lên host công cộng). KHÔNG gọi node_edit/node_edit_batch/node_write/node_mkdir/node_delete/node_sandbox_exec. KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt.`
               : `Vai trò của bạn trong K Studio là Planner / Reviewer CHỈ ĐỌC (read-only, không có quyền ghi/sửa/xoá file hay chạy lệnh shell). Chỉ dùng 9 tool đọc của connector k-studio (node_tree, node_list, node_glob, node_grep, node_read, node_pull_attachment, node_git_status, node_git_diff, node_git_log)${skillsHintPlanner} kèm đúng leaseToken trên để kiểm chứng thực tế trên repo, rồi đưa kế hoạch triển khai chi tiết (file/symbol, thay đổi đề xuất, bước verify, rủi ro) để agent khác thực thi. KHÔNG gọi node_edit/node_edit_batch/node_write/node_mkdir/node_delete/node_sandbox_exec. KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt.`;
           const extraHints: string[] = [];
           const hasConvEnabled = Boolean(
@@ -4485,7 +4646,7 @@ export class MuseService {
               isBuiltinMcpEnabled(storedForTurn, "studio_widgets"),
           );
           if (hasConvEnabled) {
-            extraHints.push("`search_conversations`, `get_conversation`, `read_conversation_turn` (chỉ đọc conv khác khi user yêu cầu)");
+            extraHints.push("`search_conversations`, `get_conversation`, `read_conversation_turn` (chỉ đọc hội thoại trong project hiện tại)");
           }
           if (hasTodoEnabled) {
             extraHints.push("`todo_list`, `todo_write`");
@@ -4493,20 +4654,36 @@ export class MuseService {
           if (hasWidgetsEnabled) {
             extraHints.push("`suggest_next_steps`");
           }
+          const hasTasksRegistered = lease.registeredBridgeServers.includes("studio_tasks");
+          const registeredExternalNames = lease.registeredBridgeServers.filter(
+            (n) => n !== "studio_tasks",
+          );
+          const hasAnyBuiltinMeta = Boolean(
+            skillsMcpEnabled || hasConvEnabled || hasTodoEnabled || hasWidgetsEnabled,
+          );
           if (
             this.extMcpProxy &&
-            (lease.extMcpToken ||
-              skillsMcpEnabled ||
-              hasConvEnabled ||
-              hasTodoEnabled ||
-              hasWidgetsEnabled)
+            (hasTasksRegistered || registeredExternalNames.length > 0 || hasAnyBuiltinMeta)
           ) {
-            extraHints.push("`mcp_get_server_info`, `mcp_get_tool_schema`, `mcp_call_tool` (cho studio_sf, studio_tasks, built-in và các MCP ngoài)");
+            const metaTargets: string[] = [];
+            if (hasTasksRegistered) metaTargets.push("studio_tasks (chỉ đọc)");
+            if (registeredExternalNames.length > 0) {
+              metaTargets.push(`MCP ngoài đã kích hoạt: ${registeredExternalNames.join(", ")}`);
+            }
+            if (hasAnyBuiltinMeta) metaTargets.push("các built-in MCP đang bật");
+            extraHints.push(
+              `\`mcp_get_server_info\`, \`mcp_get_tool_schema\`, \`mcp_call_tool\` (${metaTargets.join("; ")})`,
+            );
           }
           const extraToolsNote =
             extraHints.length > 0
               ? `\nCác tool mở rộng đang bật trên connector k-studio (luôn kèm leaseToken): ${extraHints.join("; ")}.`
               : "";
+          const fullModeInstruction = modeInstruction + extraToolsNote;
+          const modeInstructionFingerprint = sha256Hex(fullModeInstruction);
+          const includeModeInstruction =
+            !input.externalSessionId ||
+            input.previousModeInstructionFingerprint !== modeInstructionFingerprint;
           const hasPreambleContext = Boolean(
             sanitizedSystemPrompt ||
               sanitizedWorkspaceSkills ||
@@ -4531,7 +4708,7 @@ export class MuseService {
           };
           const musePrompt = [
             `[K Studio · project: ${projectName} · connector: k-studio · leaseToken: ${leaseToken}${modeTag}]`,
-            modeInstruction + extraToolsNote,
+            ...(includeModeInstruction ? [fullModeInstruction] : []),
             ...(titleInstruction ? [titleInstruction] : []),
             "",
             ...(sanitizedSystemPrompt ? [sanitizedSystemPrompt, ""] : []),
@@ -4559,6 +4736,8 @@ export class MuseService {
               ? this.watcher.beginPendingThreadStart(targetAcc.id)
               : null;
 
+          this.assertNotQuarantined(targetAcc.id, targetAcc.label);
+          input.onSendStarted?.();
           const res = await transport.runTurn(
             {
               threadId: input.externalSessionId ?? null,
@@ -4578,6 +4757,16 @@ export class MuseService {
                 });
                 releasePendingThreadStart?.();
                 releasePendingThreadStart = null;
+              },
+              onSendStarted: (info) => {
+                input.onSendStarted?.();
+                if (turnIntent) {
+                  this.watcher?.touchTurnIntent({
+                    intentId: turnIntent.intentId,
+                    threadId: info.threadId,
+                    vmId: info.vmId,
+                  });
+                }
               },
               onUserMessageAck: (ack) => {
                 if (turnIntent) {
@@ -4630,12 +4819,24 @@ export class MuseService {
                 if (!lease.stageDir) {
                   lease.stageDir = transport.getStageDir?.() ?? null;
                 }
+                const expectedReqPrefix = lease.stageDir
+                  ? (item.reqId ?? "__missing_req_id__")
+                  : undefined;
                 if (leaseSignal.aborted) {
-                  const safePath = this.isAllowedStagePath(item.tempPath, lease.stageDir);
+                  const safePath = this.isAllowedStagePath(
+                    item.tempPath,
+                    lease.stageDir,
+                    expectedReqPrefix,
+                  );
                   if (safePath) this.cleanupStagedFile(safePath, Boolean(lease.stageDir));
                   return;
                 }
-                const md = this.ingestStagedMedia(input.sessionId, item, lease.stageDir);
+                const md = this.ingestStagedMedia(
+                  input.sessionId,
+                  item,
+                  lease.stageDir,
+                  expectedReqPrefix,
+                );
                 if (md) stagedMediaMarkdown.push(md);
               },
             },
@@ -4687,7 +4888,7 @@ export class MuseService {
 
           // Wait briefly if any MCP call or approval is still finishing (H9)
           await this.waitForDrain(lease);
-          return { threadId: resolvedThreadId };
+          return { threadId: resolvedThreadId, modeInstructionFingerprint };
         } finally {
           releasePendingThreadStart?.();
           releasePendingThreadStart = null;
@@ -4827,6 +5028,15 @@ export class MuseService {
         this.loggerBus?.warn("http", "muse.mcp.denied_lease_token", "Rejected Muse MCP tools/call with invalid leaseToken.");
         return c.json(
           jsonRpcResult(id, mcpToolErr("Invalid or expired leaseToken for this Muse turn.")),
+        );
+      }
+      if (this.watcher?.isQuarantined(lease.accountId)) {
+        this.revokeLeases({ accountId: lease.accountId });
+        return c.json(
+          jsonRpcResult(
+            id,
+            mcpToolErr("Tài khoản Muse đang bị khóa cách ly do phát hiện hoạt động lạ."),
+          ),
         );
       }
 
@@ -4985,9 +5195,12 @@ export class MuseService {
         if (!isBuiltinMcpEnabled(stored, "studio_conversations")) {
           return errOut("studio_conversations is disabled in K Studio Settings.");
         }
+        if (!lease.projectId) {
+          return errOut("studio_conversations requires a project-scoped session in Muse mode.");
+        }
         if (combinedSignal.aborted) return errOut("Muse lease aborted.");
         const res = await this.conversationsMcpServer.invokeTool(
-          { sessionId: lease.sessionId, turnId: lease.turnId },
+          { sessionId: lease.sessionId, turnId: lease.turnId, scopedProjectId: lease.projectId },
           name,
           rawArgs,
         );
@@ -5832,6 +6045,11 @@ export class MuseService {
         if (isBlockedScopedPath(scoped)) {
           return errOut("Editing sensitive files is blocked.");
         }
+        if (isWriteProtectedMusePath(scoped.displayPath)) {
+          return errOut(
+            "Modifying agent instruction/config or CI workflow directories (.agents, .claude, .cursor, .vscode, .husky, .github/workflows) is blocked for Muse.",
+          );
+        }
         if (containsRedactedMarker(parsed.data.oldString) || containsRedactedMarker(parsed.data.newString)) {
           return errOut("Refusing edit containing [REDACTED] marker.");
         }
@@ -5932,6 +6150,11 @@ export class MuseService {
         if (!scoped.ok) return errOut(scoped.error);
         if (isBlockedScopedPath(scoped)) {
           return errOut("Editing sensitive files is blocked.");
+        }
+        if (isWriteProtectedMusePath(scoped.displayPath)) {
+          return errOut(
+            "Modifying agent instruction/config or CI workflow directories (.agents, .claude, .cursor, .vscode, .husky, .github/workflows) is blocked for Muse.",
+          );
         }
         for (let i = 0; i < parsed.data.edits.length; i += 1) {
           const edit = parsed.data.edits[i]!;
@@ -6107,6 +6330,11 @@ export class MuseService {
         const scoped = resolveNodeScopedPath(lease.projectPath, parsed.data.path, false);
         if (!scoped.ok) return errOut(scoped.error);
         if (isBlockedScopedPath(scoped)) return errOut("Writing sensitive files is blocked.");
+        if (isWriteProtectedMusePath(scoped.displayPath)) {
+          return errOut(
+            "Modifying agent instruction/config or CI workflow directories (.agents, .claude, .cursor, .vscode, .husky, .github/workflows) is blocked for Muse.",
+          );
+        }
         if (containsRedactedMarker(parsed.data.content)) {
           return errOut("Refusing write containing [REDACTED] marker.");
         }
@@ -6192,6 +6420,11 @@ export class MuseService {
         const scoped = resolveNodeScopedPath(lease.projectPath, parsed.data.path, false);
         if (!scoped.ok) return errOut(scoped.error);
         if (isBlockedScopedPath(scoped)) return errOut("Creating sensitive directories is blocked.");
+        if (isWriteProtectedMusePath(scoped.displayPath)) {
+          return errOut(
+            "Modifying agent instruction/config or CI workflow directories (.agents, .claude, .cursor, .vscode, .husky, .github/workflows) is blocked for Muse.",
+          );
+        }
         if (!lease.autoApproveWrites) {
           const approved = await this.enqueueApproval(
             lease,
@@ -6219,6 +6452,11 @@ export class MuseService {
         if (!scoped.ok) return errOut(scoped.error);
         if (!scoped.displayPath || scoped.displayPath === "." || isBlockedScopedPath(scoped)) {
           return errOut("Deleting project root or sensitive paths is blocked.");
+        }
+        if (isWriteProtectedMusePath(scoped.displayPath)) {
+          return errOut(
+            "Modifying agent instruction/config or CI workflow directories (.agents, .claude, .cursor, .vscode, .husky, .github/workflows) is blocked for Muse.",
+          );
         }
 
         // H7: Inspect target metadata before approval and block recursive directory delete
@@ -6370,8 +6608,17 @@ export class MuseService {
           );
         }
         if (lease.signal.aborted) return errOut("Muse lease aborted.");
-        const requestedPerm: PermissionMode =
-          parsed.data.permissionMode === "plan" ? "plan" : "acceptEdits";
+        if (!lease.writable && parsed.data.permissionMode && parsed.data.permissionMode !== "plan") {
+          return errOut(
+            "Muse plan mode (read-only) cannot spawn subagents with acceptEdits/write permissions. Switch the session to Sandbox/Accept Edits mode or spawn a read-only (plan) subagent.",
+          );
+        }
+        const leasePermissionCeiling: PermissionMode = lease.writable ? "acceptEdits" : "plan";
+        const requestedPerm: PermissionMode = !lease.writable
+          ? "plan"
+          : parsed.data.permissionMode === "plan"
+            ? "plan"
+            : "acceptEdits";
         const safeRole = this.sanitizeMsg(parsed.data.role);
         const safePrompt = this.sanitizeMsg(parsed.data.prompt);
         const safeTitle = parsed.data.title ? this.sanitizeMsg(parsed.data.title) : undefined;
@@ -6380,8 +6627,7 @@ export class MuseService {
             {
               sessionId: lease.sessionId,
               turnId: lease.turnId,
-              permissionMode: requestedPerm,
-              allowElevatedFromMusePlanner: true,
+              permissionMode: leasePermissionCeiling,
             },
             {
               role: safeRole,
@@ -6406,14 +6652,14 @@ export class MuseService {
         const parsed = SendToSubagentArgs.safeParse(rawArgs);
         if (!parsed.success) return errOut("Invalid args for send_to_subagent");
         if (lease.signal.aborted) return errOut("Muse lease aborted.");
+        const leasePermissionCeiling: PermissionMode = lease.writable ? "acceptEdits" : "plan";
         const safeMessage = this.sanitizeMsg(parsed.data.message);
         try {
           const res = await this.subagentManager.sendToSubagent(
             {
               sessionId: lease.sessionId,
               turnId: lease.turnId,
-              permissionMode: "acceptEdits",
-              allowElevatedFromMusePlanner: true,
+              permissionMode: leasePermissionCeiling,
             },
             {
               subagentId: parsed.data.subagentId,
@@ -6518,6 +6764,52 @@ export class MuseService {
           combinedSignal,
         );
         if (builtinResult) return builtinResult;
+        const serverKey =
+          typeof rawArgs.server === "string" ? rawArgs.server.trim().toLowerCase() : "";
+        if (serverKey === "studio_sf") {
+          return errOut(
+            "studio_sf is blocked in Muse read-only/sandbox modes to preserve host isolation.",
+          );
+        }
+        if (serverKey === "studio_tasks") {
+          const liveStored = this.getStoredConfig();
+          if (!this.taskMcpServer || !isBuiltinMcpEnabled(liveStored, "studio_tasks")) {
+            return errOut("studio_tasks is disabled in K Studio Settings.");
+          }
+          if (name === "mcp_call_tool") {
+            const targetTool = typeof rawArgs.tool === "string" ? rawArgs.tool.trim() : "";
+            const nestedArgs =
+              rawArgs.arguments &&
+              typeof rawArgs.arguments === "object" &&
+              !Array.isArray(rawArgs.arguments)
+                ? (rawArgs.arguments as Record<string, unknown>)
+                : {};
+            const actionVal = typeof nestedArgs.action === "string" ? nestedArgs.action : "";
+            const allowedReadOnly =
+              targetTool === "conversation_search" ||
+              targetTool === "conversation_read_turn" ||
+              (targetTool === "manage_task" &&
+                (actionVal === "list" || actionVal === "status"));
+            if (!allowedReadOnly) {
+              return errOut(
+                `Tool "${targetTool}"${actionVal ? ` (action="${actionVal}")` : ""} is blocked in Muse mode (read-only tasks only).`,
+              );
+            }
+          }
+        } else {
+          if (!lease.writable || lease.isSubagent) {
+            return errOut("External MCP servers are blocked in Muse read-only/subagent mode.");
+          }
+          if (!serverKey || !lease.allowedExternalMcpNames.has(serverKey)) {
+            return errOut(
+              `External MCP server "${serverKey || "(missing)"}" is not activated for this turn. Ask the user to invoke /mcp:${serverKey || "<name>"}.`,
+            );
+          }
+        }
+        if (this.watcher?.isQuarantined(lease.accountId)) {
+          this.revokeLeases({ accountId: lease.accountId });
+          return errOut("Tài khoản Muse đang bị khóa cách ly do phát hiện hoạt động lạ.");
+        }
         if (!this.extMcpProxy) {
           return errOut("External MCP bridge is unavailable.");
         }
@@ -6558,7 +6850,9 @@ export function registerMuse(app: Hono): void {
   defaultMuseService.registerApiRoutes(app);
 }
 
-export async function runMuse(input: MuseRunInput): Promise<{ threadId: string | null }> {
+export async function runMuse(
+  input: MuseRunInput,
+): Promise<{ threadId: string | null; modeInstructionFingerprint?: string }> {
   if (!defaultMuseService) {
     defaultMuseService = new MuseService({ sf: input.sf });
   }
