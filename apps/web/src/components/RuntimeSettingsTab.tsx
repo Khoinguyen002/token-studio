@@ -1469,15 +1469,17 @@ export function RuntimeSettingsTab({
                   key={row.key}
                   className="rounded-xl bg-agy-code/50 border border-white/[0.07] p-3 space-y-3"
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
+                  <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-2">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0 flex-1 basis-64">
                       <span
                         className={cn(
                           "w-1.5 h-1.5 rounded-full shrink-0",
                           row.authenticated ? "bg-emerald-400" : "bg-zinc-600",
                         )}
                       />
-                      <span className="text-xs font-medium text-zinc-100 truncate">{row.label}</span>
+                      <span className="text-xs font-medium text-zinc-100 truncate" title={row.label}>
+                        {row.label}
+                      </span>
                       {idx === 0 && (
                         <span className="px-1.5 py-px rounded-full bg-coastal-500 text-white text-[10px] font-medium shrink-0">
                           Mặc định
@@ -1845,15 +1847,17 @@ export function RuntimeSettingsTab({
                   key={row.key}
                   className="rounded-xl bg-agy-code/50 border border-white/[0.07] p-3 space-y-3"
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
+                  <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-2">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0 flex-1 basis-64">
                       <span
                         className={cn(
                           "w-1.5 h-1.5 rounded-full shrink-0",
                           row.authenticated ? "bg-emerald-400" : "bg-zinc-600",
                         )}
                       />
-                      <span className="text-xs font-medium text-zinc-100 truncate">{row.label}</span>
+                      <span className="text-xs font-medium text-zinc-100 truncate" title={row.label}>
+                        {row.label}
+                      </span>
                       {idx === 0 && (
                         <span className="px-1.5 py-px rounded-full bg-coastal-500 text-white text-[10px] font-medium shrink-0">
                           Mặc định
