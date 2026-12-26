@@ -516,6 +516,14 @@ const skillsMcpServer = new SkillsMcpServer({
 });
 skillsMcpRef = skillsMcpServer;
 
+museService.setMcpBridges({
+  conversationsMcpServer,
+  todoMcpServer,
+  widgetMcpServer,
+  taskMcpServer,
+  extMcpProxy,
+});
+
 sessionManager.setTaskServices({
   taskManager,
   scheduleManager,

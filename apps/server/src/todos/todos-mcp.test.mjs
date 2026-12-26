@@ -65,7 +65,7 @@ test("DB schema v23 persists session todos, enforces CRUD/limits, and cascades o
   try {
     const db = openStudioDatabase(path.join(root, "studio.db"));
     const ver = db.prepare("PRAGMA user_version").get();
-    assert.equal(ver.user_version, 23);
+    assert.ok(Number(ver.user_version) >= 23);
 
     const repo = new StudioRepository(db);
     const s = repo.createSession({

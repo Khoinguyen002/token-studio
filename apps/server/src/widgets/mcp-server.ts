@@ -131,6 +131,14 @@ export class WidgetMcpServer {
     return mcpToolOk({ ok: true, widgetId: widget.id, optionCount: options.length });
   }
 
+  invokeTool(
+    ctx: Omit<WidgetMcpTurnContext, "closed">,
+    toolName: string,
+    rawArgs: unknown,
+  ) {
+    return this.handleToolCall({ ...ctx, closed: false }, toolName, rawArgs);
+  }
+
   async handleRequest(c: Context): Promise<Response> {
     const hostHeader = c.req.header("host") ?? "";
     const hostName = hostHeader.split(":")[0]?.toLowerCase() ?? "";

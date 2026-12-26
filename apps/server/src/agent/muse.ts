@@ -18,6 +18,7 @@ import {
   TurnWidgetSchema,
   UpdateMuseAccountBodySchema,
   type AttachedContext,
+  type McpServerRuntimeConfig,
   type MuseAccountSummary,
   type MuseAuditAlert,
   type MuseLeaseSummary,
@@ -62,7 +63,13 @@ export class MuseThreadNotFoundError extends Error {
   }
 }
 import { loadStoredConfig, type StoredConfig } from "../config.js";
-import { isSkillsMcpEnabled } from "../extensions/manager.js";
+import type { ConversationsMcpServer } from "../conversations/mcp-server.js";
+import { getBuiltinMcpServers } from "../extensions/builtins.js";
+import { isBuiltinMcpEnabled, isSkillsMcpEnabled } from "../extensions/manager.js";
+import type { ExtMcpProxy } from "../extensions/mcp-proxy.js";
+import type { TaskMcpServer } from "../tasks/mcp-server.js";
+import type { TodoMcpServer } from "../todos/mcp-server.js";
+import type { WidgetMcpServer } from "../widgets/mcp-server.js";
 import {
   getSkillsToolDefinitions,
   skillList,
@@ -177,6 +184,27 @@ export const MUSE_SUBAGENT_TOOL_NAMES = [
 ] as const;
 
 export const MUSE_SKILL_TOOL_NAMES = STUDIO_SKILLS_TOOL_NAMES;
+
+export const MUSE_CONVERSATION_TOOL_NAMES = [
+  "search_conversations",
+  "get_conversation",
+  "read_conversation_turn",
+] as const;
+
+export const MUSE_TODO_TOOL_NAMES = [
+  "todo_list",
+  "todo_write",
+] as const;
+
+export const MUSE_WIDGET_TOOL_NAMES = [
+  "suggest_next_steps",
+] as const;
+
+export const MUSE_EXT_MCP_TOOL_NAMES = [
+  "mcp_get_server_info",
+  "mcp_get_tool_schema",
+  "mcp_call_tool",
+] as const;
 
 const SKILL_TOOL_DEFINITIONS = getSkillsToolDefinitions({ withLeaseToken: true });
 
@@ -531,6 +559,188 @@ const SUBAGENT_TOOL_DEFINITIONS = [
       },
       required: ["subagentId"],
       additionalProperties: false,
+    }),
+  },
+];
+
+const CONVERSATION_TOOL_DEFINITIONS = [
+  {
+    name: "search_conversations",
+    description:
+      "Search or list K Studio conversations across the Hub by keyword (FTS5) or filter by sessionId/projectId/projectName/nodeId/adapterId. Requires leaseToken.",
+    inputSchema: withLeaseToken({
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        query: { type: "string", description: "Optional search keyword/phrase." },
+        sessionId: { type: "string", description: "Optional session UUID or >=6-char prefix." },
+        projectId: { type: "string", description: "Filter by project ID." },
+        projectName: { type: "string", description: "Filter by project name substring." },
+        nodeId: { type: "string", description: "Filter by remote node ID." },
+        adapterId: {
+          type: "string",
+          enum: ["claude-code", "codex", "codex-openai", "opencode", "acp", "agy-acp", "muse"],
+          description: "Filter by engine adapter ID.",
+        },
+        includeSubagents: { type: "boolean" },
+        includeArchived: { type: "boolean" },
+        limit: { type: "integer", minimum: 1, maximum: 30 },
+        offset: { type: "integer", minimum: 0 },
+      },
+    }),
+  },
+  {
+    name: "get_conversation",
+    description:
+      "Inspect a K Studio conversation by sessionId (UUID or >=6-char prefix): metadata, child subagents, and paginated turn index. Requires leaseToken.",
+    inputSchema: withLeaseToken({
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        sessionId: { type: "string", description: "Session UUID or >=6-char prefix." },
+        turnLimit: { type: "integer", minimum: 1, maximum: 100 },
+        turnOffset: { type: "integer", minimum: 0 },
+        order: { type: "string", enum: ["asc", "desc"] },
+      },
+      required: ["sessionId"],
+    }),
+  },
+  {
+    name: "read_conversation_turn",
+    description:
+      "Read redacted prompt, assistant response, optional thinking, and tool calls/outputs for a turn in any K Studio conversation. Requires leaseToken.",
+    inputSchema: withLeaseToken({
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        sessionId: { type: "string", description: "Session UUID or >=6-char prefix." },
+        seq: { type: "integer", minimum: 1 },
+        turnId: { type: "string" },
+        includeTools: { type: "boolean" },
+        includeThinking: { type: "boolean" },
+        includeLlmTrace: { type: "boolean" },
+        maxChars: { type: "integer", minimum: 500, maximum: 40000 },
+        offset: { type: "integer", minimum: 0 },
+        toolOffset: { type: "integer", minimum: 0 },
+        toolLimit: { type: "integer", minimum: 1, maximum: 60 },
+        toolOutputMaxChars: { type: "integer", minimum: 200, maximum: 4000 },
+      },
+      required: ["sessionId"],
+    }),
+  },
+];
+
+const TODO_TOOL_DEFINITIONS = [
+  {
+    name: "todo_list",
+    description: "Read the current persistent todo checklist for this K Studio session. Requires leaseToken.",
+    inputSchema: withLeaseToken({
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        includeCompleted: { type: "boolean", description: "Include 'done' and 'cancelled' items (default true)." },
+      },
+    }),
+  },
+  {
+    name: "todo_write",
+    description:
+      "Create, merge, replace, or clear items in this session's persistent Hub todo checklist. Requires leaseToken.",
+    inputSchema: withLeaseToken({
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        mode: { type: "string", enum: ["merge", "replace", "clear_completed", "clear_all"] },
+        items: {
+          type: "array",
+          maxItems: 100,
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string" },
+              content: { type: "string" },
+              status: { type: "string", enum: ["pending", "in_progress", "done", "blocked", "cancelled"] },
+              note: { type: ["string", "null"] },
+            },
+          },
+        },
+        removeIds: { type: "array", maxItems: 100, items: { type: "string" } },
+      },
+    }),
+  },
+];
+
+const WIDGET_TOOL_DEFINITIONS = [
+  {
+    name: "suggest_next_steps",
+    description:
+      "Attach 2–4 concise clickable quick replies for concrete next actions or decisions. Call once after final text. Requires leaseToken.",
+    inputSchema: withLeaseToken({
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        prompt: { type: "string", maxLength: 160 },
+        options: {
+          type: "array",
+          minItems: 2,
+          maxItems: 4,
+          items: {
+            type: "object",
+            properties: {
+              label: { type: "string", minLength: 1, maxLength: 60 },
+              prompt: { type: "string", maxLength: 500 },
+            },
+            required: ["label"],
+          },
+        },
+      },
+      required: ["options"],
+    }),
+  },
+];
+
+const EXT_MCP_TOOL_DEFINITIONS = [
+  {
+    name: "mcp_get_server_info",
+    description:
+      "Read overview description, full instructions, and tool list for an external or on-demand MCP server active for this turn. Requires leaseToken.",
+    inputSchema: withLeaseToken({
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        server: { type: "string", description: "MCP server name (e.g. studio_sf, studio_tasks, playwright)." },
+      },
+      required: ["server"],
+    }),
+  },
+  {
+    name: "mcp_get_tool_schema",
+    description:
+      "Inspect available tools and inputSchema(s) for an external or on-demand MCP server before calling mcp_call_tool. Requires leaseToken.",
+    inputSchema: withLeaseToken({
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        server: { type: "string", description: "MCP server name." },
+        tool: { type: "string", description: "Optional single tool name." },
+        tools: { type: "array", items: { type: "string" }, description: "Optional list of tool names." },
+      },
+      required: ["server"],
+    }),
+  },
+  {
+    name: "mcp_call_tool",
+    description:
+      "Invoke a tool on an external or on-demand MCP server active for this turn (including studio_sf, studio_tasks, and custom MCPs). Requires leaseToken.",
+    inputSchema: withLeaseToken({
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        server: { type: "string", description: "MCP server name." },
+        tool: { type: "string", description: "Exact tool name to invoke." },
+        arguments: { type: "object", additionalProperties: true, description: "JSON arguments for the tool." },
+      },
+      required: ["server", "tool"],
     }),
   },
 ];
@@ -1953,6 +2163,11 @@ export interface MuseServiceOptions {
   loggerBus?: LoggerBus;
   attachmentsDirResolver?: (sessionId: string) => string;
   subagentManager?: MuseSubagentBridge;
+  conversationsMcpServer?: ConversationsMcpServer;
+  todoMcpServer?: TodoMcpServer;
+  widgetMcpServer?: WidgetMcpServer;
+  taskMcpServer?: TaskMcpServer;
+  extMcpProxy?: ExtMcpProxy;
   getStoredConfig?: () => StoredConfig;
   watcherOptions?: {
     pollIntervalMs?: number;
@@ -2123,6 +2338,16 @@ export interface MuseRunInput {
   projectName?: string;
   workspaceSkillsContext?: string;
   activatedSkillsContext?: string;
+  mcpContext?: string;
+  activatedMcpContext?: string;
+  todosContext?: string;
+  mcpBridgeServers?: McpServerRuntimeConfig[];
+  includeTasksMcp?: boolean;
+  turnSeq?: number;
+  permissionMode?: PermissionMode;
+  workDir?: string;
+  nodeName?: string;
+  nodePlatform?: string | null;
   externalSessionId?: string;
   node: string;
   sf: Pick<SfClient, "fsRequest"> & Partial<Pick<SfClient, "exec" | "getNode">>;
@@ -2162,6 +2387,9 @@ interface MuseLease {
   accountLabel: string;
   sessionId: string;
   turnId: string;
+  turnSeq?: number;
+  extMcpToken: string | null;
+  taskMcpToken: string | null;
   tokenHash: string;
   rawLeaseToken: string;
   stageDir: string | null;
@@ -2362,6 +2590,11 @@ export class MuseService {
   private readonly transportFactory?: (accountId: string, authFile: string) => MuseTransport;
   private lifecycleHooks: MuseLifecycleHooks;
   private subagentManager: MuseSubagentBridge | null = null;
+  private conversationsMcpServer: ConversationsMcpServer | null = null;
+  private todoMcpServer: TodoMcpServer | null = null;
+  private widgetMcpServer: WidgetMcpServer | null = null;
+  private taskMcpServer: TaskMcpServer | null = null;
+  private extMcpProxy: ExtMcpProxy | null = null;
   private token: string;
   private readonly runtimes = new Map<string, MuseAccountRuntime>();
   private readonly activeLeases = new Map<string, MuseLease>(); // key = sha256(leaseToken)
@@ -2387,6 +2620,11 @@ export class MuseService {
     this.getStoredConfig = opts.getStoredConfig ?? loadStoredConfig;
     this.attachmentsDirResolver = opts.attachmentsDirResolver ?? ensureAttachmentsDir;
     this.subagentManager = opts.subagentManager ?? null;
+    this.conversationsMcpServer = opts.conversationsMcpServer ?? null;
+    this.todoMcpServer = opts.todoMcpServer ?? null;
+    this.widgetMcpServer = opts.widgetMcpServer ?? null;
+    this.taskMcpServer = opts.taskMcpServer ?? null;
+    this.extMcpProxy = opts.extMcpProxy ?? null;
     this.defaultTransport = opts.transport;
     this.transportFactory = opts.transportFactory;
     this.lifecycleHooks = opts.lifecycleHooks ?? {};
@@ -2437,6 +2675,115 @@ export class MuseService {
 
   setSubagentManager(manager: MuseSubagentBridge | null): void {
     this.subagentManager = manager;
+  }
+
+  setMcpBridges(bridges: {
+    conversationsMcpServer?: ConversationsMcpServer | null;
+    todoMcpServer?: TodoMcpServer | null;
+    widgetMcpServer?: WidgetMcpServer | null;
+    taskMcpServer?: TaskMcpServer | null;
+    extMcpProxy?: ExtMcpProxy | null;
+  }): void {
+    if (bridges.conversationsMcpServer !== undefined) {
+      this.conversationsMcpServer = bridges.conversationsMcpServer;
+    }
+    if (bridges.todoMcpServer !== undefined) {
+      this.todoMcpServer = bridges.todoMcpServer;
+    }
+    if (bridges.widgetMcpServer !== undefined) {
+      this.widgetMcpServer = bridges.widgetMcpServer;
+    }
+    if (bridges.taskMcpServer !== undefined) {
+      this.taskMcpServer = bridges.taskMcpServer;
+    }
+    if (bridges.extMcpProxy !== undefined) {
+      this.extMcpProxy = bridges.extMcpProxy;
+    }
+  }
+
+  hasConversationsMcp(): boolean {
+    return Boolean(this.conversationsMcpServer);
+  }
+
+  hasTodoMcp(): boolean {
+    return Boolean(this.todoMcpServer);
+  }
+
+  hasWidgetMcp(): boolean {
+    return Boolean(this.widgetMcpServer);
+  }
+
+  hasTaskMcp(): boolean {
+    return Boolean(this.taskMcpServer);
+  }
+
+  hasExtMcpProxy(): boolean {
+    return Boolean(this.extMcpProxy);
+  }
+
+  private getExposedToolDefinitions(stored: StoredConfig) {
+    const tools: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }> = [
+      ...ALL_TOOL_DEFINITIONS,
+    ];
+    if (this.subagentManager) tools.push(...SUBAGENT_TOOL_DEFINITIONS);
+    if (isSkillsMcpEnabled(stored)) tools.push(...SKILL_TOOL_DEFINITIONS);
+    // Keep built-in bridge tool schemas in the stable superset so toggling them in Settings
+    // takes effect immediately inside executeTool + turn prompt without connector refresh.
+    if (this.conversationsMcpServer) tools.push(...CONVERSATION_TOOL_DEFINITIONS);
+    if (this.todoMcpServer) tools.push(...TODO_TOOL_DEFINITIONS);
+    if (this.widgetMcpServer) tools.push(...WIDGET_TOOL_DEFINITIONS);
+    if (this.extMcpProxy) tools.push(...EXT_MCP_TOOL_DEFINITIONS);
+    return tools;
+  }
+
+  private getExposedToolNames(stored: StoredConfig): string[] {
+    return this.getExposedToolDefinitions(stored).map((t) => t.name);
+  }
+
+  private sanitizeMcpBridgeResult(
+    raw: Record<string, unknown>,
+  ): ReturnType<typeof mcpToolOk> | ReturnType<typeof mcpToolErr> {
+    const isError = Boolean(raw.isError);
+    const exactSecrets = this.redactContext?.getExactSecrets() ?? [];
+    const scrubText = (text: string): string => {
+      const redacted = redactMuseText(text, this.redactContext).text;
+      const capped =
+        redacted.length > 60_000
+          ? `${redacted.slice(0, 60_000)}\n...[truncated]`
+          : redacted;
+      for (const entry of exactSecrets) {
+        if (entry.value && entry.value.length >= 6 && capped.includes(entry.value)) {
+          return "[REDACTED_SECRET: output blocked by Muse fail-closed secret guard]";
+        }
+      }
+      return capped;
+    };
+    const rawContent = Array.isArray(raw.content) ? raw.content : null;
+    if (!rawContent || rawContent.length === 0) {
+      const text = scrubText(JSON.stringify(raw));
+      return isError ? mcpToolErr(text) : mcpToolOk(text);
+    }
+    const content: Array<Record<string, unknown>> = [];
+    for (const item of rawContent) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      if (rec.type === "text" && typeof rec.text === "string") {
+        content.push({ type: "text", text: scrubText(rec.text) });
+      } else if (
+        rec.type === "image" &&
+        typeof rec.data === "string" &&
+        typeof rec.mimeType === "string" &&
+        rec.data.length <= 7_000_000
+      ) {
+        content.push({ type: "image", data: rec.data, mimeType: rec.mimeType });
+      } else {
+        content.push(redactObjectDeep(rec, this.redactContext) as Record<string, unknown>);
+      }
+    }
+    return {
+      content: content.length > 0 ? content : [{ type: "text", text: "" }],
+      isError,
+    } as ReturnType<typeof mcpToolOk>;
   }
 
   setLifecycleHooks(hooks: MuseLifecycleHooks): void {
@@ -2689,15 +3036,11 @@ export class MuseService {
       : null;
     const selectedLease =
       (targetAcc ? leases.find((l) => l.accountId === targetAcc.id) : leases[0]) ?? null;
-    const skillsEnabled = isSkillsMcpEnabled(this.getStoredConfig());
+    const storedCfg = this.getStoredConfig();
     return {
       endpointUrl: this.resolveEndpointUrl(c),
       tokenFingerprint: fingerprintToken(this.token),
-      toolNames: [
-        ...MUSE_TOOL_NAMES,
-        ...(this.subagentManager ? MUSE_SUBAGENT_TOOL_NAMES : []),
-        ...(skillsEnabled ? MUSE_SKILL_TOOL_NAMES : []),
-      ],
+      toolNames: this.getExposedToolNames(storedCfg),
       accountId: targetAcc?.id ?? null,
       defaultAccountId,
       authConfigured: Boolean(selectedSummary?.authConfigured),
@@ -3936,6 +4279,21 @@ export class MuseService {
       24_000,
       "Activated skills context",
     );
+    const sanitizedMcpContext = sanitizeExtensionBlock(
+      input.mcpContext,
+      12_000,
+      "MCP context",
+    );
+    const sanitizedActivatedMcp = sanitizeExtensionBlock(
+      input.activatedMcpContext,
+      16_000,
+      "Activated MCP context",
+    );
+    const sanitizedTodos = sanitizeExtensionBlock(
+      input.todosContext,
+      4_000,
+      "Todo checklist context",
+    );
 
     const scope = resolveNodeScopedPath(input.base, "", true);
     if (!scope.ok || !scope.nodePath || scope.nodePath === ".") {
@@ -3986,6 +4344,9 @@ export class MuseService {
           accountLabel: targetAcc.label,
           sessionId: input.sessionId,
           turnId: input.turnId,
+          turnSeq: input.turnSeq,
+          extMcpToken: null,
+          taskMcpToken: null,
           tokenHash,
           rawLeaseToken: leaseToken,
           stageDir: transport.getStageDir?.() ?? null,
@@ -4021,6 +4382,56 @@ export class MuseService {
         try {
           this.activeLeases.set(tokenHash, lease);
           this.bumpSecretVersion();
+          const storedForTurn = this.getStoredConfig();
+          const lazyBuiltins: McpServerRuntimeConfig[] = [];
+          if (
+            input.includeTasksMcp &&
+            this.taskMcpServer &&
+            isBuiltinMcpEnabled(storedForTurn, "studio_tasks")
+          ) {
+            const taskCfg = this.taskMcpServer.registerTurnToken({
+              sessionId: input.sessionId,
+              turnId: input.turnId,
+              workDir: input.workDir ?? "",
+              permissionMode: input.permissionMode ?? (lease.writable ? "acceptEdits" : "plan"),
+              nodeId: input.node,
+              nodeName: input.nodeName,
+              nodePlatform: input.nodePlatform,
+              nodeProjectPath: scope.nodePath,
+            });
+            lease.taskMcpToken = taskCfg.bearerToken;
+            const tasksMeta = getBuiltinMcpServers().find((b) => b.name === "studio_tasks");
+            if (tasksMeta) {
+              lazyBuiltins.push({
+                name: tasksMeta.name,
+                transport: "http",
+                enabledForTurn: false,
+                runOn: "hub",
+                scope: "global",
+                source: "builtin",
+                alias: tasksMeta.alias,
+                description: tasksMeta.description,
+                instructions: tasksMeta.instructions,
+                url: taskCfg.url,
+                headers: { Authorization: `Bearer ${taskCfg.bearerToken}` },
+                cachedTools: tasksMeta.cachedTools,
+              });
+            }
+          }
+          if (
+            this.extMcpProxy &&
+            ((input.mcpBridgeServers?.length ?? 0) > 0 || lazyBuiltins.length > 0)
+          ) {
+            const extCfg = this.extMcpProxy.registerTurnToken({
+              sessionId: input.sessionId,
+              turnId: input.turnId,
+              workDir: input.workDir ?? "",
+              servers: (input.mcpBridgeServers ?? []).map((s) => ({ ...s, enabledForTurn: false })),
+              lazyBuiltins,
+              abortSignal: leaseSignal,
+            });
+            lease.extMcpToken = extCfg?.bearerToken ?? null;
+          }
           input.onSlotAcquired?.();
           inbound = await this.prepareInboundAttachments({
             sessionId: input.sessionId,
@@ -4051,8 +4462,48 @@ export class MuseService {
             : canOrchestrateSubagents
               ? `Vai trò của bạn trong K Studio là Planner / Orchestrator / Reviewer CHỈ ĐỌC (không có quyền tự ghi/sửa/xoá file hay chạy lệnh shell). Dùng 9 tool đọc của connector k-studio (node_tree, node_list, node_glob, node_grep, node_read, node_pull_attachment, node_git_status, node_git_diff, node_git_log)${skillsHintPlanner} kèm đúng leaseToken trên để kiểm chứng repo. Khi cần sửa code, chạy build, test, commit hoặc deploy: trước khi spawn mới hãy kiểm tra list_subagents — nếu đã có subagent đang mở thuộc cùng task thì ƯU TIÊN giữ ấm và tái sử dụng lại qua send_to_subagent (cho sửa tiếp theo feedback, commit, push, build, deploy) thay vì đóng rồi tạo con mới tốn cold-start; chỉ gọi list_subagent_models (đã sắp theo thứ tự provider của người dùng, mỗi provider có thể có pinnedModel / model có pinned: true và quotaStatus/cooldownUntil từ cache — tránh chọn provider/account đang exhausted hoặc cooldown) rồi gọi spawn_subagent khi chưa có subagent phù hợp (mặc định và tối đa permissionMode='acceptEdits', KHÔNG chọn adapterId='muse'). Chọn model theo thứ tự ưu tiên: (1) nếu người dùng đã chỉ định target qua /subagent hoặc nêu rõ model/provider thì truyền đúng adapterId/accountId/model/thinkingLevel đó; (2) nếu không, ƯU TIÊN dùng pinnedModel (model có pinned: true) của provider khả dụng đầu tiên có ghim model trong list_subagent_models (truyền đúng adapterId, model và accountId nếu có); (3) nếu chưa provider nào ghim model thì mới chọn model mặc định phù hợp. Sau khi gọi spawn_subagent hoặc send_to_subagent (tự động duyệt và chạy ngay), KẾT THÚC LƯỢT ngay (chạy bất đồng bộ) — K Studio sẽ tự đánh thức bạn kèm [SUBAGENT NOTIFICATION] khi subagent xong để bạn review lại bằng node_git_diff / node_read / read_subagent. KHÔNG đóng subagent ngay sau mỗi bước trung gian (như review xong code nhưng vẫn có thể sửa theo feedback hoặc commit/deploy tiếp) — hãy giữ nó mở để tái sử dụng qua send_to_subagent, và chỉ gọi close_subagent khi toàn bộ luồng việc đã hoàn tất hẳn hoặc khi chuyển sang task hoàn toàn khác. Khi cần gửi file kết quả/binary (APK, ZIP, PDF <=10MB) cho user tải trực tiếp trong chat, dùng node_pull_attachment rồi dán nguyên văn link markdown trả về (KHÔNG upload lên host công cộng). KHÔNG gọi node_edit/node_edit_batch/node_write/node_mkdir/node_delete/node_sandbox_exec. KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt.`
               : `Vai trò của bạn trong K Studio là Planner / Reviewer CHỈ ĐỌC (read-only, không có quyền ghi/sửa/xoá file hay chạy lệnh shell). Chỉ dùng 9 tool đọc của connector k-studio (node_tree, node_list, node_glob, node_grep, node_read, node_pull_attachment, node_git_status, node_git_diff, node_git_log)${skillsHintPlanner} kèm đúng leaseToken trên để kiểm chứng thực tế trên repo, rồi đưa kế hoạch triển khai chi tiết (file/symbol, thay đổi đề xuất, bước verify, rủi ro) để agent khác thực thi. KHÔNG gọi node_edit/node_edit_batch/node_write/node_mkdir/node_delete/node_sandbox_exec. KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt.`;
+          const extraHints: string[] = [];
+          const hasConvEnabled = Boolean(
+            this.conversationsMcpServer && isBuiltinMcpEnabled(storedForTurn, "studio_conversations"),
+          );
+          const hasTodoEnabled = Boolean(
+            this.todoMcpServer && isBuiltinMcpEnabled(storedForTurn, "studio_todo"),
+          );
+          const hasWidgetsEnabled = Boolean(
+            !input.isSubagent &&
+              this.widgetMcpServer &&
+              isBuiltinMcpEnabled(storedForTurn, "studio_widgets"),
+          );
+          if (hasConvEnabled) {
+            extraHints.push("`search_conversations`, `get_conversation`, `read_conversation_turn` (chỉ đọc conv khác khi user yêu cầu)");
+          }
+          if (hasTodoEnabled) {
+            extraHints.push("`todo_list`, `todo_write`");
+          }
+          if (hasWidgetsEnabled) {
+            extraHints.push("`suggest_next_steps`");
+          }
+          if (
+            this.extMcpProxy &&
+            (lease.extMcpToken ||
+              skillsMcpEnabled ||
+              hasConvEnabled ||
+              hasTodoEnabled ||
+              hasWidgetsEnabled)
+          ) {
+            extraHints.push("`mcp_get_server_info`, `mcp_get_tool_schema`, `mcp_call_tool` (cho studio_sf, studio_tasks, built-in và các MCP ngoài)");
+          }
+          const extraToolsNote =
+            extraHints.length > 0
+              ? `\nCác tool mở rộng đang bật trên connector k-studio (luôn kèm leaseToken): ${extraHints.join("; ")}.`
+              : "";
           const hasPreambleContext = Boolean(
-            sanitizedWorkspaceSkills || sanitizedHandover || sanitizedActivatedSkills,
+            sanitizedWorkspaceSkills ||
+              sanitizedMcpContext ||
+              sanitizedTodos ||
+              sanitizedHandover ||
+              sanitizedActivatedSkills ||
+              sanitizedActivatedMcp,
           );
           const wantsInlineTitle = Boolean(input.requestSessionTitle && !input.isSubagent);
           const titleInstruction = wantsInlineTitle
@@ -4069,12 +4520,15 @@ export class MuseService {
           };
           const musePrompt = [
             `[K Studio · project: ${projectName} · connector: k-studio · leaseToken: ${leaseToken}${modeTag}]`,
-            modeInstruction,
+            modeInstruction + extraToolsNote,
             ...(titleInstruction ? [titleInstruction] : []),
             "",
             ...(sanitizedWorkspaceSkills ? [sanitizedWorkspaceSkills, ""] : []),
+            ...(sanitizedMcpContext ? [sanitizedMcpContext, ""] : []),
+            ...(sanitizedTodos ? [sanitizedTodos, ""] : []),
             ...(sanitizedHandover ? [sanitizedHandover, ""] : []),
             ...(sanitizedActivatedSkills ? [sanitizedActivatedSkills, ""] : []),
+            ...(sanitizedActivatedMcp ? [sanitizedActivatedMcp, ""] : []),
             ...(hasPreambleContext ? ["[NEW USER MESSAGE]"] : []),
             promptText,
           ].join("\n");
@@ -4231,6 +4685,14 @@ export class MuseService {
             lease.controller.abort(new Error("Muse turn ended"));
           }
           this.clearApprovals({ turnId: lease.turnId });
+          if (lease.extMcpToken) {
+            this.extMcpProxy?.revokeTurnToken(lease.extMcpToken);
+            lease.extMcpToken = null;
+          }
+          if (lease.taskMcpToken) {
+            this.taskMcpServer?.revokeTurnToken(lease.taskMcpToken);
+            lease.taskMcpToken = null;
+          }
           if (this.activeLeases.delete(tokenHash)) {
             this.bumpSecretVersion();
           }
@@ -4321,12 +4783,7 @@ export class MuseService {
     if (rpcMethod === "tools/list") {
       // Expose a stable superset so Muse connector caching and concurrent multi-account leases
       // never drop tools; enforce per-lease write/sandbox/subagent rights inside tools/call.
-      const baseTools = this.subagentManager
-        ? [...ALL_TOOL_DEFINITIONS, ...SUBAGENT_TOOL_DEFINITIONS]
-        : ALL_TOOL_DEFINITIONS;
-      const tools = isSkillsMcpEnabled(this.getStoredConfig())
-        ? [...baseTools, ...SKILL_TOOL_DEFINITIONS]
-        : baseTools;
+      const tools = this.getExposedToolDefinitions(this.getStoredConfig());
       return c.json(jsonRpcResult(id, { tools }));
     }
     if (rpcMethod === "tools/call") {
@@ -4383,7 +4840,11 @@ export class MuseService {
         result = mcpToolErr(this.sanitizeMsg(err instanceof Error ? err.message : String(err)));
       } finally {
         lease.inFlightMcpCalls = Math.max(0, lease.inFlightMcpCalls - 1);
-        const outText = this.sanitizeMsg(result.content[0]?.text ?? "");
+        const firstTextItem = result.content.find(
+          (item): item is { type: "text"; text: string } =>
+            Boolean(item) && typeof item === "object" && (item as { type?: unknown }).type === "text" && typeof (item as { text?: unknown }).text === "string",
+        );
+        const outText = this.sanitizeMsg(firstTextItem ? firstTextItem.text : "[non-text result]");
         try {
           lease.emit({
             sessionId: lease.sessionId,
@@ -4431,6 +4892,283 @@ export class MuseService {
     if (res.exitCode !== 0) return { isGitRepo: false, prefix: "" };
     const prefix = res.output.trim().replace(/\\/g, "/");
     return { isGitRepo: true, prefix };
+  }
+
+  private stripLeaseTokenFromSchema(def: {
+    name: string;
+    description: string;
+    inputSchema: Record<string, unknown>;
+  }): { name: string; description: string; inputSchema: Record<string, unknown> } {
+    const schema = { ...def.inputSchema };
+    if (schema.properties && typeof schema.properties === "object" && !Array.isArray(schema.properties)) {
+      const nextProps = { ...(schema.properties as Record<string, unknown>) };
+      delete nextProps.leaseToken;
+      schema.properties = nextProps;
+    }
+    if (Array.isArray(schema.required)) {
+      schema.required = schema.required.filter((k) => k !== "leaseToken");
+    }
+    return {
+      name: def.name,
+      description: def.description,
+      inputSchema: schema,
+    };
+  }
+
+  private async executeBuiltinToolCall(
+    lease: MuseLease,
+    name: string,
+    rawArgs: Record<string, unknown>,
+    combinedSignal: AbortSignal,
+  ): Promise<ReturnType<typeof mcpToolOk> | ReturnType<typeof mcpToolErr>> {
+    const errOut = (msg: string) => mcpToolErr(this.sanitizeMsg(msg));
+    const stored = this.getStoredConfig();
+
+    switch (name) {
+      case "skill_list":
+      case "skill_read":
+      case "skill_read_file": {
+        if (!isSkillsMcpEnabled(stored)) {
+          return errOut("studio_skills is disabled in K Studio Settings.");
+        }
+        if (combinedSignal.aborted) return errOut("Muse lease aborted.");
+        const accessCtx = {
+          projectTarget: {
+            kind: "remote" as const,
+            nodeId: lease.nodeId,
+            projectPath: lease.projectPath,
+            projectId: lease.projectId,
+          },
+          stored,
+          sfClient: lease.sf,
+          redactContext: this.redactContext,
+          strictMuseRedaction: true,
+          widgetsAvailable: Boolean(
+            !lease.isSubagent &&
+              this.widgetMcpServer &&
+              isBuiltinMcpEnabled(stored, "studio_widgets"),
+          ),
+          todosAvailable: Boolean(
+            this.todoMcpServer && isBuiltinMcpEnabled(stored, "studio_todo"),
+          ),
+          signal: combinedSignal,
+        };
+        const res =
+          name === "skill_list"
+            ? await skillList(accessCtx, rawArgs)
+            : name === "skill_read"
+              ? await skillRead(accessCtx, rawArgs)
+              : await skillReadFile(accessCtx, rawArgs);
+        if (combinedSignal.aborted) return errOut("Muse lease aborted.");
+        if (!res.ok) return errOut(res.error);
+        return mcpToolOk(redactObjectDeep(res.payload, this.redactContext));
+      }
+
+      case "search_conversations":
+      case "get_conversation":
+      case "read_conversation_turn": {
+        if (!this.conversationsMcpServer) {
+          return errOut("studio_conversations bridge is unavailable.");
+        }
+        if (!isBuiltinMcpEnabled(stored, "studio_conversations")) {
+          return errOut("studio_conversations is disabled in K Studio Settings.");
+        }
+        if (combinedSignal.aborted) return errOut("Muse lease aborted.");
+        const res = await this.conversationsMcpServer.invokeTool(
+          { sessionId: lease.sessionId, turnId: lease.turnId },
+          name,
+          rawArgs,
+        );
+        if (combinedSignal.aborted) return errOut("Muse lease aborted.");
+        return this.sanitizeMcpBridgeResult(res);
+      }
+
+      case "todo_list":
+      case "todo_write": {
+        if (!this.todoMcpServer) {
+          return errOut("studio_todo bridge is unavailable.");
+        }
+        if (!isBuiltinMcpEnabled(stored, "studio_todo")) {
+          return errOut("studio_todo is disabled in K Studio Settings.");
+        }
+        if (combinedSignal.aborted) return errOut("Muse lease aborted.");
+        const res = await this.todoMcpServer.invokeTool(
+          { sessionId: lease.sessionId, turnId: lease.turnId, turnSeq: lease.turnSeq },
+          name,
+          rawArgs,
+        );
+        if (combinedSignal.aborted) return errOut("Muse lease aborted.");
+        return this.sanitizeMcpBridgeResult(res);
+      }
+
+      case "suggest_next_steps": {
+        if (lease.isSubagent) {
+          return errOut("suggest_next_steps is unavailable in subagent sessions.");
+        }
+        if (!this.widgetMcpServer) {
+          return errOut("studio_widgets bridge is unavailable.");
+        }
+        if (!isBuiltinMcpEnabled(stored, "studio_widgets")) {
+          return errOut("studio_widgets is disabled in K Studio Settings.");
+        }
+        if (combinedSignal.aborted) return errOut("Muse lease aborted.");
+        const res = this.widgetMcpServer.invokeTool(
+          {
+            sessionId: lease.sessionId,
+            turnId: lease.turnId,
+            emitWidget: (widget) => {
+              if (lease.signal.aborted) return;
+              lease.emit({
+                sessionId: lease.sessionId,
+                turnId: lease.turnId,
+                type: "turn_widget",
+                widget,
+              });
+            },
+          },
+          name,
+          rawArgs,
+        );
+        return this.sanitizeMcpBridgeResult(res);
+      }
+
+      default:
+        return errOut(`Unknown built-in tool: ${name}`);
+    }
+  }
+
+  private async tryHandleBuiltinMetaTool(
+    lease: MuseLease,
+    metaToolName: "mcp_get_server_info" | "mcp_get_tool_schema" | "mcp_call_tool",
+    rawArgs: Record<string, unknown>,
+    combinedSignal: AbortSignal,
+  ): Promise<ReturnType<typeof mcpToolOk> | ReturnType<typeof mcpToolErr> | null> {
+    const serverKey =
+      typeof rawArgs.server === "string" ? rawArgs.server.trim().toLowerCase() : "";
+    if (
+      serverKey !== "studio_skills" &&
+      serverKey !== "studio_conversations" &&
+      serverKey !== "studio_todo" &&
+      serverKey !== "studio_widgets"
+    ) {
+      return null;
+    }
+
+    const errOut = (msg: string) => mcpToolErr(this.sanitizeMsg(msg));
+    const stored = this.getStoredConfig();
+    let defs: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>;
+
+    if (serverKey === "studio_skills") {
+      if (!isSkillsMcpEnabled(stored)) {
+        return errOut("studio_skills is disabled in K Studio Settings.");
+      }
+      defs = SKILL_TOOL_DEFINITIONS;
+    } else if (serverKey === "studio_conversations") {
+      if (!this.conversationsMcpServer) {
+        return errOut("studio_conversations bridge is unavailable.");
+      }
+      if (!isBuiltinMcpEnabled(stored, "studio_conversations")) {
+        return errOut("studio_conversations is disabled in K Studio Settings.");
+      }
+      defs = CONVERSATION_TOOL_DEFINITIONS;
+    } else if (serverKey === "studio_todo") {
+      if (!this.todoMcpServer) {
+        return errOut("studio_todo bridge is unavailable.");
+      }
+      if (!isBuiltinMcpEnabled(stored, "studio_todo")) {
+        return errOut("studio_todo is disabled in K Studio Settings.");
+      }
+      defs = TODO_TOOL_DEFINITIONS;
+    } else {
+      if (lease.isSubagent) {
+        return errOut("studio_widgets is unavailable in subagent sessions.");
+      }
+      if (!this.widgetMcpServer) {
+        return errOut("studio_widgets bridge is unavailable.");
+      }
+      if (!isBuiltinMcpEnabled(stored, "studio_widgets")) {
+        return errOut("studio_widgets is disabled in K Studio Settings.");
+      }
+      defs = WIDGET_TOOL_DEFINITIONS;
+    }
+
+    if (metaToolName === "mcp_get_server_info") {
+      const meta = getBuiltinMcpServers().find((b) => b.name === serverKey);
+      return this.sanitizeMcpBridgeResult({
+        isError: false,
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(
+              {
+                server: serverKey,
+                description: meta?.description ?? "",
+                instructions: meta?.instructions ?? "",
+                tools: defs.map((d) => ({ name: d.name, description: d.description })),
+              },
+              null,
+              2,
+            ),
+          },
+        ],
+      });
+    }
+
+    if (metaToolName === "mcp_get_tool_schema") {
+      const requested = new Set<string>();
+      if (typeof rawArgs.tool === "string" && rawArgs.tool.trim()) {
+        requested.add(rawArgs.tool.trim());
+      }
+      if (Array.isArray(rawArgs.tools)) {
+        for (const item of rawArgs.tools) {
+          if (typeof item === "string" && item.trim()) requested.add(item.trim());
+        }
+      }
+      const defsByName = new Map(defs.map((d) => [d.name, d]));
+      let selected: typeof defs;
+      if (requested.size === 0) {
+        selected = defs;
+      } else {
+        const missing = [...requested].filter((t) => !defsByName.has(t));
+        if (missing.length > 0) {
+          return errOut(`Unknown tool(s) on ${serverKey}: ${missing.join(", ")}`);
+        }
+        selected = [...requested].map((t) => defsByName.get(t)!);
+      }
+      return this.sanitizeMcpBridgeResult({
+        isError: false,
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(
+              {
+                server: serverKey,
+                tools: selected.map((d) => this.stripLeaseTokenFromSchema(d)),
+              },
+              null,
+              2,
+            ),
+          },
+        ],
+      });
+    }
+
+    const targetTool = typeof rawArgs.tool === "string" ? rawArgs.tool.trim() : "";
+    if (!targetTool || !defs.some((d) => d.name === targetTool)) {
+      return errOut(
+        `Unknown tool "${targetTool}" on ${serverKey}. Available: ${defs.map((d) => d.name).join(", ")}`,
+      );
+    }
+    const nestedRaw = rawArgs.arguments;
+    if (
+      nestedRaw !== undefined &&
+      (!nestedRaw || typeof nestedRaw !== "object" || Array.isArray(nestedRaw))
+    ) {
+      return errOut(`arguments for ${serverKey}.${targetTool} must be a JSON object.`);
+    }
+    const nestedArgs = (nestedRaw as Record<string, unknown> | undefined) ?? {};
+    if (combinedSignal.aborted) return errOut("Muse lease aborted.");
+    return this.executeBuiltinToolCall(lease, targetTool, nestedArgs, combinedSignal);
   }
 
   private async executeTool(
@@ -5749,36 +6487,40 @@ export class MuseService {
 
       case "skill_list":
       case "skill_read":
-      case "skill_read_file": {
-        const stored = this.getStoredConfig();
-        if (!isSkillsMcpEnabled(stored)) {
-          return errOut("studio_skills is disabled in K Studio Settings.");
+      case "skill_read_file":
+      case "search_conversations":
+      case "get_conversation":
+      case "read_conversation_turn":
+      case "todo_list":
+      case "todo_write":
+      case "suggest_next_steps":
+        return this.executeBuiltinToolCall(lease, name, rawArgs, combinedSignal);
+
+      case "mcp_get_server_info":
+      case "mcp_get_tool_schema":
+      case "mcp_call_tool": {
+        const builtinResult = await this.tryHandleBuiltinMetaTool(
+          lease,
+          name,
+          rawArgs,
+          combinedSignal,
+        );
+        if (builtinResult) return builtinResult;
+        if (!this.extMcpProxy) {
+          return errOut("External MCP bridge is unavailable.");
+        }
+        if (!lease.extMcpToken) {
+          return errOut("No external or on-demand MCP servers are active for this Muse turn.");
         }
         if (combinedSignal.aborted) return errOut("Muse lease aborted.");
-        const accessCtx = {
-          projectTarget: {
-            kind: "remote" as const,
-            nodeId: lease.nodeId,
-            projectPath: lease.projectPath,
-            projectId: lease.projectId,
-          },
-          stored,
-          sfClient: lease.sf,
-          redactContext: this.redactContext,
-          strictMuseRedaction: true,
-          widgetsAvailable: false,
-          todosAvailable: false,
-          signal: combinedSignal,
-        };
-        const res =
-          name === "skill_list"
-            ? await skillList(accessCtx, rawArgs)
-            : name === "skill_read"
-              ? await skillRead(accessCtx, rawArgs)
-              : await skillReadFile(accessCtx, rawArgs);
+        const res = await this.extMcpProxy.invokeLazyToolByToken(
+          lease.extMcpToken,
+          name,
+          rawArgs,
+          combinedSignal,
+        );
         if (combinedSignal.aborted) return errOut("Muse lease aborted.");
-        if (!res.ok) return errOut(res.error);
-        return mcpToolOk(redactObjectDeep(res.payload, this.redactContext));
+        return this.sanitizeMcpBridgeResult(res);
       }
 
       default:

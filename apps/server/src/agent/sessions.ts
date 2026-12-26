@@ -47,6 +47,8 @@ import { fetchNoRedirect } from "../claude-code/providers/shared.js";
 import { loadStoredConfig } from "../config.js";
 import type { StudioRepository } from "../db/repository.js";
 import {
+  isBuiltinMcpEnabled,
+  resolveMuseMcpContext,
   resolveMuseSkillContext,
   resolveTurnExtensions,
   type SkillProjectTarget,
@@ -249,7 +251,7 @@ function todoPromptBlock(): string {
 
 export function formatActiveTodosTurnBlock(
   items: SessionTodoItem[],
-  opts?: { mode?: "eager" | "lazy" | "readonly" },
+  opts?: { mode?: "eager" | "lazy" | "muse" | "readonly" },
 ): string {
   const openItems = items.filter(
     (it) => it.status === "pending" || it.status === "in_progress" || it.status === "blocked",
@@ -302,6 +304,10 @@ export function formatActiveTodosTurnBlock(
   } else if (mode === "lazy") {
     lines.push(
       "Update via `studio_mcp:mcp_call_tool` (`server=\"studio_todo\"`, `tool=\"todo_write\"`, `arguments={mode:\"merge\",items:[...]}`) without dropping open items.",
+    );
+  } else if (mode === "muse") {
+    lines.push(
+      'Update via `todo_write` on connector `k-studio` (`mode="merge"`, with `leaseToken`) without dropping open items.',
     );
   } else {
     lines.push("Tracked by the user in this session (studio_todo MCP is unavailable/disabled for this turn).");
@@ -662,7 +668,9 @@ export class AgentSessionManager {
   private readonly queueDrainTimers = new Map<string, NodeJS.Timeout>();
   private readonly deletingSessions = new Set<string>();
   private readonly lastMuseMandatoryRulesFingerprint = new Map<string, string>();
+  private readonly lastMuseWorkspaceContextFingerprint = new Map<string, string>();
   private readonly musePartialMandatoryRulesSessions = new Set<string>();
+  private readonly lastMuseMcpFingerprint = new Map<string, string>();
   private readonly subscribers = new Set<(event: StudioEvent) => void>();
   private readonly registry: AdapterRegistry;
   private readonly repo: StudioRepository;
@@ -1737,7 +1745,9 @@ export class AgentSessionManager {
       this.taskServices?.agyManager?.forgetSession(sessionId);
     }
     this.lastMuseMandatoryRulesFingerprint.delete(sessionId);
+    this.lastMuseWorkspaceContextFingerprint.delete(sessionId);
     this.musePartialMandatoryRulesSessions.delete(sessionId);
+    this.lastMuseMcpFingerprint.delete(sessionId);
 
     const removed = detail.turns.filter((t) => t.seq >= target.seq);
     const remaining = detail.turns.filter((t) => t.seq < target.seq);
@@ -1880,7 +1890,9 @@ export class AgentSessionManager {
         await this.taskServices?.agyManager?.closeSession(id);
         this.taskServices?.agyManager?.forgetSession(id);
         this.lastMuseMandatoryRulesFingerprint.delete(id);
+        this.lastMuseWorkspaceContextFingerprint.delete(id);
         this.musePartialMandatoryRulesSessions.delete(id);
+        this.lastMuseMcpFingerprint.delete(id);
         await this.taskServices?.taskManager.killSessionTasks(id);
         this.taskServices?.scheduleManager.cancelSessionJobs(id);
         this.taskServices?.wakeupDispatcher.clearSession(id);
@@ -3298,11 +3310,40 @@ export class AgentSessionManager {
         const prevRulesFp = initialMuseThreadId
           ? this.lastMuseMandatoryRulesFingerprint.get(session.id)
           : undefined;
+        const prevWorkspaceFp = initialMuseThreadId
+          ? this.lastMuseWorkspaceContextFingerprint.get(session.id)
+          : undefined;
+        const prevMcpFp = initialMuseThreadId
+          ? this.lastMuseMcpFingerprint.get(session.id)
+          : undefined;
         const hadPartialRules = Boolean(
           initialMuseThreadId && this.musePartialMandatoryRulesSessions.has(session.id),
         );
+        const stored = loadStoredConfig();
+        const museWidgetsAvailable = Boolean(
+          session.sessionType !== "sub" &&
+            museSvc?.hasWidgetMcp() &&
+            isBuiltinMcpEnabled(stored, "studio_widgets"),
+        );
+        const museTodosAvailable = Boolean(
+          museSvc?.hasTodoMcp() && isBuiltinMcpEnabled(stored, "studio_todo"),
+        );
+        const museConversationsAvailable = Boolean(
+          museSvc?.hasConversationsMcp() && isBuiltinMcpEnabled(stored, "studio_conversations"),
+        );
+        const museTasksAvailable = Boolean(
+          museSvc?.hasTaskMcp() && isBuiltinMcpEnabled(stored, "studio_tasks"),
+        );
+        const museExtMcpAvailable = Boolean(museSvc?.hasExtMcpProxy());
+        const museNodeRecord = session.nodeId
+          ? await sf.getNode(session.nodeId).catch(() => null)
+          : null;
+        const museNodeName = museNodeRecord?.name ?? session.nodeId ?? undefined;
+        const museNodePlatform = museNodeRecord?.platform ?? museNodeRecord?.os ?? null;
+        const museWorkDir = fs.existsSync(session.workDir) ? session.workDir : "";
         let usedFreshMuseThread = !initialMuseThreadId;
         let museExt: Awaited<ReturnType<typeof resolveMuseSkillContext>> | null = null;
+        let museMcp: Awaited<ReturnType<typeof resolveMuseMcpContext>> | null = null;
         try {
           museExt = await resolveMuseSkillContext({
             prompt: params.prompt,
@@ -3312,11 +3353,15 @@ export class AgentSessionManager {
               projectPath: project.path,
               projectId: project.id,
             },
-            stored: loadStoredConfig(),
+            stored,
             sfClient: sf,
             redactContext: this.obs?.redactContext,
+            widgetsAvailable: museWidgetsAvailable,
+            todosAvailable: museTodosAvailable,
             previousMandatoryRulesFingerprint: prevRulesFp,
+            previousWorkspaceContextFingerprint: prevWorkspaceFp,
             hadPriorPartialMandatoryRules: hadPartialRules,
+            forceRefresh: true,
             signal: abortController.signal,
           });
           if (museExt.projectSkillsError) {
@@ -3335,6 +3380,47 @@ export class AgentSessionManager {
             { traceId, sessionId: session.id, turnId, adapterId: params.adapterId },
           );
         }
+        try {
+          museMcp = await resolveMuseMcpContext({
+            prompt: params.prompt,
+            projectTarget: {
+              kind: "remote",
+              nodeId: session.nodeId!,
+              projectPath: project.path,
+              projectId: project.id,
+            },
+            nodeId: session.nodeId ?? undefined,
+            stored,
+            sfClient: sf,
+            redactContext: this.obs?.redactContext,
+            signal: abortController.signal,
+            previousMcpFingerprint: prevMcpFp,
+            conversationsAvailable: museConversationsAvailable,
+            todoAvailable: museTodosAvailable,
+            widgetsAvailable: museWidgetsAvailable,
+            tasksAvailable: museTasksAvailable,
+            extMcpAvailable: museExtMcpAvailable,
+          });
+          if (museMcp.projectMcpError) {
+            this.obs?.bus.warn(
+              "agent",
+              "muse.mcp_scan_failed",
+              `Failed to resolve project MCP config for Muse: ${museMcp.projectMcpError}`,
+              { traceId, sessionId: session.id, turnId, adapterId: params.adapterId },
+            );
+          }
+        } catch (mcpErr) {
+          this.obs?.bus.warn(
+            "agent",
+            "muse.mcp_resolve_failed",
+            `Muse MCP context resolution failed: ${mcpErr instanceof Error ? mcpErr.message : String(mcpErr)}`,
+            { traceId, sessionId: session.id, turnId, adapterId: params.adapterId },
+          );
+        }
+        const museTodosContext = formatActiveTodosTurnBlock(
+          this.repo.listSessionTodos(session.id),
+          { mode: museTodosAvailable ? "muse" : "readonly" },
+        );
         let museHandoverContext: string | undefined;
         if (!initialMuseThreadId) {
           const museCompaction = this.repo.getSessionCompactionState(session.id);
@@ -3351,6 +3437,7 @@ export class AgentSessionManager {
           }
         }
         let sentWorkspaceContext = false;
+        let sentMcpContext = false;
         const invokeMuse = (threadId: string | undefined, handover: string | undefined) => {
           const scanCompleteForRules = Boolean(
             museExt &&
@@ -3364,13 +3451,23 @@ export class AgentSessionManager {
               (!threadId ||
                 museExt.mandatoryRulesFingerprint !== prevRulesFp ||
                 museExt.rulesRemovedNotice ||
+                museExt.workspaceContextRemovedNotice ||
+                (scanCompleteForRules && museExt.workspaceContextFingerprint !== prevWorkspaceFp) ||
                 (hadPartialRules && scanCompleteForRules)),
           );
           const combinedWorkspaceContext = shouldSendWorkspaceContext ? museExt!.workspaceContext : "";
           sentWorkspaceContext = Boolean(combinedWorkspaceContext);
+          const shouldSendMcpContext = Boolean(
+            museMcp &&
+              museMcp.mcpContext &&
+              (!threadId || museMcp.mcpFingerprint !== prevMcpFp || museMcp.mcpRemovedNotice),
+          );
+          const combinedMcpContext = shouldSendMcpContext ? museMcp!.mcpContext : "";
+          sentMcpContext = Boolean(combinedMcpContext);
           const museInput = {
             sessionId: session.id,
             turnId,
+            turnSeq: storedTurn.seq,
             accountId: resolvedAccountId,
             prompt: params.prompt,
             handoverContext: handover,
@@ -3378,8 +3475,17 @@ export class AgentSessionManager {
             base: project.path,
             projectId: project.id,
             projectName: project.name,
+            workDir: museWorkDir,
+            nodeName: museNodeName,
+            nodePlatform: museNodePlatform,
+            permissionMode: params.permissionMode,
             workspaceSkillsContext: combinedWorkspaceContext || undefined,
             activatedSkillsContext: museExt?.activatedSkillsContext || undefined,
+            mcpContext: combinedMcpContext || undefined,
+            activatedMcpContext: museMcp?.activatedMcpContext || undefined,
+            todosContext: museTodosContext || undefined,
+            mcpBridgeServers: museMcp?.bridgeServers ?? undefined,
+            includeTasksMcp: museTasksAvailable,
             externalSessionId: threadId,
             node: session.nodeId!,
             sf,
@@ -3511,6 +3617,29 @@ export class AgentSessionManager {
           } else if (usedFreshMuseThread && !museExt.mandatoryRulesFingerprint) {
             this.lastMuseMandatoryRulesFingerprint.delete(session.id);
             this.musePartialMandatoryRulesSessions.delete(session.id);
+          }
+          if (scanCompleteForRules) {
+            if (sentWorkspaceContext && museExt.workspaceContextFingerprint) {
+              this.lastMuseWorkspaceContextFingerprint.set(
+                session.id,
+                museExt.workspaceContextFingerprint,
+              );
+            } else if (
+              (sentWorkspaceContext && !museExt.workspaceContextFingerprint) ||
+              (usedFreshMuseThread && !museExt.workspaceContextFingerprint)
+            ) {
+              this.lastMuseWorkspaceContextFingerprint.delete(session.id);
+            }
+          }
+        }
+        if (museMcp && !museMcp.projectMcpError) {
+          if (sentMcpContext && museMcp.mcpFingerprint) {
+            this.lastMuseMcpFingerprint.set(session.id, museMcp.mcpFingerprint);
+          } else if (
+            (sentMcpContext && !museMcp.mcpFingerprint) ||
+            (usedFreshMuseThread && !museMcp.mcpFingerprint)
+          ) {
+            this.lastMuseMcpFingerprint.delete(session.id);
           }
         }
         if (museRes?.threadId) nextExternalSessionId = museRes.threadId;

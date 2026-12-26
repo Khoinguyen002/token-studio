@@ -4537,9 +4537,13 @@ export async function resolveTurnExtensions(params: {
   };
 }
 
-export function isSkillsMcpEnabled(stored: StoredConfig): boolean {
+export function isBuiltinMcpEnabled(stored: StoredConfig, name: string): boolean {
   const builtins = applyBuiltinMcpPrefs(getBuiltinMcpServers(), stored);
-  return builtins.some((b) => b.name === "studio_skills" && b.enabled);
+  return builtins.some((b) => b.name === name && b.enabled);
+}
+
+export function isSkillsMcpEnabled(stored: StoredConfig): boolean {
+  return isBuiltinMcpEnabled(stored, "studio_skills");
 }
 
 export interface MuseSkillContextResult {
@@ -4547,8 +4551,10 @@ export interface MuseSkillContextResult {
   workspaceContext: string;
   activatedSkillsContext: string;
   mandatoryRulesFingerprint: string;
+  workspaceContextFingerprint: string;
   mandatoryRulesIncluded: boolean;
   rulesRemovedNotice: boolean;
+  workspaceContextRemovedNotice: boolean;
   rulesCapped: boolean;
   discoveryIncomplete: boolean;
   projectDiscoveryIncomplete: boolean;
@@ -4558,7 +4564,7 @@ export interface MuseSkillContextResult {
 
 /**
  * Lightweight skill & rule resolver for Muse turns (does NOT trigger external MCP discovery).
- * Excludes `quick-reply-options` and `todo-checklist` since Muse lacks those tools.
+ * Includes `quick-reply-options` / `todo-checklist` only when the corresponding Muse tools are available.
  * H5: Uses strict `redactMuseText` on full content BEFORE parsing/truncating descriptions.
  * M7: Budgets `[MANDATORY RULES]` (and `[MANDATORY RULES UPDATE]` removal notice) first so a long skill index never drops/truncates them.
  */
@@ -4568,8 +4574,12 @@ export async function resolveMuseSkillContext(params: {
   stored: StoredConfig;
   sfClient?: RemoteSkillFsClient;
   redactContext?: RedactContext;
+  widgetsAvailable?: boolean;
+  todosAvailable?: boolean;
   previousMandatoryRulesFingerprint?: string;
+  previousWorkspaceContextFingerprint?: string;
   hadPriorPartialMandatoryRules?: boolean;
+  forceRefresh?: boolean;
   signal?: AbortSignal;
 }): Promise<MuseSkillContextResult> {
   const skillsMcpEnabled = isSkillsMcpEnabled(params.stored);
@@ -4578,7 +4588,7 @@ export async function resolveMuseSkillContext(params: {
     { skillPrefs: params.stored.skillPrefs, rulePrefs: params.stored.rulePrefs },
     {
       sfClient: params.sfClient,
-      forceRefresh: false,
+      forceRefresh: Boolean(params.forceRefresh),
       signal: params.signal,
     },
   );
@@ -4598,9 +4608,14 @@ export async function resolveMuseSkillContext(params: {
     return formatShortIndexDescription(strictRedact(rawDesc));
   };
 
+  const widgetsAvailable = Boolean(params.widgetsAvailable);
+  const todosAvailable = Boolean(params.todosAvailable);
   const enabledSkills = discovered.skills.filter((s) => s.enabled);
   const enabledRules = discovered.rules.filter(
-    (r) => r.enabled && r.name !== "quick-reply-options" && r.name !== "todo-checklist",
+    (r) =>
+      r.enabled &&
+      (r.name !== "quick-reply-options" || widgetsAvailable) &&
+      (r.name !== "todo-checklist" || todosAvailable),
   );
   const mandatoryRules = enabledRules.filter((r) => r.loadMode === "always");
   const onDemandRules = enabledRules.filter((r) => r.loadMode !== "always");
@@ -4717,6 +4732,23 @@ export async function resolveMuseSkillContext(params: {
       !discovered.discoveryIncomplete &&
       !rulesCapped,
   );
+  const activeWorkspaceSignature =
+    mandatoryRulesFingerprint || indexBlock
+      ? `${mandatoryRulesFingerprint}\0${indexBlock}`
+      : "";
+  const workspaceContextFingerprint = activeWorkspaceSignature
+    ? crypto.createHash("sha256").update(activeWorkspaceSignature).digest("hex")
+    : "";
+  const workspaceContextRemovedNotice = Boolean(
+    !rulesRemoved &&
+      !mandatoryRulesFingerprint &&
+      !indexBlock &&
+      params.previousWorkspaceContextFingerprint &&
+      !discovered.projectSkillsError &&
+      !discovered.projectRulesError &&
+      !discovered.discoveryIncomplete &&
+      !rulesCapped,
+  );
 
   let mandatoryBlock = "";
   if (mandatoryRules.length > 0) {
@@ -4766,6 +4798,9 @@ export async function resolveMuseSkillContext(params: {
       indexBlock.length <= MAX_MUSE_WORKSPACE_CONTEXT_CHARS
         ? indexBlock
         : `${indexBlock.slice(0, Math.max(0, MAX_MUSE_WORKSPACE_CONTEXT_CHARS - truncMarker.length))}${truncMarker}`;
+  } else if (workspaceContextRemovedNotice) {
+    workspaceContext =
+      "[WORKSPACE SKILLS & RULES UPDATE]\nAll previously listed workspace skills and on-demand rules have been removed or disabled.";
   }
 
   return {
@@ -4773,14 +4808,361 @@ export async function resolveMuseSkillContext(params: {
     workspaceContext,
     activatedSkillsContext,
     mandatoryRulesFingerprint,
+    workspaceContextFingerprint,
     mandatoryRulesIncluded,
     rulesRemovedNotice: rulesRemoved,
+    workspaceContextRemovedNotice,
     rulesCapped,
     discoveryIncomplete: discovered.discoveryIncomplete,
     projectDiscoveryIncomplete: discovered.projectDiscoveryIncomplete,
     explicitlyInvokedSkills: explicitSkills.map((s) => strictRedact(s.name)),
     projectSkillsError: discovered.projectSkillsError
       ? strictRedact(discovered.projectSkillsError)
+      : undefined,
+  };
+}
+
+export interface MuseMcpContextResult {
+  bridgeServers: McpServerRuntimeConfig[];
+  mcpContext: string;
+  activatedMcpContext: string;
+  mcpFingerprint: string;
+  mcpRemovedNotice: boolean;
+  enabledBuiltins: {
+    conversations: boolean;
+    todo: boolean;
+    widgets: boolean;
+    tasks: boolean;
+    sf: boolean;
+    skills: boolean;
+  };
+  projectMcpError?: string;
+}
+
+const MAX_MUSE_MCP_CONTEXT_CHARS = 12_000;
+const MAX_MUSE_ACTIVATED_MCP_CHARS = 16_000;
+
+/**
+ * Resolves full MCP context for Muse turns (built-in toggles, external/custom MCP servers,
+ * studio_sf endpoint, and explicit `/mcp:<name>` or `/<alias>` activation).
+ * All descriptions and instructions pass through strict `redactMuseText`.
+ */
+export async function resolveMuseMcpContext(params: {
+  prompt: string;
+  projectTarget?: SkillProjectTarget;
+  nodeId?: string;
+  stored: StoredConfig;
+  sfClient?: RemoteSkillFsClient;
+  redactContext?: RedactContext;
+  signal?: AbortSignal;
+  previousMcpFingerprint?: string;
+  conversationsAvailable?: boolean;
+  todoAvailable?: boolean;
+  widgetsAvailable?: boolean;
+  tasksAvailable?: boolean;
+  extMcpAvailable?: boolean;
+}): Promise<MuseMcpContextResult> {
+  const strictRedact = (raw: string): string =>
+    raw ? redactMuseText(raw, params.redactContext).text : "";
+
+  const builtinPublicServers = applyBuiltinMcpPrefs(getBuiltinMcpServers(), params.stored);
+  const isEnabled = (name: string) =>
+    builtinPublicServers.some((b) => b.name === name && b.enabled);
+
+  const scope: McpScope = params.projectTarget
+    ? "project"
+    : params.nodeId
+      ? "node"
+      : "global";
+  const effectiveNodeId =
+    params.nodeId ??
+    (params.projectTarget?.kind === "remote" ? params.projectTarget.nodeId : undefined);
+
+  const resolvedMcp = await resolveScopedMcpServers({
+    scope,
+    nodeId: effectiveNodeId,
+    projectId: params.projectTarget?.projectId,
+    projectTarget: params.projectTarget,
+    stored: params.stored,
+    sfClient: params.sfClient,
+    forceRefresh: true,
+    signal: params.signal,
+  });
+
+  const effectivePublicByName = new Map(
+    resolvedMcp.effectiveServers.map((s) => [s.name.toLowerCase(), s]),
+  );
+  const bridgeServers: McpServerRuntimeConfig[] = resolvedMcp.runtimeServers.map((s) => ({
+    ...s,
+    enabledForTurn: false,
+  }));
+
+  const sfEndpoint = (
+    params.sfClient as
+      | (RemoteSkillFsClient & {
+          getMcpEndpoint?: () => { url: string; headers: Record<string, string> } | undefined;
+        })
+      | undefined
+  )?.getMcpEndpoint?.();
+  const sfMeta = builtinPublicServers.find((b) => b.name === "studio_sf");
+  const sfIncluded = Boolean(
+    sfEndpoint &&
+      sfMeta?.enabled !== false &&
+      !bridgeServers.some((s) => s.name.toLowerCase() === "studio_sf"),
+  );
+  if (sfIncluded && sfEndpoint) {
+    bridgeServers.push({
+      name: "studio_sf",
+      transport: "http",
+      enabledForTurn: false,
+      runOn: "hub",
+      scope: "global",
+      source: "builtin",
+      alias: sfMeta?.alias,
+      description: sfMeta?.description,
+      url: sfEndpoint.url,
+      headers: sfEndpoint.headers,
+      instructions: sfMeta?.instructions,
+      cachedTools: sfMeta?.cachedTools,
+    });
+    effectivePublicByName.set("studio_sf", {
+      ...(sfMeta as PublicMcpServerConfig),
+      url: sfEndpoint.url,
+    });
+  }
+
+  const enabledBuiltins = {
+    conversations: Boolean(params.conversationsAvailable && isEnabled("studio_conversations")),
+    todo: Boolean(params.todoAvailable && isEnabled("studio_todo")),
+    widgets: Boolean(params.widgetsAvailable && isEnabled("studio_widgets")),
+    tasks: Boolean(params.tasksAvailable && isEnabled("studio_tasks")),
+    sf: Boolean(
+      params.extMcpAvailable &&
+        (sfIncluded || bridgeServers.some((s) => s.name.toLowerCase() === "studio_sf")),
+    ),
+    skills: isEnabled("studio_skills"),
+  };
+
+  // Explicit `/mcp:<name>` and `/<alias>` activation matching resolveTurnExtensions
+  const bridgeByName = new Map(bridgeServers.map((s) => [s.name.toLowerCase(), s]));
+  const mcpByAlias = new Map<string, PublicMcpServerConfig>();
+  for (const srv of resolvedMcp.effectiveServers) {
+    if (!srv.enabled || srv.needsApproval) continue;
+    const alias = srv.alias?.trim().toLowerCase();
+    if (alias && !mcpByAlias.has(alias)) mcpByAlias.set(alias, srv);
+  }
+  for (const builtinSrv of builtinPublicServers) {
+    if (!builtinSrv.enabled) continue;
+    const alias = builtinSrv.alias?.trim().toLowerCase();
+    if (alias && !mcpByAlias.has(alias)) mcpByAlias.set(alias, builtinSrv);
+  }
+
+  const activatedInstructionMcps: PublicMcpServerConfig[] = [];
+  const seenActivated = new Set<string>();
+  const tokenRegex = /(?:^|\s)\/([a-zA-Z0-9_.:-]+)(?=\s|$|[.,!?;:])/g;
+  let match: RegExpExecArray | null;
+  while ((match = tokenRegex.exec(params.prompt)) !== null) {
+    const raw = match[1]!;
+    const lower = raw.toLowerCase();
+    if (lower.startsWith("mcp:")) {
+      const rest = raw.slice(4);
+      const colonIdx = rest.indexOf(":");
+      const srvKey = (colonIdx === -1 ? rest : rest.slice(0, colonIdx)).toLowerCase();
+      const server = bridgeByName.get(srvKey);
+      if (server) {
+        const pub = effectivePublicByName.get(server.name.toLowerCase());
+        if (pub && !seenActivated.has(pub.name)) {
+          seenActivated.add(pub.name);
+          activatedInstructionMcps.push(pub);
+        }
+      } else {
+        const builtinPub = builtinPublicServers.find(
+          (b) => b.enabled && b.name.toLowerCase() === srvKey,
+        );
+        if (builtinPub && !seenActivated.has(builtinPub.name)) {
+          seenActivated.add(builtinPub.name);
+          activatedInstructionMcps.push(builtinPub);
+        }
+      }
+      continue;
+    }
+    const aliased = mcpByAlias.get(lower);
+    if (aliased && !seenActivated.has(aliased.name)) {
+      seenActivated.add(aliased.name);
+      activatedInstructionMcps.push(aliased);
+    }
+  }
+
+  let activatedMcpContext = "";
+  const mcpInstructionBlocks = activatedInstructionMcps
+    .filter((srv) => Boolean(srv.instructions?.trim()))
+    .map((srv) => {
+      const safeName = escapeXmlAttr(strictRedact(srv.name));
+      const aliasAttr = srv.alias
+        ? ` alias="${escapeXmlAttr(strictRedact(srv.alias))}"`
+        : "";
+      return `<activated_mcp name="${safeName}"${aliasAttr}>\n${strictRedact(srv.instructions!.trim())}\n</activated_mcp>`;
+    });
+  if (mcpInstructionBlocks.length > 0) {
+    const invokedLabels = activatedInstructionMcps
+      .filter((srv) => Boolean(srv.instructions?.trim()))
+      .map((srv) => strictRedact(srv.alias ? `/${srv.alias}` : `/mcp:${srv.name}`));
+    const rawActivated = [
+      "[ACTIVATED MCP — MANDATORY INSTRUCTIONS]",
+      `The user explicitly invoked: ${invokedLabels.join(", ")}.`,
+      "Follow the instructions below for this turn using the corresponding tool(s) on connector `k-studio` (with `leaseToken`).",
+      "",
+      mcpInstructionBlocks.join("\n\n"),
+    ].join("\n");
+    activatedMcpContext =
+      rawActivated.length > MAX_MUSE_ACTIVATED_MCP_CHARS
+        ? `${rawActivated.slice(0, MAX_MUSE_ACTIVATED_MCP_CHARS)}\n\n[Truncated at ${MAX_MUSE_ACTIVATED_MCP_CHARS} chars]`
+        : rawActivated;
+  }
+
+  // Build compact catalog of enabled direct tools + bridge MCP servers
+  const sectionLines: string[] = [];
+  const directLines: string[] = [];
+  if (enabledBuiltins.conversations) {
+    directLines.push(
+      "- `studio_conversations` (direct or via `mcp_call_tool` `server: \"studio_conversations\"`): `search_conversations`, `get_conversation`, `read_conversation_turn` — search/read K Studio Hub conversations (always pass `leaseToken`; omit `includeLlmTrace` unless debugging).",
+    );
+  }
+  if (enabledBuiltins.todo) {
+    directLines.push(
+      "- `studio_todo` (direct or via `mcp_call_tool` `server: \"studio_todo\"`): `todo_list`, `todo_write` — persistent per-session todo checklist on the Hub (always pass `leaseToken`).",
+    );
+  }
+  if (enabledBuiltins.widgets) {
+    directLines.push(
+      "- `studio_widgets` (direct or via `mcp_call_tool` `server: \"studio_widgets\"`): `suggest_next_steps` — attach 2–4 clickable quick-reply options once after final text (always pass `leaseToken`).",
+    );
+  }
+  if (enabledBuiltins.skills && params.extMcpAvailable) {
+    directLines.push(
+      "- `studio_skills` (direct or via `mcp_call_tool` `server: \"studio_skills\"`): `skill_list`, `skill_read`, `skill_read_file` — read K Studio skills, on-demand rules, and supporting files (always pass `leaseToken`).",
+    );
+  }
+
+  const bridgeSummaryEntries: Array<{
+    name: string;
+    transport: string;
+    runOn: string;
+    scope: string;
+    description?: string;
+    instructions?: string;
+    cachedTools?: McpToolSummary[];
+  }> = [];
+
+  if (params.extMcpAvailable) {
+    for (const s of bridgeServers) {
+      const pub = effectivePublicByName.get(s.name.toLowerCase());
+      bridgeSummaryEntries.push({
+        name: s.name,
+        transport: s.transport,
+        runOn: s.runOn,
+        scope: s.scope,
+        description: s.description ?? pub?.description,
+        instructions: s.instructions ?? pub?.instructions,
+        cachedTools: s.cachedTools,
+      });
+    }
+    if (enabledBuiltins.tasks) {
+      const tasksMeta = builtinPublicServers.find((b) => b.name === "studio_tasks");
+      if (tasksMeta) {
+        bridgeSummaryEntries.push({
+          name: "studio_tasks",
+          transport: tasksMeta.transport,
+          runOn: tasksMeta.runOn,
+          scope: tasksMeta.scope,
+          description: tasksMeta.description,
+          instructions: tasksMeta.instructions,
+          cachedTools: tasksMeta.cachedTools,
+        });
+      }
+    }
+  }
+  bridgeSummaryEntries.sort((a, b) => a.name.localeCompare(b.name));
+
+  if (directLines.length > 0 || bridgeSummaryEntries.length > 0) {
+    sectionLines.push("[AVAILABLE MCP SERVERS (connector k-studio)]");
+    if (directLines.length > 0) {
+      sectionLines.push(...directLines);
+    }
+    if (bridgeSummaryEntries.length > 0) {
+      if (directLines.length > 0) sectionLines.push("");
+      sectionLines.push(
+        "On-demand & external MCP servers (invoke via `mcp_get_server_info`, `mcp_get_tool_schema`, `mcp_call_tool` on connector `k-studio`, always passing `leaseToken`):",
+      );
+      for (const item of bridgeSummaryEntries) {
+        const cachedNames = (item.cachedTools ?? []).map((t) => strictRedact(t.name)).slice(0, 25);
+        const toolsNote =
+          cachedNames.length > 0
+            ? `tools: ${cachedNames.join(", ")}${(item.cachedTools?.length ?? 0) > 25 ? ", …" : ""}`
+            : "call mcp_get_tool_schema to inspect tools";
+        const rawDesc =
+          item.description?.trim() ||
+          (item.instructions ?? "")
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .find((l) => l.length > 0 && !l.startsWith("#")) ||
+          "";
+        const shortDesc = rawDesc ? formatShortIndexDescription(strictRedact(rawDesc), 140) : "";
+        const descPart = shortDesc ? `${shortDesc} | ` : "";
+        sectionLines.push(
+          `- ${strictRedact(item.name)} (${item.transport}, ${item.runOn}, ${item.scope}): ${descPart}${toolsNote}`,
+        );
+      }
+    }
+    if (enabledBuiltins.sf && sfMeta?.loadMode === "always" && sfMeta.instructions?.trim()) {
+      sectionLines.push(
+        "",
+        `[SSH-FLEET (studio_sf via mcp_call_tool)]`,
+        strictRedact(sfMeta.instructions.trim()),
+      );
+    }
+    if (enabledBuiltins.conversations) {
+      sectionLines.push(
+        "",
+        "[HUB CONVERSATIONS (studio_conversations)]",
+        "Prefer `search_conversations` / `get_conversation` / `read_conversation_turn` (with `leaseToken`). Only read other conversations when requested by the user.",
+      );
+    }
+    if (enabledBuiltins.tasks) {
+      sectionLines.push(
+        "",
+        "[BACKGROUND TASKS & SCHEDULES (studio_tasks via mcp_call_tool)]",
+        "Use `mcp_call_tool` with `server: \"studio_tasks\"` (`run_background_command`, `manage_task`, `schedule`, `conversation_search`, `conversation_read_turn`) and `leaseToken`.",
+      );
+    }
+  }
+
+  const mcpRemovedNotice = Boolean(
+    sectionLines.length === 0 &&
+      params.previousMcpFingerprint &&
+      !resolvedMcp.projectMcpError,
+  );
+  const rawMcpContext = mcpRemovedNotice
+    ? "[AVAILABLE MCP SERVERS UPDATE]\nAll previously listed optional MCP servers have been disabled or removed. Do not call previously listed optional MCP servers unless re-supplied."
+    : sectionLines.join("\n");
+  const mcpContext =
+    rawMcpContext.length > MAX_MUSE_MCP_CONTEXT_CHARS
+      ? `${rawMcpContext.slice(0, MAX_MUSE_MCP_CONTEXT_CHARS)}\n\n[Truncated at ${MAX_MUSE_MCP_CONTEXT_CHARS} chars]`
+      : rawMcpContext;
+  const mcpFingerprint =
+    !mcpRemovedNotice && sectionLines.length > 0 && mcpContext
+      ? crypto.createHash("sha256").update(mcpContext).digest("hex")
+      : "";
+
+  return {
+    bridgeServers,
+    mcpContext,
+    activatedMcpContext,
+    mcpFingerprint,
+    mcpRemovedNotice,
+    enabledBuiltins,
+    projectMcpError: resolvedMcp.projectMcpError
+      ? strictRedact(resolvedMcp.projectMcpError)
       : undefined,
   };
 }

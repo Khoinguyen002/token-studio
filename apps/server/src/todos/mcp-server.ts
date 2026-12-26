@@ -308,6 +308,18 @@ export class TodoMcpServer {
     return mcpToolErr(`Unknown tool: ${toolName}`);
   }
 
+  async invokeTool(
+    ctx: { sessionId: string; turnId: string; turnSeq?: number },
+    toolName: string,
+    rawArgs: unknown,
+  ): Promise<ReturnType<typeof mcpToolOk>> {
+    return this.handleToolCall(
+      { token: "", sessionId: ctx.sessionId, turnId: ctx.turnId, turnSeq: ctx.turnSeq },
+      toolName,
+      rawArgs,
+    );
+  }
+
   async handleRequest(c: Context): Promise<Response> {
     const hostHeader = c.req.header("host") ?? "";
     const hostName = hostHeader.split(":")[0]?.toLowerCase() ?? "";

@@ -1262,6 +1262,22 @@ export class ExtMcpProxy {
     };
   }
 
+  async invokeLazyToolByToken(
+    token: string,
+    toolName: string,
+    rawArgs: unknown,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    const ctx = token ? this.tokens.get(token) : undefined;
+    if (!ctx) {
+      return {
+        content: [{ type: "text", text: "Unauthorized or expired MCP bridge session." }],
+        isError: true,
+      };
+    }
+    return this.handleLazyToolCall(ctx, toolName, rawArgs, signal);
+  }
+
   async handleLazyBridgeRequest(c: Context): Promise<Response> {
     const auth = this.authorizeLoopbackRequest(c);
     if (!auth.ok) return auth.response;

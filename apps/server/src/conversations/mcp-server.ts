@@ -256,7 +256,7 @@ export class ConversationsMcpServer {
             nodeId: { type: "string", description: "Filter by remote node ID." },
             adapterId: {
               type: "string",
-              enum: ["claude-code", "codex", "codex-openai", "opencode", "acp", "agy-acp"],
+              enum: ["claude-code", "codex", "codex-openai", "opencode", "acp", "agy-acp", "muse"],
               description: "Filter by engine adapter ID.",
             },
             includeSubagents: {
@@ -802,6 +802,18 @@ export class ConversationsMcpServer {
     }
 
     return mcpToolErr(`Unknown tool: ${toolName}`);
+  }
+
+  async invokeTool(
+    ctx: { sessionId: string; turnId: string },
+    toolName: string,
+    rawArgs: unknown,
+  ): Promise<ReturnType<typeof mcpToolOk>> {
+    return this.handleToolCall(
+      { token: "", sessionId: ctx.sessionId, turnId: ctx.turnId },
+      toolName,
+      rawArgs,
+    );
   }
 
   async handleRequest(c: Context): Promise<Response> {
