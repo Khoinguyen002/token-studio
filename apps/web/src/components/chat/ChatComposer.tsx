@@ -282,14 +282,14 @@ export const MUSE_PERMISSION_MODES: Array<{
   {
     id: "plan",
     label: "Read-only",
-    desc: "Chỉ đọc file & điều phối subagent, không sửa code hay chạy lệnh",
+    desc: "Chỉ đọc file & điều phối subagent, không sửa code",
     icon: Lock,
     tone: "text-zinc-300",
   },
   {
     id: "acceptEdits",
     label: "Sandbox",
-    desc: "Tự sửa/xoá file trong dự án & chạy npm/pnpm trong Docker không mạng",
+    desc: "Tự sửa/xoá file & chạy npm/pnpm trong Docker không mạng",
     icon: Shield,
     tone: "text-amber-200/80",
   },
@@ -5892,43 +5892,53 @@ export const ChatComposer = memo(function ChatComposer({
                 </Button>
 
                 {openMenu === "mode" && (
-                  <div id={modeMenuId} role="menu" aria-label="Chế độ cấp quyền" className="agy-pop-in origin-bottom-left absolute left-2 bottom-full mb-2 w-80 max-w-[calc(100%-1rem)] sm:left-0 sm:max-w-[calc(100vw-2rem)] rounded-xl bg-agy-canvas border border-white/[0.12] shadow-[0_12px_32px_rgba(0,0,0,0.55)] p-1 z-40 space-y-px">
+                  <div id={modeMenuId} role="menu" aria-label="Chế độ cấp quyền" className="agy-pop-in origin-bottom-left absolute left-2 bottom-full z-40 mb-2 w-[min(21rem,calc(100vw-1rem))] rounded-2xl border border-white/[0.09] bg-agy-elevated p-1.5 shadow-[0_16px_40px_rgba(0,0,0,0.55)] sm:left-0">
+                    <div className="px-2.5 pt-1.5 pb-1 text-xs font-medium text-zinc-400">
+                      Chế độ cấp quyền
+                    </div>
+                    <div className="space-y-0.5">
                     {visibleModes.map((item) => {
                       const Icon = item.icon;
                       const selected = item.id === normalizedMode;
                       return (
-                        <Button
+                        <button
+                          type="button"
                           role="menuitemradio"
                           aria-checked={selected}
                           key={item.id}
-                          variant="bare"
-                          size="auto"
-                          fullWidth
-                          align="start"
                           onClick={() => {
                             setPermissionMode(item.id);
                             onUpdatePrefs({ permissionMode: item.id });
                             setOpenMenu(null);
                           }}
-                          className={`px-3 py-2.5 sm:px-2.5 sm:py-2 text-left gap-2.5 ${
+                          className={`flex w-full items-center gap-3 rounded-xl px-2.5 py-2.5 text-left outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-agy-accent/40 ${
                             selected
-                              ? "bg-white/[0.08] text-zinc-100"
-                              : "text-zinc-300 hover:bg-white/[0.05]"
+                              ? "bg-white/[0.07] text-zinc-50 ring-1 ring-inset ring-white/[0.08]"
+                              : "text-zinc-300 hover:bg-white/[0.04] hover:text-zinc-100"
                           }`}
                         >
-                          <Icon aria-hidden="true" className={`w-4 h-4 sm:w-3.5 sm:h-3.5 mt-0.5 self-start shrink-0 ${item.tone}`} />
-                          <div className="flex-1 min-w-0 whitespace-normal">
-                            <div className="text-sm sm:text-xs font-medium leading-tight">{item.label}</div>
-                            <div className="text-[11.5px] sm:text-[10.5px] text-zinc-400 mt-0.5 leading-snug">
+                          <span className={`grid h-9 w-9 shrink-0 place-items-center rounded-[10px] ${
+                            selected ? "bg-amber-400/15" : "bg-white/[0.05]"
+                          }`}>
+                            <Icon aria-hidden="true" className={`h-4 w-4 ${item.tone}`} />
+                          </span>
+                          <span className="min-w-0 flex-1">
+                            <span className="block text-[13px] font-medium leading-tight">{item.label}</span>
+                            <span className="mt-0.5 block text-xs leading-snug text-zinc-400">
                               {item.desc}
-                            </div>
-                          </div>
-                          {selected && (
-                            <Check aria-hidden="true" className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-amber-400 shrink-0 mt-0.5 self-start" />
+                            </span>
+                          </span>
+                          {selected ? (
+                            <span className="grid h-5 w-5 shrink-0 place-items-center rounded-full bg-amber-400 text-zinc-950">
+                              <Check aria-hidden="true" className="h-3 w-3 stroke-[3]" />
+                            </span>
+                          ) : (
+                            <span aria-hidden="true" className="h-5 w-5 shrink-0" />
                           )}
-                        </Button>
+                        </button>
                       );
                     })}
+                    </div>
                   </div>
                 )}
               </div>
