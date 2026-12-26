@@ -58,7 +58,6 @@ import {
   MessageSquare,
   Paperclip,
   Pencil,
-  Pin,
   Plug,
   Plus,
   RefreshCw,
@@ -543,9 +542,7 @@ export const ChatComposer = memo(function ChatComposer({
   const [modelTab, setModelTab] = useState<AdapterId>("codex");
   const providerOrder = useProviderOrder();
   const { accountOrderByProvider } = useAccountOrder();
-  const { pinnedModels, togglePinnedModel } = usePinnedModels({
-    onError: (msg) => onNotify?.(msg, "error"),
-  });
+  const { pinnedModels } = usePinnedModels();
 
   const [subagentTarget, setSubagentTarget] = useState<SubagentModelTarget | null>(null);
   const subagentReturnCaretRef = useRef<number | null>(null);
@@ -3639,20 +3636,7 @@ export const ChatComposer = memo(function ChatComposer({
                                       </span>
                                     ) : null}
                                     {selected && <Check aria-hidden="true" className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
-                                    {pinned ? <span className="shrink-0 rounded-full bg-coastal-500 px-1.5 py-px text-[10px] font-medium text-white">Mặc định</span> : (<button
-                                      type="button"
-                                      aria-label="Đưa lên đầu" title="Đưa lên đầu" onPointerDown={(e) => e.stopPropagation()}
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        togglePinnedModel("codex-openai", { model: m.id });
-                                      }}
-                                      className={cn(
-                                        "shrink-0 inline-flex items-center justify-center w-6 h-6 rounded-full transition-colors cursor-pointer",
-                                        "opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.06]",
-                                      )}
-                                    >
-                                      <Pin aria-hidden="true" className="w-3 h-3" />
-                                    </button>)}
+                                    {pinned && <span className="shrink-0 rounded-full bg-coastal-500 px-1.5 py-px text-[10px] font-medium text-white">Mặc định</span>}
                                   </div>
                                 </div>
                               );
@@ -3823,24 +3807,7 @@ export const ChatComposer = memo(function ChatComposer({
                                           {selected && (
                                             <Check aria-hidden="true" className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                                           )}
-                                          {pinned ? <span className="shrink-0 rounded-full bg-coastal-500 px-1.5 py-px text-[10px] font-medium text-white">Mặc định</span> : (<button
-                                            type="button"
-                                            aria-label="Đưa lên đầu" title="Đưa lên đầu" onPointerDown={(e) => e.stopPropagation()}
-                                            onClick={(e) => {
-                                              e.stopPropagation();
-                                              togglePinnedModel(
-                                                "agy-acp",
-                                                { model: m.id },
-                                                { matchFn: (pin) => isAgyOrchestratorModel(pin.model) },
-                                              );
-                                            }}
-                                            className={cn(
-                                              "shrink-0 inline-flex items-center justify-center w-6 h-6 rounded-full transition-colors cursor-pointer",
-                                              "opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.06]",
-                                            )}
-                                          >
-                                            <Pin aria-hidden="true" className="w-3 h-3" />
-                                          </button>)}
+                                          {pinned && <span className="shrink-0 rounded-full bg-coastal-500 px-1.5 py-px text-[10px] font-medium text-white">Mặc định</span>}
                                         </div>
                                       </div>
                                       {showOrchestratorConfig && onUpdateAgyOrchestrator && (
@@ -3939,20 +3906,7 @@ export const ChatComposer = memo(function ChatComposer({
                                       {selected && (
                                         <Check aria-hidden="true" className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                                       )}
-                                      {pinned ? <span className="shrink-0 rounded-full bg-coastal-500 px-1.5 py-px text-[10px] font-medium text-white">Mặc định</span> : (<button
-                                        type="button"
-                                        aria-label="Đưa lên đầu" title="Đưa lên đầu" onPointerDown={(e) => e.stopPropagation()}
-                                        onClick={(e) => {
-                                          e.stopPropagation();
-                                          togglePinnedModel("agy-acp", { model: m.id });
-                                        }}
-                                        className={cn(
-                                          "shrink-0 inline-flex items-center justify-center w-6 h-6 rounded-full transition-colors cursor-pointer",
-                                          "opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.06]",
-                                        )}
-                                      >
-                                        <Pin aria-hidden="true" className="w-3 h-3" />
-                                      </button>)}
+                                      {pinned && <span className="shrink-0 rounded-full bg-coastal-500 px-1.5 py-px text-[10px] font-medium text-white">Mặc định</span>}
                                     </div>
                                   </div>
                                 );
@@ -4188,25 +4142,7 @@ export const ChatComposer = memo(function ChatComposer({
                                         </span>
                                       ) : null}
                                       {selected && <Check aria-hidden="true" className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
-                                      {pinned ? <span className="shrink-0 rounded-full bg-coastal-500 px-1.5 py-px text-[10px] font-medium text-white">Mặc định</span> : (<button
-                                        type="button"
-                                        aria-label="Đưa lên đầu" title="Đưa lên đầu" onPointerDown={(e) => e.stopPropagation()}
-                                        onClick={(e) => {
-                                          e.stopPropagation();
-                                          togglePinnedModel("claude-code", {
-                                            model: m.id,
-                                            ...(activeClaudeProfileId
-                                              ? { accountId: activeClaudeProfileId }
-                                              : {}),
-                                          });
-                                        }}
-                                        className={cn(
-                                          "shrink-0 inline-flex items-center justify-center w-6 h-6 rounded-full transition-colors cursor-pointer",
-                                          "opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.06]",
-                                        )}
-                                      >
-                                        <Pin aria-hidden="true" className="w-3 h-3" />
-                                      </button>)}
+                                      {pinned && <span className="shrink-0 rounded-full bg-coastal-500 px-1.5 py-px text-[10px] font-medium text-white">Mặc định</span>}
                                     </div>
                                   </div>
                                 );
@@ -4447,25 +4383,7 @@ export const ChatComposer = memo(function ChatComposer({
                                         </span>
                                       ) : null}
                                       {selected && <Check aria-hidden="true" className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
-                                      {pinned ? <span className="shrink-0 rounded-full bg-coastal-500 px-1.5 py-px text-[10px] font-medium text-white">Mặc định</span> : (<button
-                                        type="button"
-                                        aria-label="Đưa lên đầu" title="Đưa lên đầu" onPointerDown={(e) => e.stopPropagation()}
-                                        onClick={(e) => {
-                                          e.stopPropagation();
-                                          togglePinnedModel("codex", {
-                                            model: m.id,
-                                            ...(activeOpenAiCompatProfileId
-                                              ? { accountId: activeOpenAiCompatProfileId }
-                                              : {}),
-                                          });
-                                        }}
-                                        className={cn(
-                                          "shrink-0 inline-flex items-center justify-center w-6 h-6 rounded-full transition-colors cursor-pointer",
-                                          "opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.06]",
-                                        )}
-                                      >
-                                        <Pin aria-hidden="true" className="w-3 h-3" />
-                                      </button>)}
+                                      {pinned && <span className="shrink-0 rounded-full bg-coastal-500 px-1.5 py-px text-[10px] font-medium text-white">Mặc định</span>}
                                     </div>
                                   </div>
                                 );
