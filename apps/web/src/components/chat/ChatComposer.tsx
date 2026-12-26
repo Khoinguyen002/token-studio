@@ -123,7 +123,7 @@ import { useAccountOrder } from "../../hooks/useAccountOrder";
 import { usePinnedModels } from "../../hooks/usePinnedModels";
 import { useProviderOrder } from "../../hooks/useProviderOrder";
 import { sortItemsByAccountOrder } from "../../lib/accountOrder";
-import { isPinnedModel, promotePinnedModel } from "../../lib/pinnedModels";
+import { promotePinnedModel } from "../../lib/pinnedModels";
 import { sortItemsByProviderOrder, type ProviderOrderId } from "../../lib/providerOrder";
 import { AgyOrchestratorConfigPanel } from "../AgyOrchestratorConfigPanel";
 import { ModalShell } from "../ModalShell";
@@ -150,6 +150,7 @@ export interface ChatComposerProps {
   adapters: AdapterStatus[];
   models: TokenPlanModel[];
   enabledModelsByProvider?: ResolvedProviderEnabledModels | null;
+  modelOrderByProvider?: ResolvedProviderEnabledModels;
   defaultThinkingByProvider?: ResolvedProviderDefaultThinkingByProvider | null;
   agyNodeStatus?: AgyNodeStatus | null;
   agyNodeStatusLoading?: boolean;
@@ -470,6 +471,7 @@ export const ChatComposer = memo(function ChatComposer({
   adapters,
   models,
   enabledModelsByProvider = null,
+  modelOrderByProvider,
   defaultThinkingByProvider = null,
   agyNodeStatus,
   agyNodeStatusLoading = false,
@@ -952,9 +954,7 @@ export const ChatComposer = memo(function ChatComposer({
     (isMuse && accountId && museAccounts.some((a) => a.id === accountId)
       ? accountId
       : undefined) ??
-    museStatus?.defaultAccountId ??
-    museStatus?.accountId ??
-    museAccounts[0]?.id;
+    museAccounts[0]?.id ?? museStatus?.defaultAccountId ?? museStatus?.accountId ?? undefined;
   const activeMuseAccountId =
     isSubagentPicker &&
     subagentMuseAccountId &&
@@ -969,9 +969,7 @@ export const ChatComposer = memo(function ChatComposer({
     (isCodexOpenAi && accountId && codexAccounts.some((a) => a.id === accountId)
       ? accountId
       : undefined) ??
-    codexOpenAiStatus?.defaultAccountId ??
-    codexOpenAiStatus?.accountId ??
-    codexAccounts[0]?.id;
+    codexAccounts[0]?.id ?? codexOpenAiStatus?.defaultAccountId ?? codexOpenAiStatus?.accountId;
   const activeCodexAccountId =
     isSubagentPicker &&
     subagentCodexAccountId &&
@@ -984,9 +982,7 @@ export const ChatComposer = memo(function ChatComposer({
     (isAgyAcp && accountId && agyAccounts.some((a) => a.id === accountId)
       ? accountId
       : undefined) ??
-    agyNodeStatus?.defaultAccountId ??
-    agyNodeStatus?.accountId ??
-    agyAccounts[0]?.id;
+    agyAccounts[0]?.id ?? agyNodeStatus?.defaultAccountId ?? agyNodeStatus?.accountId;
   const activeAgyAccountId =
     isSubagentPicker &&
     subagentAgyAccountId &&
@@ -1038,10 +1034,11 @@ export const ChatComposer = memo(function ChatComposer({
         applyEnabledModelOrder(
           codexOpenAiModels,
           enabledModelsByProvider?.["codex-openai"],
+          modelOrderByProvider?.["codex-openai"] ?? undefined,
         ),
         pinnedModels["codex-openai"],
       ),
-    [codexOpenAiModels, enabledModelsByProvider, pinnedModels],
+    [codexOpenAiModels, enabledModelsByProvider, modelOrderByProvider, pinnedModels],
   );
   const claudeProfiles: ClaudeCodeProfileSummary[] = useMemo(
     () =>
@@ -1056,9 +1053,7 @@ export const ChatComposer = memo(function ChatComposer({
     (isClaudeCode && accountId && claudeProfiles.some((p) => p.id === accountId)
       ? accountId
       : undefined) ??
-    claudeCodeStatus?.defaultProfileId ??
-    claudeCodeStatus?.profileId ??
-    claudeProfiles[0]?.id;
+    claudeProfiles[0]?.id ?? claudeCodeStatus?.defaultProfileId ?? claudeCodeStatus?.profileId;
   const activeClaudeProfileId =
     isSubagentPicker &&
     subagentClaudeProfileId &&
@@ -1109,9 +1104,7 @@ export const ChatComposer = memo(function ChatComposer({
     (isOpenAiCompat && accountId && openAiCompatProfiles.some((p) => p.id === accountId)
       ? accountId
       : undefined) ??
-    openAiCompatStatus?.defaultProfileId ??
-    openAiCompatStatus?.profileId ??
-    openAiCompatProfiles[0]?.id;
+    openAiCompatProfiles[0]?.id ?? openAiCompatStatus?.defaultProfileId ?? openAiCompatStatus?.profileId;
   const activeOpenAiCompatProfileId =
     isSubagentPicker &&
     subagentOpenAiCompatProfileId &&
@@ -1261,7 +1254,7 @@ export const ChatComposer = memo(function ChatComposer({
   const visibleAgyModels = useMemo(
     () =>
       promotePinnedModel(
-        applyEnabledModelOrder(agyModels, enabledModelsByProvider?.["agy-acp"]),
+        applyEnabledModelOrder(agyModels, enabledModelsByProvider?.["agy-acp"], modelOrderByProvider?.["agy-acp"] ?? undefined),
         pinnedModels["agy-acp"],
         {
           matchFn: (m, pin) =>
@@ -1270,7 +1263,7 @@ export const ChatComposer = memo(function ChatComposer({
               : m.id === pin.model,
         },
       ),
-    [agyModels, enabledModelsByProvider, pinnedModels],
+    [agyModels, enabledModelsByProvider, modelOrderByProvider, pinnedModels],
   );
 
   const getModelThinkingLevels = (m?: AgyNodeModelOption | null): AcpConfigSelectOption[] => {
@@ -1490,7 +1483,10 @@ export const ChatComposer = memo(function ChatComposer({
       }
       return;
     }
-    const rawAccModels = acc.models.length > 0 ? acc.models : agyModels;
+    const rawAccModels = promotePinnedModel(applyEnabledModelOrder(
+      acc.models.length > 0 ? acc.models : agyModels, enabledModelsByProvider?.["agy-acp"],
+      modelOrderByProvider?.["agy-acp"] ?? undefined), pinnedModels["agy-acp"]);
+    if (!rawAccModels.length) return;
     const agyOverrides = defaultThinkingByProvider?.["agy-acp"];
     const accModels = rawAccModels.map((m) => {
       const override = agyOverrides?.[m.id]?.trim().toLowerCase();
@@ -1505,7 +1501,7 @@ export const ChatComposer = memo(function ChatComposer({
     const keptModel =
       isAgyAcp && accModels.some((m) => m.id === model)
         ? accModels.find((m) => m.id === model)
-        : (accModels.find((m) => m.id === acc.defaultModel) ?? accModels[0]);
+        : accModels[0];
     const nextModelId = keptModel?.id ?? model;
     const levels = keptModel
       ? Array.isArray(keptModel.thinkingLevels)
@@ -1621,7 +1617,10 @@ export const ChatComposer = memo(function ChatComposer({
       }
       return;
     }
-    const rawAccModels = acc.models.length > 0 ? acc.models : codexOpenAiModels;
+    const rawAccModels = promotePinnedModel(applyEnabledModelOrder(
+      acc.models.length > 0 ? acc.models : codexOpenAiModels, enabledModelsByProvider?.["codex-openai"],
+      modelOrderByProvider?.["codex-openai"] ?? undefined), pinnedModels["codex-openai"]);
+    if (!rawAccModels.length) return;
     const codexOverrides = defaultThinkingByProvider?.["codex-openai"];
     const accModels = rawAccModels.map((m) => {
       const override = codexOverrides?.[m.id]?.trim().toLowerCase();
@@ -1634,9 +1633,7 @@ export const ChatComposer = memo(function ChatComposer({
     const keptModel =
       isCodexOpenAi && accModels.some((m) => m.id === model)
         ? accModels.find((m) => m.id === model)
-        : (accModels.find((m) => m.id === acc.defaultModel) ??
-           accModels.find((m) => m.isDefault) ??
-           accModels[0]);
+        : accModels[0];
     const nextModelId = keptModel?.id ?? model;
     const levels = keptModel?.thinkingLevels ?? [];
     const defaultEffort = resolveConfiguredThinking(
@@ -1757,13 +1754,9 @@ export const ChatComposer = memo(function ChatComposer({
       }
       return;
     }
-    const profModels = profile.models ?? [];
-    const keptModel =
-      isClaudeCode && profModels.some((m) => m.id === model)
-        ? profModels.find((m) => m.id === model)
-        : (profModels.find((m) => m.id === profile.defaultModel) ??
-           applyEnabledModelOrder(profModels, profile.enabledModels)[0] ??
-           profModels[0]);
+    const profModels = applyEnabledModelOrder(profile.models ?? [], profile.enabledModels);
+    const keptModel = (isClaudeCode && profModels.find(m => m.id === model)) || profModels[0];
+    if (!keptModel) return;
     const nextModelId = keptModel?.id ?? profile.defaultModel ?? model;
     const effortSpec = keptModel
       ? toEffectiveEffortSpecFromModel(keptModel, {
@@ -1891,13 +1884,9 @@ export const ChatComposer = memo(function ChatComposer({
       }
       return;
     }
-    const profModels = profile.models ?? [];
-    const keptModel =
-      isOpenAiCompat && profModels.some((m) => m.id === model)
-        ? profModels.find((m) => m.id === model)
-        : (profModels.find((m) => m.id === profile.defaultModel) ??
-           applyEnabledModelOrder(profModels, profile.enabledModels)[0] ??
-           profModels[0]);
+    const profModels = applyEnabledModelOrder(profile.models ?? [], profile.enabledModels);
+    const keptModel = (isOpenAiCompat && profModels.find(m => m.id === model)) || profModels[0];
+    if (!keptModel) return;
     const nextModelId = keptModel?.id ?? profile.defaultModel ?? model;
     const effortSpec = keptModel
       ? toEffectiveEffortSpecFromModel(keptModel, {
@@ -3611,7 +3600,7 @@ export const ChatComposer = memo(function ChatComposer({
                                 ? (levels.find((l) => l.value === rowEffortValue)?.name ??
                                     rowEffortValue)
                                 : null;
-                              const pinned = isPinnedModel(pinnedModels["codex-openai"], m.id);
+                              const pinned = visibleCodexOpenAiModels[0]?.id === m.id;
                               return (
                                 <div
                                   key={`codex-openai:${m.id}`}
@@ -3650,29 +3639,20 @@ export const ChatComposer = memo(function ChatComposer({
                                       </span>
                                     ) : null}
                                     {selected && <Check aria-hidden="true" className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
-                                    <button
+                                    {pinned ? <span className="shrink-0 rounded-full bg-coastal-500 px-1.5 py-px text-[10px] font-medium text-white">Mặc định</span> : (<button
                                       type="button"
-                                      aria-pressed={pinned}
-                                      aria-label={pinned ? `Bỏ ghim ${m.label}` : `Ghim ${m.label}`}
-                                      title={
-                                        pinned
-                                          ? "Bỏ ghim model (đang ghim đầu danh sách & ưu tiên cho Muse subagent)"
-                                          : "Ghim model lên đầu danh sách (ưu tiên cho Muse subagent)"
-                                      }
-                                      onPointerDown={(e) => e.stopPropagation()}
+                                      aria-label="Đưa lên đầu" title="Đưa lên đầu" onPointerDown={(e) => e.stopPropagation()}
                                       onClick={(e) => {
                                         e.stopPropagation();
                                         togglePinnedModel("codex-openai", { model: m.id });
                                       }}
                                       className={cn(
                                         "shrink-0 inline-flex items-center justify-center w-6 h-6 rounded-full transition-colors cursor-pointer",
-                                        pinned
-                                          ? "text-amber-400 hover:text-amber-300 bg-amber-400/10"
-                                          : "opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.06]",
+                                        "opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.06]",
                                       )}
                                     >
-                                      <Pin aria-hidden="true" className={cn("w-3 h-3", pinned && "fill-current")} />
-                                    </button>
+                                      <Pin aria-hidden="true" className="w-3 h-3" />
+                                    </button>)}
                                   </div>
                                 </div>
                               );
@@ -3794,9 +3774,7 @@ export const ChatComposer = memo(function ChatComposer({
                                 const m = entry.model;
                                 if (entry.kind === "orchestrator") {
                                   const selected = orchSelected;
-                                  const pinned = isPinnedModel(pinnedModels["agy-acp"], m.id, {
-                                    matchFn: (pin) => isAgyOrchestratorModel(pin.model),
-                                  });
+                                  const pinned = isAgyOrchestratorModel(visibleAgyModels[0]?.id ?? "");
                                   return (
                                     <div key="agy:orchestrator">
                                       <div
@@ -3845,16 +3823,9 @@ export const ChatComposer = memo(function ChatComposer({
                                           {selected && (
                                             <Check aria-hidden="true" className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                                           )}
-                                          <button
+                                          {pinned ? <span className="shrink-0 rounded-full bg-coastal-500 px-1.5 py-px text-[10px] font-medium text-white">Mặc định</span> : (<button
                                             type="button"
-                                            aria-pressed={pinned}
-                                            aria-label={pinned ? "Bỏ ghim Orchestrator" : "Ghim Orchestrator"}
-                                            title={
-                                              pinned
-                                                ? "Bỏ ghim model (đang ghim đầu danh sách & ưu tiên cho Muse subagent)"
-                                                : "Ghim model lên đầu danh sách (ưu tiên cho Muse subagent)"
-                                            }
-                                            onPointerDown={(e) => e.stopPropagation()}
+                                            aria-label="Đưa lên đầu" title="Đưa lên đầu" onPointerDown={(e) => e.stopPropagation()}
                                             onClick={(e) => {
                                               e.stopPropagation();
                                               togglePinnedModel(
@@ -3865,13 +3836,11 @@ export const ChatComposer = memo(function ChatComposer({
                                             }}
                                             className={cn(
                                               "shrink-0 inline-flex items-center justify-center w-6 h-6 rounded-full transition-colors cursor-pointer",
-                                              pinned
-                                                ? "text-amber-400 hover:text-amber-300 bg-amber-400/10"
-                                                : "opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.06]",
+                                              "opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.06]",
                                             )}
                                           >
-                                            <Pin aria-hidden="true" className={cn("w-3 h-3", pinned && "fill-current")} />
-                                          </button>
+                                            <Pin aria-hidden="true" className="w-3 h-3" />
+                                          </button>)}
                                         </div>
                                       </div>
                                       {showOrchestratorConfig && onUpdateAgyOrchestrator && (
@@ -3929,7 +3898,7 @@ export const ChatComposer = memo(function ChatComposer({
                                   ? (levels.find((l) => l.value === rowEffortValue)?.name ??
                                       rowEffortValue)
                                   : null;
-                                const pinned = isPinnedModel(pinnedModels["agy-acp"], m.id);
+                                const pinned = visibleAgyModels[0]?.id === m.id;
                                 return (
                                   <div
                                     key={`agy:${m.id}`}
@@ -3970,29 +3939,20 @@ export const ChatComposer = memo(function ChatComposer({
                                       {selected && (
                                         <Check aria-hidden="true" className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                                       )}
-                                      <button
+                                      {pinned ? <span className="shrink-0 rounded-full bg-coastal-500 px-1.5 py-px text-[10px] font-medium text-white">Mặc định</span> : (<button
                                         type="button"
-                                        aria-pressed={pinned}
-                                        aria-label={pinned ? `Bỏ ghim ${entry.label}` : `Ghim ${entry.label}`}
-                                        title={
-                                          pinned
-                                            ? "Bỏ ghim model (đang ghim đầu danh sách & ưu tiên cho Muse subagent)"
-                                            : "Ghim model lên đầu danh sách (ưu tiên cho Muse subagent)"
-                                        }
-                                        onPointerDown={(e) => e.stopPropagation()}
+                                        aria-label="Đưa lên đầu" title="Đưa lên đầu" onPointerDown={(e) => e.stopPropagation()}
                                         onClick={(e) => {
                                           e.stopPropagation();
                                           togglePinnedModel("agy-acp", { model: m.id });
                                         }}
                                         className={cn(
                                           "shrink-0 inline-flex items-center justify-center w-6 h-6 rounded-full transition-colors cursor-pointer",
-                                          pinned
-                                            ? "text-amber-400 hover:text-amber-300 bg-amber-400/10"
-                                            : "opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.06]",
+                                          "opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.06]",
                                         )}
                                       >
-                                        <Pin aria-hidden="true" className={cn("w-3 h-3", pinned && "fill-current")} />
-                                      </button>
+                                        <Pin aria-hidden="true" className="w-3 h-3" />
+                                      </button>)}
                                     </div>
                                   </div>
                                 );
@@ -4184,9 +4144,7 @@ export const ChatComposer = memo(function ChatComposer({
                                   .filter(Boolean)
                                   .join(" · ");
                                 const shortPrice = pricingDesc?.short ?? null;
-                                const pinned = isPinnedModel(pinnedModels["claude-code"], m.id, {
-                                  accountId: activeClaudeProfileId,
-                                });
+                                const pinned = visibleClaudeCodeModels[0]?.id === m.id;
                                 return (
                                   <div
                                     key={`claude-code:${m.id}`}
@@ -4230,16 +4188,9 @@ export const ChatComposer = memo(function ChatComposer({
                                         </span>
                                       ) : null}
                                       {selected && <Check aria-hidden="true" className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
-                                      <button
+                                      {pinned ? <span className="shrink-0 rounded-full bg-coastal-500 px-1.5 py-px text-[10px] font-medium text-white">Mặc định</span> : (<button
                                         type="button"
-                                        aria-pressed={pinned}
-                                        aria-label={pinned ? `Bỏ ghim ${m.label}` : `Ghim ${m.label}`}
-                                        title={
-                                          pinned
-                                            ? "Bỏ ghim model (đang ghim đầu danh sách & ưu tiên cho Muse subagent)"
-                                            : "Ghim model lên đầu danh sách (ưu tiên cho Muse subagent)"
-                                        }
-                                        onPointerDown={(e) => e.stopPropagation()}
+                                        aria-label="Đưa lên đầu" title="Đưa lên đầu" onPointerDown={(e) => e.stopPropagation()}
                                         onClick={(e) => {
                                           e.stopPropagation();
                                           togglePinnedModel("claude-code", {
@@ -4251,13 +4202,11 @@ export const ChatComposer = memo(function ChatComposer({
                                         }}
                                         className={cn(
                                           "shrink-0 inline-flex items-center justify-center w-6 h-6 rounded-full transition-colors cursor-pointer",
-                                          pinned
-                                            ? "text-amber-400 hover:text-amber-300 bg-amber-400/10"
-                                            : "opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.06]",
+                                          "opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.06]",
                                         )}
                                       >
-                                        <Pin aria-hidden="true" className={cn("w-3 h-3", pinned && "fill-current")} />
-                                      </button>
+                                        <Pin aria-hidden="true" className="w-3 h-3" />
+                                      </button>)}
                                     </div>
                                   </div>
                                 );
@@ -4449,9 +4398,7 @@ export const ChatComposer = memo(function ChatComposer({
                                   .filter(Boolean)
                                   .join(" · ");
                                 const shortPrice = pricingDesc?.short ?? null;
-                                const pinned = isPinnedModel(pinnedModels.codex, m.id, {
-                                  accountId: activeOpenAiCompatProfileId,
-                                });
+                                const pinned = visibleOpenAiCompatModels[0]?.id === m.id;
                                 return (
                                   <div
                                     key={`openai-compat:${m.id}`}
@@ -4500,16 +4447,9 @@ export const ChatComposer = memo(function ChatComposer({
                                         </span>
                                       ) : null}
                                       {selected && <Check aria-hidden="true" className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
-                                      <button
+                                      {pinned ? <span className="shrink-0 rounded-full bg-coastal-500 px-1.5 py-px text-[10px] font-medium text-white">Mặc định</span> : (<button
                                         type="button"
-                                        aria-pressed={pinned}
-                                        aria-label={pinned ? `Bỏ ghim ${m.label}` : `Ghim ${m.label}`}
-                                        title={
-                                          pinned
-                                            ? "Bỏ ghim model (đang ghim đầu danh sách & ưu tiên cho Muse subagent)"
-                                            : "Ghim model lên đầu danh sách (ưu tiên cho Muse subagent)"
-                                        }
-                                        onPointerDown={(e) => e.stopPropagation()}
+                                        aria-label="Đưa lên đầu" title="Đưa lên đầu" onPointerDown={(e) => e.stopPropagation()}
                                         onClick={(e) => {
                                           e.stopPropagation();
                                           togglePinnedModel("codex", {
@@ -4521,13 +4461,11 @@ export const ChatComposer = memo(function ChatComposer({
                                         }}
                                         className={cn(
                                           "shrink-0 inline-flex items-center justify-center w-6 h-6 rounded-full transition-colors cursor-pointer",
-                                          pinned
-                                            ? "text-amber-400 hover:text-amber-300 bg-amber-400/10"
-                                            : "opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.06]",
+                                          "opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.06]",
                                         )}
                                       >
-                                        <Pin aria-hidden="true" className={cn("w-3 h-3", pinned && "fill-current")} />
-                                      </button>
+                                        <Pin aria-hidden="true" className="w-3 h-3" />
+                                      </button>)}
                                     </div>
                                   </div>
                                 );
@@ -4738,7 +4676,7 @@ export const ChatComposer = memo(function ChatComposer({
                                         >
                                           <div className="min-w-0 flex items-center gap-1.5">
                                             <span className="truncate font-medium">{acc.label}</span>
-                                            {acc.isDefault && (
+                                            {acc.id === museAccounts[0]?.id && (
                                               <span className="shrink-0 rounded-full bg-amber-400 px-1.5 py-px text-[8.5px] font-semibold text-zinc-950">
                                                 Mặc định
                                               </span>

@@ -1283,7 +1283,7 @@ export function MuseSettingsCard({
                           {acc.label}
                         </span>
                         <span className="font-mono text-[10px] text-zinc-500">{acc.id}</span>
-                        {acc.isDefault && (
+                        {idx === 0 && (
                           <span className="rounded-full bg-amber-400 px-2 py-0.5 text-[9.5px] font-semibold text-zinc-950">
                             Mặc định
                           </span>
@@ -1381,14 +1381,14 @@ export function MuseSettingsCard({
                         />
                         Test
                       </Button>
-                      {!acc.isDefault && (
+                      {idx !== 0 && (
                         <Button
                           variant="ghost"
                           size="sm"
                           disabled={busyKey !== null}
                           onClick={() => void handleSetDefault(acc.id)}
-                          aria-label={`Đặt ${acc.label} làm mặc định`}
-                          title="Đặt làm mặc định"
+                          aria-label={`Đưa ${acc.label} lên đầu`}
+                          title="Đưa lên đầu"
                         >
                           <Star aria-hidden="true" className="w-3.5 h-3.5" />
                         </Button>

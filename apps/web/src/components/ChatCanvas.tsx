@@ -153,6 +153,7 @@ interface ChatCanvasProps {
   adapters: AdapterStatus[];
   models: TokenPlanModel[];
   enabledModelsByProvider?: ResolvedProviderEnabledModels | null;
+  modelOrderByProvider?: ResolvedProviderEnabledModels;
   defaultThinkingByProvider?: ResolvedProviderDefaultThinkingByProvider | null;
   agyNodeStatus?: AgyNodeStatus | null;
   agyNodeStatusLoading?: boolean;
@@ -379,6 +380,7 @@ export function ChatCanvas({
   adapters,
   models,
   enabledModelsByProvider = null,
+  modelOrderByProvider,
   defaultThinkingByProvider = null,
   agyNodeStatus,
   agyNodeStatusLoading = false,
@@ -2908,6 +2910,7 @@ export function ChatCanvas({
         adapters={adapters}
         models={models}
         enabledModelsByProvider={enabledModelsByProvider}
+        modelOrderByProvider={modelOrderByProvider}
         defaultThinkingByProvider={defaultThinkingByProvider}
         agyNodeStatus={agyNodeStatus}
         agyNodeStatusLoading={agyNodeStatusLoading}

@@ -6,10 +6,50 @@ import test from "node:test";
 import { AdapterRegistry, ProviderConcurrencyPool } from "@studio/adapters";
 import { Hono } from "hono";
 import { AgentSessionManager } from "../../dist/agent/sessions.js";
-import { invalidateStoredConfigCache } from "../../dist/config.js";
+import { invalidateStoredConfigCache, reconcileOrder } from "../../dist/config.js";
 import { closeStudioDatabase, openStudioDatabase } from "../../dist/db/database.js";
 import { StudioRepository } from "../../dist/db/repository.js";
 import { registerMetaRoutes } from "../../dist/routes/meta.js";
+
+test("legacy defaults precede pins once, then order and model availability win", () => {
+  const models = ["old", "pin", "main", "other"].map(id => ({ id, label: id }));
+  const config = {
+    providerOrder: ["muse", "codex-openai", "codex"],
+    openAiCompat: {
+      defaultProfileId: "primary",
+      profiles: ["third", "secondary", "primary"].map(id => ({
+        id, label: id, models: models.slice(), enabledModels: models.map(m => m.id),
+        baseUrl: "https://example.com", apiKey: "",
+      })),
+    },
+  };
+  const legacy = {
+    defaultAdapter: "codex", defaultModel: "main",
+    pinnedModelsByProvider: { codex: { accountId: "secondary", model: "pin" } },
+  };
+  reconcileOrder(config, legacy, true);
+  reconcileOrder(config, legacy, true);
+  assert.deepEqual(config.providerOrder.slice(0, 3), ["codex", "muse", "codex-openai"]);
+  assert.deepEqual(config.accountOrderByProvider.codex, ["primary", "secondary", "third"]);
+  const primary = config.openAiCompat.profiles[2];
+  assert.deepEqual(primary.enabledModels, ["main", "pin", "old", "other"]);
+  assert.equal(config.defaultModel, "main");
+  primary.enabledModels = ["pin", "old", "other"];
+  reconcileOrder(config);
+  assert.equal(config.defaultModel, "pin");
+  primary.models = primary.models.filter(m => m.id !== "pin");
+  reconcileOrder(config);
+  assert.equal(config.defaultModel, "old");
+  config.accountOrderByProvider.codex = ["third", "primary", "secondary"];
+  config.openAiCompat.profiles[0].enabledModels = ["other", "old"];
+  reconcileOrder(config);
+  assert.deepEqual(config.pinnedModelsByProvider.codex, { model: "other", accountId: "third" });
+  assert.equal(config.openAiCompat.defaultProfileId, "third");
+  config.providerOrder = ["muse", "codex"];
+  reconcileOrder(config);
+  assert.equal(config.defaultAdapter, "muse");
+  assert.equal(config.defaultModel, "Muse Web");
+});
 
 test("ProviderConcurrencyPool isolates providers, drains on setLimits, and handles abort cleanly", async () => {
   const pool = new ProviderConcurrencyPool({
@@ -342,7 +382,7 @@ test("PUT /api/settings updates per-provider concurrency limits and GET /api/hea
       codex: [],
     });
 
-    // Per-provider pinnedModelsByProvider persistence, partial update, replace, and unpin
+    // Legacy pin requests move entries to the head.
     const savePinRes = await app.request("/api/settings", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
@@ -357,7 +397,7 @@ test("PUT /api/settings updates per-provider concurrency limits and GET /api/hea
     const savePinJson = await savePinRes.json();
     assert.deepEqual(savePinJson.pinnedModelsByProvider, {
       codex: { model: "glm-5.3", accountId: "openrouter" },
-      "codex-openai": null,
+      "codex-openai": { model: "gpt-5.4" },
       "agy-acp": { model: "gemini-4-neon" },
       "claude-code": null,
     });
@@ -389,7 +429,7 @@ test("PUT /api/settings updates per-provider concurrency limits and GET /api/hea
     const modelsAfterPin = await (await app.request("/api/models")).json();
     assert.deepEqual(modelsAfterPin.pinnedModelsByProvider, partialPinJson.pinnedModelsByProvider);
 
-    // Unpin one provider via null
+    // A legacy unpin does not clear the first enabled model.
     const unpinRes = await app.request("/api/settings", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
@@ -399,8 +439,39 @@ test("PUT /api/settings updates per-provider concurrency limits and GET /api/hea
     });
     assert.equal(unpinRes.status, 200);
     const unpinJson = await unpinRes.json();
-    assert.equal(unpinJson.pinnedModelsByProvider["agy-acp"], null);
+    assert.deepEqual(unpinJson.pinnedModelsByProvider["agy-acp"], {model:"gemini-4-neon"});
     assert.deepEqual(unpinJson.pinnedModelsByProvider["codex-openai"], { model: "gpt-5.4" });
+
+    const update = async (payload) => {
+      const response = await app.request("/api/settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      assert.equal(response.status, 200);
+      return response.json();
+    };
+    const ordered = await update({
+      providerOrder: ["codex-openai", "muse"],
+      enabledModelsByProvider: { "codex-openai": null },
+      accountOrderByProvider: { "codex-openai": ["b", "a"] },
+      modelOrderByProvider: { "codex-openai": ["second", "first"] },
+    });
+    assert.equal(ordered.defaultAdapter, "codex-openai");
+    assert.equal(ordered.defaultModel, "second");
+    assert.equal(ordered.enabledModelsByProvider["codex-openai"], null);
+    assert.deepEqual(ordered.pinnedModelsByProvider["codex-openai"], {
+      model: "second", accountId: "b",
+    });
+    const changed = await update({
+      accountOrderByProvider: { "codex-openai": ["a", "b"] },
+      enabledModelsByProvider: { "codex-openai": ["first"] },
+    });
+    assert.equal(changed.defaultModel, "first");
+    assert.equal(changed.pinnedModelsByProvider["codex-openai"].accountId, "a");
+    const reset = await update({ providerOrder: null });
+    assert.equal(reset.defaultAdapter, "muse");
+    assert.equal(reset.defaultModel, "Muse Web");
   } finally {
     closeStudioDatabase(db);
     invalidateStoredConfigCache();
@@ -510,6 +581,12 @@ test("Muse Turn #1 updates auto-title via inline onSessionTitle, preserves manua
   const seenInputs = [];
   let onRunTurnHook = null;
   const mockMuse = {
+    getDefaultAccountId: () => "default",
+    hasWidgetMcp: () => false,
+    hasTodoMcp: () => false,
+    hasConversationsMcp: () => false,
+    hasTaskMcp: () => false,
+    hasExtMcpProxy: () => false,
     resolveAccountIdStrict: (id) => id || "default",
     isConfigured: () => true,
     isBusy: () => false,

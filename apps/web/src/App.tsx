@@ -681,12 +681,15 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
   const slashFetchedProjectRef = useRef<string | null | undefined>(undefined);
   const prevWorkspaceRefreshNonceRef = useRef(0);
   const { toasts, showToast, dismissToast } = useToastQueue();
+  const metaRevision = useRef(0);
   const refreshMeta = useCallback(async (refreshModels = false) => {
+    const revision = ++metaRevision.current;
     const [h, a, m] = await Promise.all([
       api.health(),
       api.adapters(),
       api.models(refreshModels),
     ]);
+    if (revision !== metaRevision.current) return;
     setHealth(h);
     setAdapters(a.adapters);
     setModels(m.models);
@@ -697,6 +700,12 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
     syncPinnedModelsFromServer(h.pinnedModelsByProvider ?? m.pinnedModelsByProvider);
     setNightDiscountActive(Boolean(m.nightDiscountActive ?? h.nightDiscountActive));
   }, []);
+
+  useEffect(() => {
+    const refresh = () => { void refreshMeta().catch(() => showToast("Không tải được thứ tự mới.", "error")); };
+    window.addEventListener("studio:order-changed", refresh);
+    return () => window.removeEventListener("studio:order-changed", refresh);
+  }, [refreshMeta, showToast]);
 
   const visibleModels = useMemo(
     () => applyEnabledModelOrder(models, enabledModelsByProvider?.codex ?? enabledModels),
@@ -1818,10 +1827,16 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
         global: health,
         nodeOverride: targetNodeId ? health?.nodeOverrides?.[targetNodeId] : null,
         project,
-        fallbackModel: visibleModels[0]?.id ?? "glm-5.3",
+        fallbackModel: health?.defaultAdapter === "agy-acp"
+          ? applyEnabledModelOrder(collectAgyModels(activeAgyNodeStatus), enabledModelsByProvider?.["agy-acp"])[0]?.id
+          : health?.defaultAdapter === "codex-openai"
+            ? applyEnabledModelOrder(codexOpenAiStatus?.models ?? [], enabledModelsByProvider?.["codex-openai"])[0]?.id
+            : health?.defaultAdapter === "claude-code" ? undefined : visibleModels[0]?.id,
         catalog: providerModelsCatalog,
       });
+      if (!resolved.model) throw new Error("Provider chưa có model khả dụng. Kiểm tra cài đặt model.");
       const defaultClaudeProfileId =
+        health?.accountOrderByProvider?.["claude-code"]?.[0] ??
         claudeCodeStatus?.defaultProfileId ?? claudeCodeStatus?.profileId ?? null;
       const matchedClaudeProfile =
         resolved.adapterId === "claude-code"
@@ -1840,6 +1855,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
         (m) => m.id === resolved.model,
       );
       const defaultOpenAiCompatProfileId =
+        health?.accountOrderByProvider?.codex?.[0] ??
         openAiCompatStatus?.defaultProfileId ?? openAiCompatStatus?.profileId ?? null;
       const matchedOpenAiCompatProfile =
         resolved.adapterId === "codex"
@@ -1898,7 +1914,9 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
                   : null;
       return {
         adapterId: resolved.adapterId,
-        accountId,
+        accountId: resolved.source === "global"
+          ? health?.accountOrderByProvider?.[resolved.adapterId]?.[0] ?? accountId
+          : accountId,
         model: resolved.model,
         thinkingLevel: effectiveThinkingLevel,
       };
@@ -1907,6 +1925,9 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
       workspaceNodeId,
       health,
       visibleModels,
+      enabledModelsByProvider,
+      activeAgyNodeStatus,
+      codexOpenAiStatus,
       providerModelsCatalog,
       activeAgyNodeStatus?.defaultAccountId,
       activeAgyNodeStatus?.accountId,
@@ -2242,6 +2263,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
         adapters={adapters}
         models={visibleModels}
         enabledModelsByProvider={enabledModelsByProvider}
+        modelOrderByProvider={health?.modelOrderByProvider}
         defaultThinkingByProvider={health?.defaultThinkingByProvider ?? null}
         agyNodeStatus={activeAgyNodeStatus}
         agyNodeStatusLoading={agyStatusLoading}

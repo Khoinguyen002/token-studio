@@ -594,7 +594,7 @@ test("DB v22 migration, legacy Codex handover ('default'), mid-turn PATCH switch
   closeStudioDatabase(db);
 
   db = openStudioDatabase(dbPath);
-  assert.equal(Number(db.prepare("PRAGMA user_version").get().user_version), 22);
+  assert.equal(Number(db.prepare("PRAGMA user_version").get().user_version), 24);
   const repo = new StudioRepository(db);
   const migrated = repo.getSession("legacy-codex");
   assert.equal(migrated?.externalSessionAccountId, "default");

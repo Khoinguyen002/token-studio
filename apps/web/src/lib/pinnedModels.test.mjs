@@ -131,7 +131,7 @@ test("readStoredPinnedModels and writeStoredPinnedModels persist and handle corr
   assert.equal(storage.getItem(PINNED_MODELS_STORAGE_KEY), null);
 });
 
-test("togglePinnedModelLocal enforces 1 pin per provider, replaces, unpins, and sync ignores undefined", () => {
+test("togglePinnedModelLocal enforces 1 pin per provider, moves to front idempotently, and sync ignores undefined", () => {
   resetPinnedModelsStoreForTests();
   let notifications = 0;
   const unsub = subscribePinnedModels(() => {
@@ -159,21 +159,21 @@ test("togglePinnedModelLocal enforces 1 pin per provider, replaces, unpins, and 
     });
     assert.equal(notifications, 3);
 
-    // Toggle same model + accountId unpins it
-    const rUnpin = togglePinnedModelLocal("codex", {
+    // Moving the first entry again leaves the order unchanged
+    const repeated = togglePinnedModelLocal("codex", {
       model: "qwen4-max-preview",
       accountId: "alibaba",
     });
-    assert.equal(rUnpin.value, null);
-    assert.equal(getPinnedModelsSnapshot().codex, null);
+    assert.deepEqual(repeated.value, getPinnedModelsSnapshot().codex);
+    assert.equal(repeated.value.model, "qwen4-max-preview");
     assert.deepEqual(getPinnedModelsSnapshot()["agy-acp"], { model: "gemini-4-neon" });
-    assert.equal(notifications, 4);
+    assert.equal(notifications, 3);
 
     // Undefined / array from older server does not clobber local state
     syncPinnedModelsFromServer(undefined);
     syncPinnedModelsFromServer([]);
     assert.deepEqual(getPinnedModelsSnapshot()["agy-acp"], { model: "gemini-4-neon" });
-    assert.equal(notifications, 4);
+    assert.equal(notifications, 3);
 
     // Explicit object from server updates store
     syncPinnedModelsFromServer({ "codex-openai": { model: "gpt-5.4" } });
@@ -183,11 +183,11 @@ test("togglePinnedModelLocal enforces 1 pin per provider, replaces, unpins, and 
       "agy-acp": null,
       "claude-code": null,
     });
-    assert.equal(notifications, 5);
+    assert.equal(notifications, 4);
 
     setPinnedModelsLocal(null);
     assert.deepEqual(getPinnedModelsSnapshot(), DEFAULT_PROVIDER_PINNED_MODELS);
-    assert.equal(notifications, 6);
+    assert.equal(notifications, 5);
   } finally {
     unsub();
     resetPinnedModelsStoreForTests();

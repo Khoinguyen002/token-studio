@@ -252,16 +252,9 @@ export function ProviderModelsPickerSection({
     [claudeCodeStatus?.profiles, accountOrderByProvider],
   );
   const hasClaudeProfiles = claudeProfiles.length > 0;
-  const claudeDefaultProfileId =
-    claudeProfiles.find((p) => p.id === claudeCodeStatus?.defaultProfileId)?.id ??
-    claudeProfiles.find((p) => p.isDefault)?.id ??
-    null;
+  const claudeDefaultProfileId = claudeProfiles[0]?.id ?? null;
   const [selectedClaudeProfileId, setSelectedClaudeProfileId] = useState<string | null>(
-    () =>
-      claudeCodeStatus?.defaultProfileId ??
-      claudeCodeStatus?.profileId ??
-      claudeCodeStatus?.profiles?.[0]?.id ??
-      null,
+    claudeDefaultProfileId,
   );
   const [draftIdsByProvider, setDraftIdsByProvider] =
     useState<Record<ConcurrencyProviderKey, string[]>>(EMPTY_IDS);
@@ -284,16 +277,9 @@ export function ProviderModelsPickerSection({
     [openAiCompatStatus?.profiles, accountOrderByProvider],
   );
   const hasOpenAiCompatProfiles = openAiCompatProfiles.length > 0;
-  const openAiCompatDefaultProfileId =
-    openAiCompatProfiles.find((p) => p.id === openAiCompatStatus?.defaultProfileId)?.id ??
-    openAiCompatProfiles.find((p) => p.isDefault)?.id ??
-    null;
+  const openAiCompatDefaultProfileId = openAiCompatProfiles[0]?.id ?? null;
   const [selectedOpenAiCompatProfileId, setSelectedOpenAiCompatProfileId] = useState<string | null>(
-    () =>
-      openAiCompatStatus?.defaultProfileId ??
-      openAiCompatStatus?.profileId ??
-      openAiCompatStatus?.profiles?.[0]?.id ??
-      null,
+    openAiCompatDefaultProfileId,
   );
   const [openAiCompatDraftIdsByProfile, setOpenAiCompatDraftIdsByProfile] = useState<
     Record<string, string[]>
@@ -328,11 +314,7 @@ export function ProviderModelsPickerSection({
       return;
     }
     if (!claudeProfiles.some((p) => p.id === selectedClaudeProfileId)) {
-      setSelectedClaudeProfileId(
-        claudeCodeStatus?.defaultProfileId ??
-          claudeCodeStatus?.profileId ??
-          claudeProfiles[0]!.id,
-      );
+      setSelectedClaudeProfileId(claudeProfiles[0]!.id);
     }
   }, [
     claudeProfiles,
@@ -344,7 +326,6 @@ export function ProviderModelsPickerSection({
   const activeClaudeProfile = useMemo(
     () =>
       claudeProfiles.find((p) => p.id === selectedClaudeProfileId) ??
-      claudeProfiles.find((p) => p.isDefault) ??
       claudeProfiles[0] ??
       null,
     [claudeProfiles, selectedClaudeProfileId],
@@ -356,11 +337,7 @@ export function ProviderModelsPickerSection({
       return;
     }
     if (!openAiCompatProfiles.some((p) => p.id === selectedOpenAiCompatProfileId)) {
-      setSelectedOpenAiCompatProfileId(
-        openAiCompatStatus?.defaultProfileId ??
-          openAiCompatStatus?.profileId ??
-          openAiCompatProfiles[0]!.id,
-      );
+      setSelectedOpenAiCompatProfileId(openAiCompatProfiles[0]!.id);
     }
   }, [
     openAiCompatProfiles,
@@ -372,7 +349,6 @@ export function ProviderModelsPickerSection({
   const activeOpenAiCompatProfile = useMemo(
     () =>
       openAiCompatProfiles.find((p) => p.id === selectedOpenAiCompatProfileId) ??
-      openAiCompatProfiles.find((p) => p.isDefault) ??
       openAiCompatProfiles[0] ??
       null,
     [openAiCompatProfiles, selectedOpenAiCompatProfileId],
@@ -601,10 +577,9 @@ export function ProviderModelsPickerSection({
         const savedIds =
           settings?.enabledModelsByProvider?.[key] ??
           (key === "codex" ? settings?.enabledModels : null);
-        const resolvedIds =
-          savedIds == null
-            ? allItems.map((m) => m.id)
-            : applyEnabledModelOrder(allItems, savedIds).map((m) => m.id);
+        const resolvedIds = applyEnabledModelOrder(
+          allItems, savedIds, settings?.modelOrderByProvider?.[key],
+        ).map(m => m.id);
         const prevIds = prev[key];
         if (
           prevIds.length !== resolvedIds.length ||
@@ -1078,12 +1053,15 @@ export function ProviderModelsPickerSection({
           });
           if (modelChanged) nextModels = updatedModels;
         }
-        const isDefaultAllOrder =
-          chosen.length === catalog.length &&
-          catalog.every((m, idx) => chosen[idx] === m.id);
+        const allEnabled = chosen.length === catalog.length;
+        if (allEnabled && !catalog.every((m, idx) => chosen[idx] === m.id)) {
+          const rank = new Map(chosen.map((id, idx) => [id, idx]));
+          nextModels = [...(nextModels ?? p.models)].sort((a, b) =>
+            (rank.get(a.id) ?? rank.size) - (rank.get(b.id) ?? rank.size));
+        }
         claudeUpdates.push({
           profileId: p.id,
-          enabledModels: isDefaultAllOrder ? null : chosen,
+          enabledModels: allEnabled ? null : chosen,
           ...(nextModels ? { models: nextModels } : {}),
         });
       }
@@ -1126,18 +1104,22 @@ export function ProviderModelsPickerSection({
           });
           if (modelChanged) nextModels = updatedModels;
         }
-        const isDefaultAllOrder =
-          chosen.length === catalog.length &&
-          catalog.every((m, idx) => chosen[idx] === m.id);
+        const allEnabled = chosen.length === catalog.length;
+        if (allEnabled && !catalog.every((m, idx) => chosen[idx] === m.id)) {
+          const rank = new Map(chosen.map((id, idx) => [id, idx]));
+          nextModels = [...(nextModels ?? p.models)].sort((a, b) =>
+            (rank.get(a.id) ?? rank.size) - (rank.get(b.id) ?? rank.size));
+        }
         openAiCompatUpdates.push({
           profileId: p.id,
-          enabledModels: isDefaultAllOrder ? null : chosen,
+          enabledModels: allEnabled ? null : chosen,
           ...(nextModels ? { models: nextModels } : {}),
         });
       }
     }
 
     const patch: ProviderEnabledModels = {};
+    const modelOrderByProvider: ProviderEnabledModels = {};
     const savedKeys: ConcurrencyProviderKey[] = [];
     const thinkingPatch: ProviderDefaultThinkingByProvider = {};
 
@@ -1156,10 +1138,8 @@ export function ProviderModelsPickerSection({
         );
         return;
       }
-      const isDefaultAllOrder =
-        chosen.length === catalog.length &&
-        catalog.every((m, idx) => chosen[idx] === m.id);
-      patch[key] = isDefaultAllOrder ? null : chosen;
+      patch[key] = chosen.length === catalog.length ? null : chosen;
+      if (patch[key] === null) modelOrderByProvider[key] = chosen;
       savedKeys.push(key);
       const effortDrafts = providerEffortDraftByProvider[key];
       if (effortDrafts && Object.keys(effortDrafts).length > 0) {
@@ -1230,12 +1210,14 @@ export function ProviderModelsPickerSection({
       if (savedKeys.length > 0 || hasThinkingPatch) {
         const updated = await api.updateSettings({
           enabledModelsByProvider: patch,
+          modelOrderByProvider,
           ...(hasThinkingPatch ? { defaultThinkingByProvider: thinkingPatch } : {}),
         });
         onSettingsChange((prev) =>
           prev
             ? {
                 ...prev,
+                modelOrderByProvider: updated.modelOrderByProvider,
                 enabledModels:
                   updated.enabledModels !== undefined ? updated.enabledModels : prev.enabledModels,
                 enabledModelsByProvider:
@@ -1460,8 +1442,8 @@ export function ProviderModelsPickerSection({
                       type="button"
                       disabled={settingDefaultClaudeId !== null}
                       onClick={() => void handleSetDefaultClaudeProfile(p.id)}
-                      title={`Đặt "${p.label}" làm profile mặc định cho Anthropic Compat`}
-                      aria-label={`Đặt ${p.label} làm profile mặc định cho Anthropic Compat`}
+                      title="Đưa lên đầu"
+                      aria-label={`Đưa ${p.label} lên đầu`}
                       className={cn(
                         "inline-flex items-center justify-center px-2.5 md:px-2 min-h-[34px] md:min-h-0 border-l border-white/[0.10] transition-colors disabled:opacity-50",
                         "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-agy-accent/40",
@@ -1549,8 +1531,8 @@ export function ProviderModelsPickerSection({
                       type="button"
                       disabled={settingDefaultOpenAiCompatId !== null}
                       onClick={() => void handleSetDefaultOpenAiCompatProfile(p.id)}
-                      title={`Đặt "${p.label}" làm profile mặc định cho OpenAI Compat`}
-                      aria-label={`Đặt ${p.label} làm profile mặc định cho OpenAI Compat`}
+                      title="Đưa lên đầu"
+                      aria-label={`Đưa ${p.label} lên đầu`}
                       className={cn(
                         "inline-flex items-center justify-center px-2.5 md:px-2 min-h-[34px] md:min-h-0 border-l border-white/[0.10] transition-colors disabled:opacity-50",
                         "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-agy-accent/40",
@@ -1603,7 +1585,7 @@ export function ProviderModelsPickerSection({
                 claudeProfiles.some((p) => p.id !== claudeDefaultProfileId)) ||
                 (activeProvider === "codex" &&
                   openAiCompatProfiles.some((p) => p.id !== openAiCompatDefaultProfileId))) &&
-                " Bấm ☆ trên profile để đặt profile mặc định dùng cho Chat mới."}
+                " Bấm ☆ để đưa profile lên đầu danh sách."}
               {selectedModels.some((m) => m.thinkingLevels.length > 0) &&
                 " Chọn effort trên model ở cột Selected để đặt default thinking effort."}
             </p>
@@ -1870,6 +1852,7 @@ export function ProviderModelsPickerSection({
                         </span>
                         <div className="min-w-0 flex-1">
                           <div className="truncate text-zinc-100 font-medium">{m.label}</div>
+                          {idx === 0 && <span className="shrink-0 rounded-full bg-coastal-500 px-1.5 py-px text-[10px] font-medium text-white">Mặc định</span>}
                           {m.pricingShort && (
                             <div className="tabular-nums truncate text-[10px] font-mono text-zinc-400">
                               {m.pricingShort}

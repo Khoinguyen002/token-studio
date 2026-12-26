@@ -179,6 +179,8 @@ export class AccountProfileStore {
     }
   }
 
+  onOrderChange?: (head?: string) => void;
+
   listAccounts(): AccountProfileRecord[] {
     if (this.state.accounts.length === 0 && this.detectLegacyAuth?.(this.baseHome)) {
       const now = Date.now();
@@ -309,14 +311,16 @@ export class AccountProfileStore {
       this.state.defaultAccountId = id;
     }
     this.persistState();
+    this.onOrderChange?.(opts?.makeDefault ? id : undefined);
     return { ...record };
   }
 
-  setDefaultAccount(accountId: string): boolean {
+  setDefaultAccount(accountId: string, notify = true): boolean {
     const safe = sanitizeAccountId(accountId);
     if (!safe || !this.state.accounts.some((a) => a.id === safe)) return false;
     this.state.defaultAccountId = safe;
     this.persistState();
+    if (notify) this.onOrderChange?.(safe);
     return true;
   }
 
@@ -352,6 +356,7 @@ export class AccountProfileStore {
     }
     this.persistState();
 
+    this.onOrderChange?.();
     if (opts?.deleteProfileDir !== false && safe !== "default") {
       const profileHome = this.getProfileHome(safe);
       this.cleanupProfileLinks?.(profileHome);

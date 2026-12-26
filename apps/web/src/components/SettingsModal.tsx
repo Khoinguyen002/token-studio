@@ -42,6 +42,7 @@ import {
 import { Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { syncAccountOrderFromServer } from "../lib/accountOrder";
 import { syncPinnedModelsFromServer } from "../lib/pinnedModels";
+import { usePinnedModels } from "../hooks/usePinnedModels";
 import { useProviderOrder } from "../hooks/useProviderOrder";
 import { api, type SettingsResponse } from "../lib/api";
 import {
@@ -50,6 +51,7 @@ import {
   type ProviderOrderId,
 } from "../lib/providerOrder";
 import {
+  applyEnabledModelOrder,
   buildProviderModelsCatalog,
   findUnifiedModel,
   formatDefaultModelSummary,
@@ -366,6 +368,16 @@ export function SettingsModal({
     model: "glm-5.3",
     thinkingLevel: null,
   });
+  const { pinnedModels } = usePinnedModels();
+  const [selectionEdited, setSelectionEdited] = useState(false);
+  useEffect(() => {
+    if (selectionEdited) return;
+    const adapterId = providerOrder[0];
+    if (!adapterId) return;
+    const model = adapterId === "muse" ? "Muse Web" : pinnedModels[adapterId]?.model;
+    setDefaultSelection(prev => prev.adapterId === adapterId && (!model || prev.model === model)
+      ? prev : {adapterId, model: model ?? "", thinkingLevel: null});
+  }, [providerOrder, pinnedModels, selectionEdited]);
   const [systemPrompt, setSystemPrompt] = useState("");
   const [providerLimits, setProviderLimits] = useState<ResolvedProviderConcurrencyLimits>({
     ...DEFAULT_PROVIDER_CONCURRENCY_LIMITS,
@@ -421,6 +433,23 @@ export function SettingsModal({
       settings?.defaultThinkingByProvider,
     ],
   );
+
+  const globalCatalog = useMemo(() => {
+    const enabled = settings?.enabledModelsByProvider;
+    const order = settings?.modelOrderByProvider;
+    const claude = claudeCodeStatus?.profiles?.find(p => p.id === pinnedModels["claude-code"]?.accountId);
+    const compat = openAiCompatStatus?.profiles?.find(p => p.id === pinnedModels.codex?.accountId);
+    const catalog = providerModelsCatalog;
+    return {
+      ...catalog,
+      codexOpenAi: applyEnabledModelOrder(catalog.codexOpenAi, enabled?.["codex-openai"], order?.["codex-openai"]),
+      agy: applyEnabledModelOrder(catalog.agy, enabled?.["agy-acp"], order?.["agy-acp"]),
+      claudeCode: applyEnabledModelOrder(catalog.claudeCode,
+        claude ? claude.enabledModels ?? claude.models.map(m => m.id) : enabled?.["claude-code"]),
+      tokenPlan: applyEnabledModelOrder(catalog.tokenPlan,
+        compat ? compat.enabledModels ?? compat.models.map(m => m.id) : enabled?.codex),
+    };
+  }, [settings, providerModelsCatalog, pinnedModels, claudeCodeStatus, openAiCompatStatus]);
 
   const loadGlobalExtensions = useCallback(async (refresh = false) => {
     setLoadingGlobalExtensions(true);
@@ -548,13 +577,14 @@ export function SettingsModal({
       .settings()
       .then((s) => {
         setSettings(s);
+        setSelectionEdited(false);
         syncProviderOrderFromServer(s.providerOrder);
         syncAccountOrderFromServer(s.accountOrderByProvider);
         syncPinnedModelsFromServer(s.pinnedModelsByProvider);
         const normAdapter = normalizeDefaultAdapter(s.defaultAdapter);
         setDefaultSelection({
           adapterId: normAdapter,
-          model: s.defaultModel || "glm-5.3",
+          model: s.defaultModel,
           thinkingLevel: s.defaultThinkingLevel ?? null,
         });
         setSystemPrompt(s.systemPrompt ?? "");
@@ -757,9 +787,11 @@ export function SettingsModal({
       };
       setProviderLimits(sanitizedLimits);
       await api.updateSettings({
-        defaultAdapter: defaultSelection.adapterId,
-        defaultModel: defaultSelection.model,
-        defaultThinkingLevel: savedThinking,
+        ...(selectionEdited ? {
+          defaultAdapter: defaultSelection.adapterId,
+          defaultModel: defaultSelection.model,
+          defaultThinkingLevel: savedThinking,
+        } : {}),
         systemPrompt,
         maxConcurrentAgents: sanitizedLimits.codex,
         providerConcurrencyLimits: sanitizedLimits,
@@ -767,6 +799,7 @@ export function SettingsModal({
         inlineCodeCustomColor,
       });
       await onSaved();
+      setSelectionEdited(false);
       onToast("Đã lưu cài đặt Global.", "success");
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Failed to save global settings", "error");
@@ -999,15 +1032,15 @@ export function SettingsModal({
                     </span>
                     <DefaultModelPicker
                       value={defaultSelection}
-                      catalog={providerModelsCatalog}
-                      onChange={setDefaultSelection}
+                      catalog={globalCatalog}
+                      onChange={next => { setSelectionEdited(true); setDefaultSelection(next); }}
                       variant="global"
                       loadingProviders={providersLoading}
                       onRefreshProviders={() => void handleRefreshAllProviders()}
                       ariaLabelPrefix="Global default"
                     />
                     <p className="text-[11px] text-zinc-500">
-                      Dùng mặc định cho mọi Conversation mới và mọi Node / Project đang kế thừa Global.
+                      Lưu lựa chọn sẽ đưa provider và model lên đầu. Project và Node có override sẽ dùng lựa chọn riêng.
                     </p>
                   </div>
 
@@ -1360,7 +1393,7 @@ export function SettingsModal({
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <div className="flex items-center gap-2 min-w-0">
                               <span className="text-xs font-semibold text-zinc-200 shrink-0">
-                                Default Model
+                                Project Override
                               </span>
                               {projInheritModel ? (
                                 <span
@@ -1626,7 +1659,7 @@ export function SettingsModal({
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2 min-w-0">
                       <span className="text-xs font-semibold text-zinc-200 shrink-0">
-                        Default Model
+                        Node Override
                       </span>
                       {nodeInheritModel ? (
                         <span

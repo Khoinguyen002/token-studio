@@ -82,18 +82,6 @@ export interface SubagentProviderCatalog {
   models: SubagentModelOption[];
 }
 
-function promotePinnedSubagentModels(
-  models: SubagentModelOption[],
-  pinnedModelId?: string | null,
-): SubagentModelOption[] {
-  const target = pinnedModelId?.trim();
-  if (!target) return models;
-  const idx = models.findIndex((m) => m.id === target);
-  if (idx === -1) return models;
-  const pinnedItem: SubagentModelOption = { ...models[idx]!, pinned: true };
-  if (idx === 0) return [pinnedItem, ...models.slice(1)];
-  return [pinnedItem, ...models.slice(0, idx), ...models.slice(idx + 1)];
-}
 
 type SubagentAccountCatalogItem = NonNullable<SubagentProviderCatalog["accounts"]>[number];
 
@@ -461,7 +449,8 @@ export class SubagentManager {
     enabledModelsByProvider?: StudioRuntimeConfig["enabledModelsByProvider"];
     defaultThinkingByProvider?: StudioRuntimeConfig["defaultThinkingByProvider"];
     providerOrder?: StudioRuntimeConfig["providerOrder"];
-    pinnedModelsByProvider?: StudioRuntimeConfig["pinnedModelsByProvider"];
+    accountOrderByProvider?: StudioRuntimeConfig["accountOrderByProvider"];
+    modelOrderByProvider?: StudioRuntimeConfig["modelOrderByProvider"];
   };
   private readonly redactContext?: RedactContext;
   private readonly bus?: LoggerBus;
@@ -490,7 +479,8 @@ export class SubagentManager {
       enabledModelsByProvider?: StudioRuntimeConfig["enabledModelsByProvider"];
       defaultThinkingByProvider?: StudioRuntimeConfig["defaultThinkingByProvider"];
       providerOrder?: StudioRuntimeConfig["providerOrder"];
-      pinnedModelsByProvider?: StudioRuntimeConfig["pinnedModelsByProvider"];
+      accountOrderByProvider?: StudioRuntimeConfig["accountOrderByProvider"];
+      modelOrderByProvider?: StudioRuntimeConfig["modelOrderByProvider"];
     };
     redactContext?: RedactContext;
     bus?: LoggerBus;
@@ -658,7 +648,7 @@ export class SubagentManager {
       models: SubagentModelOption[],
       enabledIds?: string[] | null,
     ): SubagentModelOption[] => {
-      if (!enabledIds || enabledIds.length === 0) return models;
+      if (!enabledIds) return models;
       const byId = new Map(models.map((m) => [m.id, m]));
       const ordered: SubagentModelOption[] = [];
       const seen = new Set<string>();
@@ -668,7 +658,7 @@ export class SubagentManager {
         const match = byId.get(id);
         if (match) ordered.push(match);
       }
-      return ordered.length > 0 ? ordered : models;
+      return ordered;
     };
 
     const out: SubagentProviderCatalog[] = [];
@@ -714,47 +704,17 @@ export class SubagentManager {
         }
         agyAccountModelsById.set(acct.id, acctModelOpts);
       }
-      const agyPin = this.config.pinnedModelsByProvider?.["agy-acp"] ?? null;
-      const agyFiltered = promotePinnedSubagentModels(
-        applyEnabledFilter(
-          [...mergedModels.values()],
-          this.config.enabledModelsByProvider?.["agy-acp"],
-        ),
-        agyPin?.model,
-      );
-      const validAgyPin =
-        agyPin && agyFiltered.some((m) => m.id === agyPin.model)
-          ? {
-              model: agyPin.model,
-              ...(agyPin.accountId &&
-              accounts.some(
-                (a) =>
-                  a.authenticated &&
-                  a.id === agyPin.accountId &&
-                  (agyAccountModelsById.get(a.id) ?? agyFiltered).some(
-                    (m) => m.id === agyPin.model,
-                  ),
-              )
-                ? { accountId: agyPin.accountId }
-                : {}),
-            }
-          : null;
-      const rawAgyDefault = defaultAcct?.defaultModel ?? defaultAcct?.models[0]?.id;
-      const agyDefault =
-        rawAgyDefault && agyFiltered.some((m) => m.id === rawAgyDefault)
-          ? rawAgyDefault
-          : (agyFiltered[0]?.id ?? rawAgyDefault);
+      const agyFiltered = applyEnabledFilter([...mergedModels.values()], this.config.enabledModelsByProvider?.["agy-acp"]);
+      const agyDefault = agyFiltered[0]?.id;
       const nowMs = Date.now();
       const agyMappedAccounts: SubagentAccountCatalogItem[] = accounts.map((a) => {
         const cooldownUntil = this.agyManager?.getHubAccountQuotaCooldownUntil?.(a.id);
-        const acctModels = agyAccountModelsById.get(a.id);
-        const promotedAcctModels = acctModels
-          ? promotePinnedSubagentModels(acctModels, validAgyPin?.model)
-          : undefined;
+        const promotedAcctModels = applyEnabledFilter(agyAccountModelsById.get(a.id) ?? [],
+          this.config.enabledModelsByProvider?.["agy-acp"]);
         const hint = summarizeAgyAccountQuota(
           a.quota ?? null,
           cooldownUntil,
-          validAgyPin?.model ?? agyDefault,
+          agyDefault,
           nowMs,
         );
         return {
@@ -764,7 +724,7 @@ export class SubagentManager {
           isDefault: a.isDefault,
           authenticated: a.authenticated,
           ...(a.defaultModel ? { defaultModel: a.defaultModel } : {}),
-          ...(promotedAcctModels && promotedAcctModels.length > 0 ? { models: promotedAcctModels } : {}),
+          models: promotedAcctModels,
           quota: a.quota ?? null,
           ...(cooldownUntil ? { quotaExhaustedUntil: cooldownUntil } : {}),
           ...hint,
@@ -776,7 +736,6 @@ export class SubagentManager {
         label: "Antigravity ACP",
         available: accounts.some((a) => a.authenticated),
         defaultModel: agyDefault,
-        ...(validAgyPin ? { pinnedModel: validAgyPin } : {}),
         ...(agyQuotaStatus ? { quotaStatus: agyQuotaStatus } : {}),
         accounts: agyMappedAccounts,
         models: agyFiltered,
@@ -818,29 +777,8 @@ export class SubagentManager {
           });
         }
       }
-      const codexPin = this.config.pinnedModelsByProvider?.["codex-openai"] ?? null;
-      const codexOpenAiFiltered = promotePinnedSubagentModels(
-        applyEnabledFilter(
-          [...mergedModels.values()],
-          this.config.enabledModelsByProvider?.["codex-openai"],
-        ),
-        codexPin?.model,
-      );
-      const validCodexPin =
-        codexPin && codexOpenAiFiltered.some((m) => m.id === codexPin.model)
-          ? {
-              model: codexPin.model,
-              ...(codexPin.accountId &&
-              accounts.some((a) => a.authenticated && a.id === codexPin.accountId)
-                ? { accountId: codexPin.accountId }
-                : {}),
-            }
-          : null;
-      const rawCodexDefault = defaultAcct?.defaultModel ?? defaultAcct?.models[0]?.id;
-      const codexOpenAiDefault =
-        rawCodexDefault && codexOpenAiFiltered.some((m) => m.id === rawCodexDefault)
-          ? rawCodexDefault
-          : (codexOpenAiFiltered[0]?.id ?? rawCodexDefault);
+      const codexOpenAiFiltered = applyEnabledFilter([...mergedModels.values()], this.config.enabledModelsByProvider?.["codex-openai"]);
+      const codexOpenAiDefault = codexOpenAiFiltered[0]?.id;
       const codexMappedAccounts: SubagentAccountCatalogItem[] = accounts.map((a) => ({
         id: a.id,
         ...(a.label ? { label: a.label } : {}),
@@ -848,6 +786,7 @@ export class SubagentManager {
         isDefault: a.isDefault,
         authenticated: a.authenticated,
         ...(a.defaultModel ? { defaultModel: a.defaultModel } : {}),
+        models: codexOpenAiFiltered.filter(m => a.models.some(x => x.id === m.id)),
         ...summarizeCodexOpenAiAccountQuota(a.quota ?? null),
       }));
       const codexQuotaStatus = aggregateProviderQuotaStatus(codexMappedAccounts);
@@ -856,7 +795,6 @@ export class SubagentManager {
         label: "Codex (ChatGPT / OpenAI)",
         available: accounts.some((a) => a.authenticated),
         defaultModel: codexOpenAiDefault,
-        ...(validCodexPin ? { pinnedModel: validCodexPin } : {}),
         ...(codexQuotaStatus ? { quotaStatus: codexQuotaStatus } : {}),
         accounts: codexMappedAccounts,
         models: codexOpenAiFiltered,
@@ -873,10 +811,8 @@ export class SubagentManager {
       const orderedProfs = defaultProf
         ? [defaultProf, ...profiles.filter((p) => p.id !== defaultProf.id)]
         : profiles;
-      const claudePin = this.config.pinnedModelsByProvider?.["claude-code"] ?? null;
       const mergedModels = new Map<string, SubagentModelOption>();
       const mappedAccounts: NonNullable<SubagentProviderCatalog["accounts"]> = [];
-      let validClaudePin: { model: string; accountId?: string } | null = null;
 
       for (const prof of orderedProfs) {
         const mappedProfModels: SubagentModelOption[] = prof.models.map((m) => {
@@ -898,23 +834,10 @@ export class SubagentManager {
           prof.enabledModels === undefined && prof.id === "default"
             ? this.config.enabledModelsByProvider?.["claude-code"]
             : prof.enabledModels;
-        const profPinMatches = Boolean(
-          claudePin && (!claudePin.accountId || claudePin.accountId === prof.id),
-        );
-        const profFiltered = promotePinnedSubagentModels(
-          applyEnabledFilter(mappedProfModels, fallbackGlobalEnabled),
-          profPinMatches ? claudePin?.model : undefined,
-        );
+        const profFiltered = applyEnabledFilter(mappedProfModels, fallbackGlobalEnabled);
         if (prof.configured) {
           for (const m of profFiltered) {
             if (!mergedModels.has(m.id)) mergedModels.set(m.id, m);
-          }
-          if (
-            claudePin &&
-            claudePin.accountId === prof.id &&
-            profFiltered.some((m) => m.id === claudePin.model)
-          ) {
-            validClaudePin = { model: claudePin.model, accountId: prof.id };
           }
         }
         mappedAccounts.push({
@@ -929,27 +852,14 @@ export class SubagentManager {
         });
       }
 
-      if (!validClaudePin && claudePin && !claudePin.accountId && mergedModels.has(claudePin.model)) {
-        validClaudePin = { model: claudePin.model };
-      }
-      const claudeFiltered = promotePinnedSubagentModels(
-        [...mergedModels.values()],
-        validClaudePin?.model,
-      );
-      const rawClaudeDefault =
-        this.claudeCodeService?.getDefaultModel(defaultProf?.id) ??
-        defaultProf?.models[0]?.id;
-      const claudeDefault =
-        rawClaudeDefault && claudeFiltered.some((m) => m.id === rawClaudeDefault)
-          ? rawClaudeDefault
-          : (claudeFiltered[0]?.id ?? rawClaudeDefault);
+      const claudeFiltered = [...mergedModels.values()];
+      const claudeDefault = claudeFiltered[0]?.id;
       const claudeQuotaStatus = aggregateProviderQuotaStatus(mappedAccounts);
       out.push({
         adapterId: "claude-code",
         label: "Anthropic Compat",
         available: configured,
         defaultModel: claudeDefault,
-        ...(validClaudePin ? { pinnedModel: validClaudePin } : {}),
         ...(claudeQuotaStatus ? { quotaStatus: claudeQuotaStatus } : {}),
         ...(mappedAccounts.length > 0 ? { accounts: mappedAccounts } : {}),
         models: claudeFiltered,
@@ -957,7 +867,6 @@ export class SubagentManager {
     }
 
     if (!filterProvider || filterProvider === "codex") {
-      const codexCompatPin = this.config.pinnedModelsByProvider?.codex ?? null;
       if (this.openAiCompatService) {
         const profiles = this.openAiCompatService.getProfiles();
         const configured = this.openAiCompatService.isConfigured();
@@ -974,7 +883,6 @@ export class SubagentManager {
           this.config.enabledModelsByProvider?.codex !== undefined
             ? this.config.enabledModelsByProvider.codex
             : this.config.enabledModels;
-        let validCodexCompatPin: { model: string; accountId?: string } | null = null;
 
         for (const prof of orderedProfs) {
           const mappedProfModels: SubagentModelOption[] = prof.models.map((m) => {
@@ -996,23 +904,10 @@ export class SubagentManager {
             prof.enabledModels === undefined && prof.id === "default"
               ? globalCodexEnabled
               : prof.enabledModels;
-          const profPinMatches = Boolean(
-            codexCompatPin && (!codexCompatPin.accountId || codexCompatPin.accountId === prof.id),
-          );
-          const profFiltered = promotePinnedSubagentModels(
-            applyEnabledFilter(mappedProfModels, fallbackGlobalEnabled),
-            profPinMatches ? codexCompatPin?.model : undefined,
-          );
+          const profFiltered = applyEnabledFilter(mappedProfModels, fallbackGlobalEnabled);
           if (prof.configured) {
             for (const m of profFiltered) {
               if (!mergedModels.has(m.id)) mergedModels.set(m.id, m);
-            }
-            if (
-              codexCompatPin &&
-              codexCompatPin.accountId === prof.id &&
-              profFiltered.some((m) => m.id === codexCompatPin.model)
-            ) {
-              validCodexCompatPin = { model: codexCompatPin.model, accountId: prof.id };
             }
           }
           mappedAccounts.push({
@@ -1027,35 +922,14 @@ export class SubagentManager {
           });
         }
 
-        if (
-          !validCodexCompatPin &&
-          codexCompatPin &&
-          !codexCompatPin.accountId &&
-          mergedModels.has(codexCompatPin.model)
-        ) {
-          validCodexCompatPin = { model: codexCompatPin.model };
-        }
-        const codexFiltered = promotePinnedSubagentModels(
-          [...mergedModels.values()],
-          validCodexCompatPin?.model,
-        );
-        const rawCodexDefault =
-          this.config.defaultAdapter === "codex" &&
-          (!defaultProf || defaultProf.models.some((m) => m.id === this.config.defaultModel))
-            ? this.config.defaultModel
-            : (this.openAiCompatService.getDefaultModel(defaultProf?.id) ??
-              defaultProf?.models[0]?.id);
-        const codexDefault =
-          rawCodexDefault && codexFiltered.some((m) => m.id === rawCodexDefault)
-            ? rawCodexDefault
-            : (codexFiltered[0]?.id ?? rawCodexDefault);
+        const codexFiltered = [...mergedModels.values()];
+        const codexDefault = codexFiltered[0]?.id;
         const codexCompatQuotaStatus = aggregateProviderQuotaStatus(mappedAccounts);
         out.push({
           adapterId: "codex",
           label: "OpenAI Compat",
           available: configured,
           defaultModel: codexDefault,
-          ...(validCodexCompatPin ? { pinnedModel: validCodexCompatPin } : {}),
           ...(codexCompatQuotaStatus ? { quotaStatus: codexCompatQuotaStatus } : {}),
           ...(mappedAccounts.length > 0 ? { accounts: mappedAccounts } : {}),
           models: codexFiltered,
@@ -1093,27 +967,13 @@ export class SubagentManager {
             ...(m.notes ? { description: m.notes } : {}),
           };
         });
-        const filtered = promotePinnedSubagentModels(
-          applyEnabledFilter(mappedCodex, codexEnabledIds),
-          codexCompatPin?.model,
-        );
-        const validLegacyCodexPin =
-          codexCompatPin && filtered.some((m) => m.id === codexCompatPin.model)
-            ? { model: codexCompatPin.model }
-            : null;
-        const enabledSet =
-          codexEnabledIds && codexEnabledIds.length > 0 ? new Set(codexEnabledIds) : null;
-        const defaultCodex =
-          this.config.defaultAdapter === "codex" &&
-          (!enabledSet || enabledSet.has(this.config.defaultModel))
-            ? this.config.defaultModel
-            : filtered.find((m) => m.id === "qwen4-max-preview")?.id ?? filtered[0]?.id;
+        const filtered = applyEnabledFilter(mappedCodex, codexEnabledIds?.length ? codexEnabledIds : null);
+        const defaultCodex = filtered[0]?.id;
         out.push({
           adapterId: "codex",
           label: "OpenAI Compat",
           available: hasKey,
           defaultModel: defaultCodex,
-          ...(validLegacyCodexPin ? { pinnedModel: validLegacyCodexPin } : {}),
           models: filtered,
         });
       }
@@ -1150,6 +1010,33 @@ export class SubagentManager {
       });
     }
 
+    for (const provider of out) {
+      const key = provider.adapterId;
+      if (key === "muse") continue;
+      const ids = this.config.accountOrderByProvider?.[key] ?? [];
+      const accounts = provider.accounts ?? [];
+      const rankOf = (id: string) => ids.includes(id) ? ids.indexOf(id) : ids.length;
+      accounts.sort((a,b) => rankOf(a.id) - rankOf(b.id) || Number(b.isDefault) - Number(a.isDefault));
+      const order = this.config.enabledModelsByProvider?.[key] ?? this.config.modelOrderByProvider?.[key] ?? [];
+      const rank = new Map(order.map((id, i) => [id, i]));
+      const sortModels = (models: SubagentModelOption[]) =>
+        models.sort((a,b) => (rank.get(a.id) ?? rank.size) - (rank.get(b.id) ?? rank.size));
+      for (const a of accounts) {
+        a.isDefault = a === accounts[0];
+        if (a.models && (key === "codex-openai" || key === "agy-acp")) sortModels(a.models);
+        a.defaultModel = a.models?.[0]?.id;
+        if (a.models?.length) a.models[0] = { ...a.models[0]!, pinned: true };
+      }
+      if (key === "codex-openai" || key === "agy-acp" || !accounts.length) sortModels(provider.models);
+      const account = accounts.find(a => a.authenticated && a.models?.length);
+      const model = account?.models?.[0]?.id ?? provider.models[0]?.id;
+      if (!model) continue;
+      provider.models = [...(account?.models ?? []), ...provider.models.filter(m => !account?.models?.some(x => x.id === m.id))];
+      provider.models = provider.models.map(({ pinned, ...model }, i) =>
+        i === 0 ? { ...model, pinned: true } : model);
+      provider.defaultModel = model;
+      provider.pinnedModel = { model, ...(account ? {accountId: account.id} : {}) };
+    }
     const order = normalizeProviderOrder(this.config.providerOrder);
     const rank = new Map<string, number>();
     order.forEach((id, idx) => rank.set(id, idx));
@@ -1265,20 +1152,12 @@ export class SubagentManager {
           "No execution provider is configured for Muse Planner to spawn a subagent. Configure codex, codex-openai, claude-code, or agy-acp first.",
         );
       }
-      const preferred = normalizeProviderAlias(this.config.defaultAdapter);
-      const pinnedAvailable = available.filter((c) => Boolean(c.pinnedModel));
-      const picked =
-        (preferred && preferred !== "muse"
-          ? pinnedAvailable.find((c) => c.adapterId === preferred)
-          : undefined) ??
-        pinnedAvailable[0] ??
-        (preferred && preferred !== "muse"
-          ? available.find((c) => c.adapterId === preferred)
-          : undefined) ??
-        available[0]!;
+      const picked = available.find(c => c.quotaStatus !== "exhausted") ?? available[0]!;
       const pickedPin = picked.pinnedModel ?? null;
       const pickedAccount = (() => {
-        const authAccounts = (picked.accounts ?? []).filter((a) => a.authenticated);
+        const eligible = (picked.accounts ?? []).filter(a => a.authenticated && (a.models ?? picked.models).length);
+        const ready = eligible.filter(a => a.quotaStatus !== "exhausted" && (a.cooldownUntil ?? 0) <= Date.now());
+        const authAccounts = ready.length ? ready : eligible;
         if (authAccounts.length === 0) return undefined;
         if (pickedPin?.accountId) {
           const exact = authAccounts.find((a) => a.id === pickedPin.accountId);
@@ -1297,15 +1176,11 @@ export class SubagentManager {
       const acctModels = pickedAccount?.models ?? picked.models;
       const defModelId =
         pickedAccount?.defaultModel ??
-        (picked.adapterId === preferred && this.config.defaultModel
-          ? this.config.defaultModel
-          : undefined) ??
         picked.defaultModel ??
         acctModels[0]?.id;
       const pickedModel =
         (pickedPin
-          ? acctModels.find((m) => m.id === pickedPin.model) ??
-            picked.models.find((m) => m.id === pickedPin.model)
+          ? acctModels.find((m) => m.id === pickedPin.model)
           : undefined) ??
         acctModels.find((m) => m.id === defModelId) ??
         acctModels[0] ??

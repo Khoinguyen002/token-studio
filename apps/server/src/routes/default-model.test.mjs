@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { reconcileOrder } from "../../dist/config.js";
 import { AdapterRegistry } from "@studio/adapters";
 import { Hono } from "hono";
 import { AgentSessionManager } from "../../dist/agent/sessions.js";
@@ -16,7 +17,7 @@ test("Project default_adapter & default_thinking_level persist in DB v18 and res
   const dbPath = path.join(tmpRoot, "studio.db");
   const db = openStudioDatabase(dbPath);
   const versionRow = db.prepare("PRAGMA user_version").get();
-  assert.equal(Number(versionRow.user_version), 22);
+  assert.equal(Number(versionRow.user_version), 24);
 
   const repo = new StudioRepository(db);
   const registry = new AdapterRegistry({
@@ -28,8 +29,8 @@ test("Project default_adapter & default_thinking_level persist in DB v18 and res
 
   const config = {
     tokenPlanApiKey: "",
-    defaultAdapter: "agy-acp",
-    defaultModel: "gemini-4-neon",
+    providerOrder: ["agy-acp", "muse"],
+    enabledModelsByProvider: { "agy-acp": ["gemini-4-neon"] },
     defaultThinkingLevel: "xhigh",
     nodeOverrides: {
       "node-win": {
@@ -39,6 +40,7 @@ test("Project default_adapter & default_thinking_level persist in DB v18 and res
       },
     },
   };
+  reconcileOrder(config);
 
   const app = new Hono();
   const deps = {

@@ -258,7 +258,7 @@ function ModelMenu({
   const [cursor, setCursor] = useState<number | null>(null);
   const providerOrder = useProviderOrder();
   const { pinnedModels } = usePinnedModels();
-  const { tabs, active, results, pinned, loading } = useMemo(() => {
+  const { tabs, active, results, loading } = useMemo(() => {
     const groups = sortItemsByProviderOrder(
       [
         {
@@ -301,20 +301,12 @@ function ModelMenu({
       .filter((m) => !term || [m.label, m.id, m.suffix, g.label].some((s) => s?.toLowerCase().includes(term)))
       .map((m) => ({
         ...m,
-        pinned: g.adapterId !== "muse" && pinnedModels[g.adapterId]?.model === m.id,
+        pinned: g.items[0]?.id === m.id,
         selected: g.adapterId === value.adapterId && m.id === value.model,
       })));
-    // Keep pins first and make a saved selection beyond the first page reachable on open.
-    const pinned = rows.filter((m) => m.pinned);
-    const rest = rows.filter((m) => !m.pinned);
-    const selected = rest.findIndex((m) => m.selected);
-    if (selected >= 0 && selected + pinned.length >= PAGE_SIZE) {
-      rest.unshift(...rest.splice(selected, 1));
-    }
-    const results = [...pinned, ...rest];
-    return { tabs, active, results, pinned, loading: loadingProviders && scope.some((g) => !g.items.length) };
+    return { tabs, active, results: rows, loading: loadingProviders && scope.some((g) => !g.items.length) };
   }, [catalog, loadingProviders, pinnedModels, providerOrder, provider, query, value.adapterId, value.model]);
-  const visible = results.slice(0, limit);
+  const visible = results.slice(0, Math.max(limit, results.findIndex(m => m.selected) + 1));
   const index = Math.min(cursor ?? Math.max(0, visible.findIndex((m) => m.selected)), visible.length - 1);
   const listId = id + "-list";
   const optionId = (i: number) => listId + "-" + i;
@@ -397,7 +389,7 @@ function ModelMenu({
         } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
           e.preventDefault();
           const next = Math.max(0, Math.min(results.length - 1, index + (e.key === "ArrowDown" ? 1 : -1)));
-          if (next >= limit) setLimit(limit + PAGE_SIZE);
+          if (next >= visible.length) setLimit(visible.length + PAGE_SIZE);
           setCursor(next);
         } else if (e.key === "Enter" && e.target === input.current) {
           e.preventDefault();
@@ -444,15 +436,15 @@ function ModelMenu({
         <div role="listbox" id={listId} aria-label="Models">
           {visible.map((row, i) => (
             <Fragment key={row.adapterId + ":" + row.id}>
-              {i === 0 && row.pinned && <div className="px-3 py-1 text-zinc-400">Đã ghim</div>}
               <div role="option" id={optionId(i)} aria-selected={row.selected}
                 title={providerDisplayName(row.adapterId) + " · " + row.id}
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => onSelect(row.adapterId, row.id)}
                 className={cn("flex min-h-9 cursor-pointer items-center gap-2 rounded-lg px-3 hover:bg-white/[0.08]",
-                  i === index && "bg-white/[0.08]", pinned.length > 0 && i === pinned.length && "mt-1 border-t border-white/[0.08]")}>
+                  i === index && "bg-white/[0.08]")}>
                 {active === "all" && <DefaultProviderLogo adapterId={row.adapterId} />}
                 <span className="truncate">{row.label}</span>
+                {row.pinned && <span className="shrink-0 rounded-full bg-coastal-500 px-1.5 py-px text-[10px] font-medium text-white">Mặc định</span>}
                 {row.suffix && <span className="truncate text-zinc-400">{row.suffix}</span>}
                 {row.selected && <Check aria-hidden className="ml-auto size-4 shrink-0 text-agy-accent" />}
               </div>
@@ -469,9 +461,9 @@ function ModelMenu({
             {active !== "all" && <Button size="sm" onClick={() => filter("all", query)}>Tìm trong tất cả</Button>}
           </div>
         )}
-        {results.length > limit && (
+        {results.length > visible.length && (
           <Button fullWidth size="sm" onClick={() => {
-            setLimit(limit + PAGE_SIZE);
+            setLimit(visible.length + PAGE_SIZE);
             input.current?.focus();
           }}>Hiện thêm</Button>
         )}

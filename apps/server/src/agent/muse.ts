@@ -3052,6 +3052,17 @@ export class MuseService {
     return this.store.hasAccount(accountId);
   }
 
+  onOrderChange?: (head?: string) => void;
+
+  bindAccountOrder(onChange: (head?: string) => void) {
+    this.onOrderChange = onChange;
+    return {
+      ids: () => this.store.listAccounts().map(a => a.id),
+      current: () => this.store.getDefaultAccountId(),
+      select: (id: string) => this.store.setDefaultAccount(id),
+    };
+  }
+
   getDefaultAccountId(): string | null {
     return this.store.getDefaultAccountId();
   }
@@ -3717,6 +3728,7 @@ export class MuseService {
           makeDefault: parsed.data.makeDefault,
           intrusionWatchEnabled: parsed.data.intrusionWatchEnabled,
         });
+        this.onOrderChange?.(parsed.data.makeDefault ? acc.id : undefined);
         this.getOrCreateRuntime(acc.id);
         this.bumpSecretVersion();
         if (acc.intrusionWatchEnabled) {
@@ -3781,6 +3793,7 @@ export class MuseService {
       }
       try {
         const acc = this.store.setDefaultAccount(parsed.data.accountId);
+        this.onOrderChange?.(acc.id);
         return jsonNoStore(c, { ok: true, status: this.buildStatusPayload(c, acc.id) });
       } catch (err) {
         return this.routeError(c, err);
@@ -3794,6 +3807,7 @@ export class MuseService {
         if (!existing) throw new MuseAccountNotFoundError(id);
         await this.runAccountMutation(existing.id, "deleting", () => {
           this.store.deleteAccount(existing.id);
+          this.onOrderChange?.();
         });
         this.watcher?.purgeAccount(existing.id);
         this.lifecycleHooks.onInvalidateAccountSessions?.(existing.id);
@@ -3942,6 +3956,7 @@ export class MuseService {
             return jsonNoStore(c, { error: "Cookie Muse không được để trống." }, 400);
           }
           const created = this.store.createAccount({ label, cookie, proxyUrl: proxyUrl ?? "" });
+          this.onOrderChange?.();
           this.getOrCreateRuntime(created.id);
           this.bumpSecretVersion();
           const auth = this.store.getAuthConfig(created.id);

@@ -1254,7 +1254,7 @@ function ClaudeProfileEditor({
               onChange={(e) => setSetAsDefault(e.target.checked)}
               className="accent-agy-accent"
             />
-            <span>Đặt làm profile mặc định</span>
+            <span>Đưa profile lên đầu</span>
           </label>
         )}
       </div>
@@ -1487,27 +1487,29 @@ function ClaudeProfileEditor({
                     </button>
 
                     <button
+                      disabled={isDefault || (profile?.enabledModels != null && !profile.enabledModels.includes(m.id))}
                       aria-pressed={isDefault}
                       type="button"
                       onClick={() => {
+                        setModels(prev => [m, ...prev.filter(x => x.id !== m.id)]);
                         setDefaultModel(m.id);
                         setModelsCustomized(true);
                         setDirty(true);
                       }}
-                      title={isDefault ? "Model mặc định của Profile" : "Đặt làm mặc định"}
+                      title={isDefault ? "Model mặc định của Profile" : "Đưa lên đầu"}
                       className={cn(
                         "inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] border active:scale-[0.97] transition-[color,background-color,border-color,transform]",
                         isDefault
-                          ? "bg-amber-950/60 border-amber-400/30 text-amber-200"
+                          ? "rounded-full bg-amber-400 text-zinc-950 border-none font-medium"
                           : "bg-white/[0.03] border-white/[0.08] text-zinc-400 hover:text-zinc-200",
                       )}
                     >
                       {isDefault ? (
-                        <Check aria-hidden="true" className="w-2.5 h-2.5 text-amber-300" />
+                        <Check aria-hidden="true" className="w-2.5 h-2.5 text-current" />
                       ) : (
                         <Star aria-hidden="true" className="w-2.5 h-2.5" />
                       )}
-                      <span>{isDefault ? "Mặc định" : "Chọn"}</span>
+                      <span>{isDefault ? "Mặc định" : "Đưa lên đầu"}</span>
                     </button>
 
                     <button
@@ -1876,7 +1878,7 @@ export function ClaudeCodeSettingsCard({
                         >
                           {p.providerLabel}
                         </span>
-                        {p.isDefault && (
+                        {idx === 0 && (
                           <span className="px-1.5 py-px rounded-full bg-coastal-500 text-white text-[10px] font-medium shrink-0">
                             Mặc định
                           </span>
@@ -1917,7 +1919,7 @@ export function ClaudeCodeSettingsCard({
                             </Button>
                           </div>
                         )}
-                        {!p.isDefault && (
+                        {idx !== 0 && (
                           <Button
                             variant="subtle"
                             size="sm"
@@ -1925,7 +1927,7 @@ export function ClaudeCodeSettingsCard({
                             onClick={() => void handleSetDefault(p)}
                             className="h-6 px-2 text-[10.5px]"
                           >
-                            Đặt mặc định
+                            Đưa lên đầu
                           </Button>
                         )}
                         {p.configured && (onRefreshQuota || p.capabilities?.modelsApi !== false) && (

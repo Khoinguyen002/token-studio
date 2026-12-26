@@ -207,6 +207,10 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     }
     throw err;
   }
+  if (typeof window !== "undefined" && method !== "GET" &&
+    (url === "/api/settings" || /^\/api\/[^/]+\/(profiles|accounts)(\/|$)/.test(url))) {
+    window.dispatchEvent(new Event("studio:order-changed"));
+  }
   return data;
 }
 
@@ -226,6 +230,7 @@ export interface ConcurrencySnapshot extends ConcurrencyBucketStats {
 }
 
 export interface HealthResponse {
+  modelOrderByProvider?: ResolvedProviderAccountOrder;
   ok: boolean;
   authMode: "token" | "cf-access";
   defaultAdapter?: AdapterId;
@@ -266,6 +271,7 @@ export interface AndroidLatestInfo {
 }
 
 export interface SettingsResponse {
+  modelOrderByProvider?: ResolvedProviderAccountOrder;
   authMode: "token" | "cf-access";
   defaultAdapter?: AdapterId;
   defaultModel: string;
@@ -508,6 +514,7 @@ export const api = {
     acpArgs?: string;
     enabledModels?: string[] | null;
     enabledModelsByProvider?: ProviderEnabledModels;
+    modelOrderByProvider?: ProviderEnabledModels;
     providerOrder?: ProviderOrderId[] | null;
     accountOrderByProvider?: ProviderAccountOrder | null;
     defaultThinkingByProvider?: ProviderDefaultThinkingByProvider;

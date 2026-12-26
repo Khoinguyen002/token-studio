@@ -366,6 +366,7 @@ export const UpdateSettingsSchema = z.object({
   acpArgs: z.string().optional(),
   enabledModels: z.array(z.string().min(1)).nullable().optional(),
   enabledModelsByProvider: ProviderEnabledModelsSchema.optional(),
+  modelOrderByProvider: ProviderEnabledModelsSchema.optional(),
   providerOrder: z.array(z.string().min(1)).max(32).nullable().optional(),
   accountOrderByProvider: ProviderAccountOrderSchema.nullable().optional(),
   defaultThinkingByProvider: ProviderDefaultThinkingByProviderSchema.optional(),

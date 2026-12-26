@@ -32,6 +32,8 @@ export interface DefaultModelSelection {
 }
 
 export interface DefaultModelLayerLike {
+  providerOrder?: ProviderOrderId[];
+  pinnedModelsByProvider?: Partial<Record<ProviderOrderId, {model: string} | null>>;
   defaultAdapter?: AdapterId | null;
   defaultModel?: string | null;
   defaultThinkingLevel?: string | null;
@@ -89,8 +91,14 @@ export function normalizePermissionModeForAdapter(
 export function applyEnabledModelOrder<T extends { id: string }>(
   allModels: T[],
   enabledIds?: string[] | null,
+  order?: readonly string[],
 ): T[] {
-  if (!enabledIds || enabledIds.length === 0) return allModels;
+  if (!enabledIds) {
+    if (!order?.length) return allModels;
+    const rank = new Map(order.map((id, idx) => [id, idx]));
+    return [...allModels].sort((a, b) =>
+      (rank.get(a.id) ?? rank.size) - (rank.get(b.id) ?? rank.size));
+  }
   const byId = new Map(allModels.map((m) => [m.id, m]));
   const ordered: T[] = [];
   const seen = new Set<string>();
@@ -100,7 +108,7 @@ export function applyEnabledModelOrder<T extends { id: string }>(
     const match = byId.get(id);
     if (match) ordered.push(match);
   }
-  return ordered.length > 0 ? ordered : allModels;
+  return ordered;
 }
 
 export function resolveClaudeProfile(
@@ -471,8 +479,9 @@ export function resolveEffectiveDefaultSelection(params: {
     rawThinking = params.nodeOverride.defaultThinkingLevel;
   } else {
     source = "global";
-    rawAdapter = params.global?.defaultAdapter;
-    rawModel = params.global?.defaultModel;
+    const head = params.global?.providerOrder?.[0];
+    rawAdapter = head ?? params.global?.defaultAdapter;
+    rawModel = (head && params.global?.pinnedModelsByProvider?.[head]?.model) || params.global?.defaultModel;
     rawThinking = params.global?.defaultThinkingLevel;
   }
 
@@ -480,7 +489,7 @@ export function resolveEffectiveDefaultSelection(params: {
   if (adapterId === "muse") {
     return { adapterId, model: MUSE_MODEL, thinkingLevel: null, source };
   }
-  const model = rawModel?.trim() || params.fallbackModel || "glm-5.3";
+  const model = rawModel?.trim() || params.fallbackModel || (adapterId === "codex" ? "glm-5.3" : "");
   const meta = params.catalog ? findUnifiedModel(params.catalog, adapterId, model) : undefined;
   const thinkingLevel = resolveThinkingForUnifiedModel(meta, rawThinking);
 

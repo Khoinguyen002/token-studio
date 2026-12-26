@@ -1699,12 +1699,8 @@ test("SubagentManager orders providers by providerOrder, promotes pinned models,
     defaultThinkingLevel: null,
     enabledModels: null,
     providerOrder: ["muse", "claude-code", "codex-openai", "agy-acp", "codex"],
-    pinnedModelsByProvider: {
-      codex: null,
-      "codex-openai": { model: "non-existent-stale-model" },
-      "agy-acp": null,
-      "claude-code": { model: "claude-opus-4-6", accountId: "p2" },
-    },
+    accountOrderByProvider: { "claude-code": ["p2", "p1"] },
+    enabledModelsByProvider: { "codex-openai": ["non-existent-stale-model", "gpt-5.4", "gpt-5.4-mini"] },
   };
   const fakeClaudeService = {
     isConfigured: () => true,
@@ -1728,6 +1724,7 @@ test("SubagentManager orders providers by providerOrder, promotes pinned models,
         isDefault: false,
         configured: true,
         defaultModel: "claude-haiku-4-5-20251001",
+        enabledModels: ["claude-opus-4-6", "claude-haiku-4-5-20251001"],
         models: [
           { id: "claude-haiku-4-5-20251001", label: "Haiku 4.5", contextWindow: 200_000, supportsEffort: false },
           { id: "claude-opus-4-6", label: "Opus 4.6", contextWindow: 200_000, supportsEffort: true },
@@ -1814,7 +1811,8 @@ test("SubagentManager orders providers by providerOrder, promotes pinned models,
     assert.equal(claudeCat?.accounts?.find((a) => a.id === "p2")?.models?.[0]?.pinned, true);
     // Stale pin on codex-openai is omitted
     const codexCat = cats.find((c) => c.adapterId === "codex-openai");
-    assert.equal(codexCat?.pinnedModel, undefined);
+    assert.deepEqual(codexCat?.pinnedModel, {model: "gpt-5.4", accountId: "cx1"});
+    assert.equal(claudeCat.models.filter(m => m.pinned).length, 1);
 
     // Muse auto-pick prefers the pinned provider/model/accountId
     const autoSub = await subagentManager.spawnSubagent(
@@ -1831,7 +1829,7 @@ test("SubagentManager orders providers by providerOrder, promotes pinned models,
     assert.equal(repo.getSession(autoSub.subagentId)?.accountId, "p2");
 
     // Explicit adapterId without model prefers that provider's pinned model over defaultModel
-    config.pinnedModelsByProvider["codex-openai"] = { model: "gpt-5.4-mini" };
+    config.enabledModelsByProvider["codex-openai"] = ["gpt-5.4-mini"];
     const explicitSub = await subagentManager.spawnSubagent(
       {
         sessionId: museParent.id,

@@ -170,6 +170,18 @@ export class CodexOpenAiService {
     return this.profileStore.resolveAccountId(requestedId);
   }
 
+  private orderModels?: (live: string[]) => { order: string[]; first?: string };
+
+  bindAccountOrder(onChange: (head?: string) => void, orderModels: NonNullable<CodexOpenAiService["orderModels"]>) {
+    this.orderModels = orderModels;
+    this.profileStore.onOrderChange = onChange;
+    return {
+      ids: () => this.profileStore.listAccounts().map(a => a.id),
+      current: () => this.profileStore.getDefaultAccountId(),
+      select: (id: string) => this.profileStore.setDefaultAccount(id, false),
+    };
+  }
+
   getDefaultAccountId(): string | undefined {
     return this.profileStore.getDefaultAccountId() ?? undefined;
   }
@@ -371,16 +383,20 @@ export class CodexOpenAiService {
       const authenticated = probe
         ? probe.authenticated
         : Boolean(disk?.account || hasCodexAuthFile(this.profileStore.getProfileHome(rec.id)));
+      const models = [...(probe?.models ?? disk?.models ?? [])];
+      const ordered = this.orderModels?.(models.map(m => m.id));
+      if (ordered) {
+        const rank = new Map(ordered.order.map((id, idx) => [id, idx]));
+        models.sort((a, b) => rank.get(a.id)! - rank.get(b.id)!);
+      }
       return {
         id: rec.id,
         ...(rec.label ? { label: rec.label } : {}),
         authenticated,
         isDefault: rec.id === defaultId,
         account,
-        models: probe?.models ?? disk?.models ?? [],
-        ...(probe?.defaultModel ?? disk?.defaultModel
-          ? { defaultModel: probe?.defaultModel ?? disk?.defaultModel }
-          : {}),
+        models,
+        defaultModel: ordered ? ordered.first : probe?.defaultModel ?? disk?.defaultModel,
         quota: quota ? { ...quota, accountId: rec.id } : null,
         ...(probe?.fetchedAt ?? disk?.fetchedAt ? { fetchedAt: probe?.fetchedAt ?? disk?.fetchedAt } : {}),
         ...(probe?.error ? { error: probe.error } : {}),
@@ -394,6 +410,9 @@ export class CodexOpenAiService {
     return {
       ...status,
       accountId,
+      ...(this.orderModels ? {
+        defaultModel: this.orderModels(status.models.map(m => m.id)).first,
+      } : {}),
       ...(defaultAccountId ? { defaultAccountId } : {}),
       accounts,
       login: { ...this.loginState },

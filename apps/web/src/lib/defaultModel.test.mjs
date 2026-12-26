@@ -152,8 +152,10 @@ test("buildProviderModelsCatalog aggregates models from all 4 providers", () => 
 test("resolveEffectiveDefaultSelection enforces Project > Node > Global bundle inheritance", () => {
   const globalOnly = resolveEffectiveDefaultSelection({
     global: {
-      defaultAdapter: "agy-acp",
-      defaultModel: "gemini-4-neon",
+      providerOrder: ["agy-acp", "muse"],
+      pinnedModelsByProvider: { "agy-acp": { model: "gemini-4-neon" } },
+      defaultAdapter: "muse",
+      defaultModel: "Muse Web",
       defaultThinkingLevel: "xhigh",
     },
     catalog: sampleCatalog,
@@ -297,12 +299,12 @@ test("applyEnabledModelOrder filters, preserves custom order, and falls back saf
     { id: "m3", label: "M3" },
   ];
   assert.deepEqual(applyEnabledModelOrder(catalog, null), catalog);
-  assert.deepEqual(applyEnabledModelOrder(catalog, []), catalog);
+  assert.deepEqual(applyEnabledModelOrder(catalog, []), []);
   assert.deepEqual(
     applyEnabledModelOrder(catalog, ["m3", "stale-id", "m1", "m3"]).map((m) => m.id),
     ["m3", "m1"],
   );
-  assert.deepEqual(applyEnabledModelOrder(catalog, ["nonexistent-only"]), catalog);
+  assert.deepEqual(applyEnabledModelOrder(catalog, ["nonexistent-only"]), []);
 });
 
 test("collectClaudeCodeModels, resolveClaudeProfile, and resolveClaudeProfileModels handle multi-profile catalogs cleanly", () => {

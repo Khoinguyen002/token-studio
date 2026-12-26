@@ -647,7 +647,7 @@ test("DB v21 migration, legacy Claude handover ('default'), mid-turn PATCH switc
   closeStudioDatabase(db);
 
   db = openStudioDatabase(dbPath);
-  assert.equal(Number(db.prepare("PRAGMA user_version").get().user_version), 22);
+  assert.equal(Number(db.prepare("PRAGMA user_version").get().user_version), 24);
   const qCols = new Set(db.prepare("PRAGMA table_info(queued_messages)").all().map((c) => c.name));
   assert.ok(qCols.has("account_id"));
   assert.ok(qCols.has("thinking_level"));

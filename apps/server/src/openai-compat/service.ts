@@ -31,6 +31,7 @@ import {
   loadStoredConfig,
   SAFE_OPENAI_COMPAT_PROFILE_ID_RE,
   saveStoredConfig,
+  reconcileOrder, orderSettings, prioritize,
   STUDIO_CODEX_HOME_DIR,
   STUDIO_CONFIG_DIR,
   syncOpenAiCompatRuntimeMirror,
@@ -471,6 +472,13 @@ export class OpenAiCompatService {
   }
 
   private persistProfilesToDisk(): void {
+    const state = this.config.openAiCompat;
+    const ids = this.config.accountOrderByProvider?.["codex"];
+    if (ids && state.defaultProfileId && (!ids[0] || state.profiles?.some(p => p.id === ids[0]))) {
+      this.config.accountOrderByProvider["codex"] = prioritize(ids, state.defaultProfileId);
+    }
+    reconcileOrder(this.config);
+    this.config.refreshOrder?.();
     const oc = this.ensureStateContainer();
     const profiles = (oc.profiles ?? []).map((p) => {
       const adapter = resolveOpenAiCompatGatewayAdapter(p.baseUrl, p.providerId);
@@ -480,7 +488,7 @@ export class OpenAiCompatService {
         providerId: adapter.id,
         baseUrl: adapter.normalizeBaseUrl?.(p.baseUrl) ?? normalizeOpenAiCompatBaseUrl(p.baseUrl),
         apiKey: p.apiKey.trim(),
-        defaultModel: p.defaultModel || (adapter.id === "alibaba" ? "qwen4-max-preview" : ""),
+        defaultModel: p.defaultModel ?? (adapter.id === "alibaba" ? "qwen4-max-preview" : ""),
         ...(p.models ? { models: p.models.map((m) => ({ ...m })) } : {}),
         ...(p.enabledModels !== undefined ? { enabledModels: p.enabledModels } : {}),
         ...(p.createdAt !== undefined ? { createdAt: p.createdAt } : {}),
@@ -504,7 +512,7 @@ export class OpenAiCompatService {
       loadStoredConfig().openAiCompat !== undefined ||
       fs.existsSync(STUDIO_CONFIG_DIR)
     ) {
-      saveStoredConfig({ openAiCompat: storedPayload });
+      saveStoredConfig({ ...orderSettings(this.config), openAiCompat: storedPayload });
     }
     syncOpenAiCompatRuntimeMirror(oc);
   }
@@ -646,6 +654,9 @@ export class OpenAiCompatService {
   getDefaultModel(profileId?: string): string {
     const prof = this.resolveTargetProfile(profileId);
     const models = this.getModels(prof?.id);
+    if (prof?.enabledModels) {
+      return prof.enabledModels.find(id => models.some(m => m.id === id)) ?? "";
+    }
     const oc = this.ensureStateContainer();
     const candidate = prof?.defaultModel?.trim() || oc.defaultModel.trim();
     if (candidate && models.some((m) => m.id === candidate)) {
@@ -699,8 +710,9 @@ export class OpenAiCompatService {
         Array.isArray(p.models) && p.models.length > 0
           ? p.models.map((m) => ({ ...m }))
           : (creds.adapter.getStarterModels?.() ?? []);
-      const defaultModel =
-        p.defaultModel && (models.length === 0 || models.some((m) => m.id === p.defaultModel))
+      const defaultModel = p.enabledModels
+        ? p.enabledModels.find(id => models.some(m => m.id === id)) ?? ""
+        : p.defaultModel && (models.length === 0 || models.some((m) => m.id === p.defaultModel))
           ? p.defaultModel
           : (models[0]?.id ?? "qwen4-max-preview");
 
@@ -894,6 +906,9 @@ export class OpenAiCompatService {
       };
 
       const oc = this.ensureStateContainer();
+      if (input.defaultModel && created.enabledModels == null) {
+        created.models?.sort((a, b) => Number(b.id === defaultModel) - Number(a.id === defaultModel));
+      }
       profiles.push(created);
       const wantsDefault = Boolean(input.makeDefault ?? input.setAsDefault);
       if (wantsDefault || !oc.defaultProfileId || profiles.length === 1) {
@@ -1083,6 +1098,15 @@ export class OpenAiCompatService {
         this.ensureStateContainer().defaultProfileId = id;
       }
 
+      if (patch.defaultModel && patch.enabledModels === undefined) {
+        if (existing.enabledModels) {
+          if (existing.enabledModels.includes(patch.defaultModel)) {
+            existing.enabledModels = prioritize(existing.enabledModels, patch.defaultModel);
+          }
+        } else {
+          existing.models?.sort((a,b) => Number(b.id === patch.defaultModel) - Number(a.id === patch.defaultModel));
+        }
+      }
       const nextFp = nextCreds.configured
         ? this.computeFingerprint(nextCreds.baseUrl, nextCreds.apiKey)
         : null;
@@ -1399,8 +1423,6 @@ export class OpenAiCompatService {
         const filteredEnabled = profile.enabledModels.filter((eid) => validIds.has(eid));
         if (filteredEnabled.length > 0) {
           profile.enabledModels = filteredEnabled;
-        } else if (profile.enabledModels.length > 0 && nextModels.length > 0) {
-          profile.enabledModels = null;
         }
       }
 
@@ -1410,6 +1432,9 @@ export class OpenAiCompatService {
           ? prevDefault
           : (nextModels[0]?.id ?? prevDefault ?? "qwen4-max-preview");
 
+      // A catalog refresh can add entries but must not change the user's order.
+      const rank = new Map(existingModels.map((m, index) => [m.id, index]));
+      nextModels.sort((a, b) => (rank.get(a.id) ?? rank.size) - (rank.get(b.id) ?? rank.size));
       profile.models = nextModels;
       profile.defaultModel = nextDefaultModel;
       profile.updatedAt = Date.now();
@@ -1430,7 +1455,7 @@ export class OpenAiCompatService {
             addedCount,
             updatedCount,
             removedCount,
-            defaultModel: nextDefaultModel,
+            defaultModel: profile.defaultModel,
             pricingSource: fetchResult.pricingSource ?? null,
           },
         },

@@ -112,6 +112,8 @@ export interface StoredTtsConfig {
 }
 
 export interface StoredConfig {
+  orderVersion?: 1;
+  modelOrderByProvider?: ProviderAccountOrder;
   defaultAdapter?: AdapterId;
   defaultModel?: string;
   defaultThinkingLevel?: string | null;
@@ -164,6 +166,8 @@ export interface StudioSfHubConfig {
 }
 
 export interface StudioRuntimeConfig {
+  migrateAccountOrder?: boolean;
+  refreshOrder?: () => void;
   port: number;
   authToken: string;
   authMode: StudioAuthMode;
@@ -181,6 +185,7 @@ export interface StudioRuntimeConfig {
   acpArgs: string;
   enabledModels: string[] | null;
   enabledModelsByProvider: ResolvedProviderEnabledModels;
+  modelOrderByProvider?: ResolvedProviderAccountOrder;
   providerOrder: ProviderOrderId[];
   accountOrderByProvider: ResolvedProviderAccountOrder;
   defaultThinkingByProvider: ResolvedProviderDefaultThinkingByProvider;
@@ -372,7 +377,9 @@ function resolveDefaultProfileEffective(
     Array.isArray(active.models) && active.models.length > 0
       ? active.models.map((m) => ({ ...m }))
       : DEFAULT_CLAUDE_CODE_MODELS.map((m) => ({ ...m }));
-  const defaultModel = active.defaultModel?.trim() || models[0]?.id || "claude-sonnet-4-6";
+  const defaultModel = active.enabledModels
+    ? active.enabledModels.find(id => models.some(m => m.id === id)) ?? ""
+    : active.defaultModel?.trim() || models[0]?.id || "claude-sonnet-4-6";
   const authMode: ClaudeCodeAuthMode =
     active.authMode ??
     getClaudeGatewayAdapterById(resolveClaudeGatewayAdapter(baseUrl, active.providerId).id)
@@ -437,7 +444,9 @@ function resolveDefaultOpenAiCompatProfileEffective(
     Array.isArray(active.models) && active.models.length > 0
       ? active.models.map((m) => ({ ...m }))
       : getDefaultAlibabaCompatModels();
-  const defaultModel = active.defaultModel?.trim() || models[0]?.id || "qwen4-max-preview";
+  const defaultModel = active.enabledModels
+    ? active.enabledModels.find(id => models.some(m => m.id === id)) ?? ""
+    : active.defaultModel?.trim() || models[0]?.id || "qwen4-max-preview";
 
   return {
     baseUrl,
@@ -459,6 +468,118 @@ export function syncOpenAiCompatRuntimeMirror(
   openAiCompat.apiKeySource = mirror.apiKeySource;
   openAiCompat.defaultModel = mirror.defaultModel;
   openAiCompat.models = mirror.models;
+}
+
+type ModelProvider = keyof ResolvedProviderEnabledModels;
+type OrderPatch = Pick<StoredConfig, "defaultAdapter" | "defaultModel" | "pinnedModelsByProvider" | "enabledModelsByProvider">;
+
+export function prioritize(ids: string[], ...heads: (string | undefined | null)[]): string[] {
+  return [...new Set([...heads, ...ids].filter((id): id is string => Boolean(id)))];
+}
+
+export function liveOrder(ids: string[], live: string[]): string[] {
+  const available = new Set(live);
+  return prioritize(live, ...ids.filter(id => available.has(id)));
+}
+
+export function reconcileOrder(c: StudioRuntimeConfig, patch: OrderPatch = {}, migrate = false): void {
+  c.providerOrder = normalizeProviderOrder([patch.defaultAdapter ?? "", ...(c.providerOrder ?? [])]);
+  c.defaultAdapter = c.providerOrder[0]!;
+  c.accountOrderByProvider ??= normalizeProviderAccountOrder();
+  c.modelOrderByProvider ??= normalizeProviderAccountOrder();
+  c.enabledModelsByProvider ??= { ...DEFAULT_PROVIDER_ENABLED_MODELS };
+  const derived = normalizeProviderPinnedModels();
+  for (const key of c.providerOrder) {
+    if (key === "muse") continue;
+    const state = key === "claude-code" ? c.claudeCode : key === "codex" ? c.openAiCompat : undefined;
+    const profiles = state?.profiles ?? [];
+    const pin = patch.pinnedModelsByProvider?.[key];
+    const requested = c.defaultAdapter === key ? patch.defaultModel : undefined;
+    let accounts = prioritize(c.accountOrderByProvider[key],
+      migrate ? state?.defaultProfileId : undefined, pin?.accountId);
+    if (state?.hasExplicitProfiles && !profiles.length) {
+      c.accountOrderByProvider[key] = [];
+      state.defaultProfileId = undefined;
+      continue;
+    }
+    if (state && profiles.length) {
+      accounts = liveOrder(accounts, profiles.map(p => p.id));
+      state.defaultProfileId = accounts[0];
+    }
+    c.accountOrderByProvider[key] = accounts;
+    const accountId = accounts[0];
+    const enabled = c.enabledModelsByProvider[key];
+    const preferred = prioritize([], requested, pin?.model);
+    // An explicit allowlist already carries order. In all-enabled mode keep
+    // a separate catalog order so future discoveries remain enabled.
+    if (!profiles.length) {
+      if (enabled) c.enabledModelsByProvider[key] = liveOrder(preferred, enabled);
+      else c.modelOrderByProvider[key] = prioritize(c.modelOrderByProvider[key], ...preferred);
+    }
+    for (const profile of profiles) {
+      const first = profile.id === accountId;
+      const ids = (profile.models ?? []).map(m => m.id);
+      const heads = prioritize([], first ? requested : undefined,
+        (first || profile.id === pin?.accountId) ? pin?.model : undefined,
+        migrate ? profile.defaultModel : undefined);
+      if (first && patch.enabledModelsByProvider?.[key] !== undefined) {
+        profile.enabledModels = enabled;
+      }
+      if (profile.enabledModels === undefined && profile.id === "default" && enabled) {
+        profile.enabledModels = enabled;
+      }
+      if (profile.enabledModels != null) {
+        const valid = new Set(ids);
+        profile.enabledModels = liveOrder(heads, profile.enabledModels);
+        profile.defaultModel = profile.enabledModels.find(id => valid.has(id)) ?? "";
+      } else {
+        if (!heads.length) {
+          profile.defaultModel = ids[0] ?? "";
+          continue;
+        }
+        const order = liveOrder(heads, ids);
+        const rank = new Map(order.map((id, i) => [id, i]));
+        profile.models?.sort((a, b) => rank.get(a.id)! - rank.get(b.id)!);
+        profile.defaultModel = order[0] ?? "";
+      }
+    }
+    const current = profiles.find(p => p.id === accountId);
+    const model = current ? current.defaultModel :
+      (c.enabledModelsByProvider[key] ?? c.modelOrderByProvider[key])[0] ?? state?.models?.[0]?.id;
+    if (model) derived[key] = { model, ...(accountId ? { accountId } : {}) };
+  }
+  c.enabledModels = c.enabledModelsByProvider.codex;
+  c.pinnedModelsByProvider = derived;
+  if (c.claudeCode?.profiles?.length) syncClaudeRuntimeMirror(c.claudeCode);
+  if (c.openAiCompat?.profiles?.length) syncOpenAiCompatRuntimeMirror(c.openAiCompat);
+  c.defaultModel = c.defaultAdapter === "muse" ? "Muse Web" :
+    derived[c.defaultAdapter as ModelProvider]?.model ?? "";
+}
+
+// Persist order and remove legacy independent selections. Never serialize
+// runtime credentials or synthesized profiles from the environment.
+export function orderSettings(c: StudioRuntimeConfig): StoredConfig {
+  const stored = loadStoredConfig();
+  const result: StoredConfig = {
+    orderVersion: 1, providerOrder: c.providerOrder,
+    accountOrderByProvider: c.accountOrderByProvider, modelOrderByProvider: c.modelOrderByProvider,
+    enabledModelsByProvider: c.enabledModelsByProvider, enabledModels: c.enabledModels,
+    defaultAdapter: undefined, defaultModel: undefined, pinnedModelsByProvider: undefined,
+  };
+  for (const name of ["claudeCode", "openAiCompat"] as const) {
+    const saved = stored[name];
+    const runtime = c[name];
+    if (!saved?.profiles || !runtime) continue;
+    const profiles = saved.profiles.map(p => {
+      const current = runtime.profiles?.find(x => x.id === p.id);
+      if (!current) return p;
+      const rank = new Map(current.models?.map((m, index) => [m.id, index]));
+      return { ...p, defaultModel: current.defaultModel, enabledModels: current.enabledModels,
+        models: p.models?.slice().sort((a, b) => (rank.get(a.id) ?? rank.size) - (rank.get(b.id) ?? rank.size)) };
+    });
+    Object.assign(result, { [name]: { ...saved, defaultProfileId: runtime.defaultProfileId, profiles } });
+  }
+  return result;
 }
 
 export function initRuntimeConfig(): StudioRuntimeConfig {
@@ -811,7 +932,7 @@ export function initRuntimeConfig(): StudioRuntimeConfig {
   };
   syncOpenAiCompatRuntimeMirror(openAiCompatState);
 
-  return {
+  const runtime: StudioRuntimeConfig = {
     port,
     authToken,
     authMode,
@@ -837,6 +958,10 @@ export function initRuntimeConfig(): StudioRuntimeConfig {
     enabledModels: enabledModelsByProvider.codex,
     enabledModelsByProvider,
     providerOrder: normalizeProviderOrder(stored.providerOrder),
+    modelOrderByProvider: Object.fromEntries(normalizeProviderOrder().map(key => [
+      key, Array.isArray(stored.modelOrderByProvider?.[key])
+        ? stored.modelOrderByProvider[key]!.filter(id => typeof id === "string") : [],
+    ])) as ResolvedProviderAccountOrder,
     accountOrderByProvider: normalizeProviderAccountOrder(stored.accountOrderByProvider),
     defaultThinkingByProvider,
     pinnedModelsByProvider: normalizeProviderPinnedModels(stored.pinnedModelsByProvider),
@@ -856,6 +981,15 @@ export function initRuntimeConfig(): StudioRuntimeConfig {
       cfClientSecret: envSfCfSecret || fallbackSfCfSecret,
     },
   };
+  const migrate = stored.orderVersion !== 1;
+  runtime.migrateAccountOrder = migrate;
+  reconcileOrder(runtime, migrate ? {
+    defaultAdapter: stored.defaultAdapter || process.env.STUDIO_DEFAULT_ADAPTER || stored.defaultModel
+      ? defaultAdapter : undefined,
+    defaultModel: stored.defaultModel?.trim() || process.env.STUDIO_DEFAULT_MODEL?.trim(),
+    pinnedModelsByProvider: runtime.pinnedModelsByProvider,
+  } : {}, migrate);
+  return runtime;
 }
 
 /**

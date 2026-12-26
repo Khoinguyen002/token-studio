@@ -1245,7 +1245,7 @@ export function RuntimeSettingsTab({
                         />
                       </div>
                       <div className="tabular-nums text-[10.5px] font-mono text-zinc-500 truncate mt-0.5">
-                        {tile.subtext}
+                        {idx === 0 ? <span className="shrink-0 rounded-full bg-coastal-500 px-1.5 py-px text-[10px] font-medium text-white">Mặc định</span> : tile.subtext}
                       </div>
                     </div>
                   </button>
@@ -1478,7 +1478,7 @@ export function RuntimeSettingsTab({
                         )}
                       />
                       <span className="text-xs font-medium text-zinc-100 truncate">{row.label}</span>
-                      {row.isDefault && (
+                      {idx === 0 && (
                         <span className="px-1.5 py-px rounded-full bg-coastal-500 text-white text-[10px] font-medium shrink-0">
                           Mặc định
                         </span>
@@ -1533,7 +1533,7 @@ export function RuntimeSettingsTab({
                           </Button>
                         </div>
                       )}
-                      {!row.isDefault && row.accountId && (
+                      {idx !== 0 && row.accountId && (
                         <Button
                           variant="subtle"
                           size="sm"
@@ -1541,7 +1541,7 @@ export function RuntimeSettingsTab({
                           onClick={() => void handleSetDefaultAgyHubAccount(row.accountId!)}
                           className="h-7 px-2.5 text-[11px]"
                         >
-                          Đặt mặc định
+                          Đưa lên đầu
                         </Button>
                       )}
                       <Button
@@ -1854,7 +1854,7 @@ export function RuntimeSettingsTab({
                         )}
                       />
                       <span className="text-xs font-medium text-zinc-100 truncate">{row.label}</span>
-                      {row.isDefault && (
+                      {idx === 0 && (
                         <span className="px-1.5 py-px rounded-full bg-coastal-500 text-white text-[10px] font-medium shrink-0">
                           Mặc định
                         </span>
@@ -1909,7 +1909,7 @@ export function RuntimeSettingsTab({
                           </Button>
                         </div>
                       )}
-                      {!row.isDefault && row.accountId && (
+                      {idx !== 0 && row.accountId && (
                         <Button
                           variant="subtle"
                           size="sm"
@@ -1917,7 +1917,7 @@ export function RuntimeSettingsTab({
                           onClick={() => void handleSetDefaultCodexAccount(row.accountId!)}
                           className="h-7 px-2.5 text-[11px]"
                         >
-                          Đặt mặc định
+                          Đưa lên đầu
                         </Button>
                       )}
                       <Button

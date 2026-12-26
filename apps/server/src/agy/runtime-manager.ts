@@ -583,6 +583,12 @@ export class AgyAcpRuntimeManager {
       const quota = this.quotaCache.get(key)?.quota ?? null;
       const email = this.discoveredEmail.get(key) ?? probe?.accountEmail ?? quota?.accountEmail ?? rec.email;
       const tier = probe?.tier ?? quota?.tier ?? (rec.tier ? { name: rec.tier } : undefined);
+      const models = [...(probe?.models ?? [])];
+      const ordered = this.orderModels?.(models.map(m => m.id));
+      if (ordered) {
+        const rank = new Map(ordered.order.map((id, idx) => [id, idx]));
+        models.sort((a, b) => rank.get(a.id)! - rank.get(b.id)!);
+      }
       return {
         id: rec.id,
         ...(rec.label ? { label: rec.label } : {}),
@@ -590,8 +596,8 @@ export class AgyAcpRuntimeManager {
         ...(tier ? { tier } : {}),
         authenticated: probe ? probe.authenticated : hasAgyHubAuthToken(this.profileStore.getProfileHome(rec.id)),
         isDefault: rec.id === defaultId,
-        models: probe?.models ?? [],
-        ...(probe?.defaultModel ? { defaultModel: probe.defaultModel } : {}),
+        models,
+        defaultModel: ordered ? ordered.first : probe?.defaultModel,
         thinkingLevels: probe?.thinkingLevels ?? [],
         ...(probe?.defaultThinkingLevel ? { defaultThinkingLevel: probe.defaultThinkingLevel } : {}),
         quota,
@@ -614,6 +620,9 @@ export class AgyAcpRuntimeManager {
       ...status,
       nodeId,
       accountId,
+      ...(this.orderModels ? {
+        defaultModel: this.orderModels(status.models.map(m => m.id)).first,
+      } : {}),
       ...(defaultAccountId ? { defaultAccountId } : {}),
       accounts,
       orchestrator,
@@ -746,6 +755,18 @@ export class AgyAcpRuntimeManager {
       if (s.status === "running") return true;
     }
     return false;
+  }
+
+  private orderModels?: (live: string[]) => { order: string[]; first?: string };
+
+  bindAccountOrder(onChange: (head?: string) => void, orderModels: NonNullable<AgyAcpRuntimeManager["orderModels"]>) {
+    this.orderModels = orderModels;
+    this.profileStore.onOrderChange = onChange;
+    return {
+      ids: () => this.profileStore.listAccounts().map(a => a.id),
+      current: () => this.profileStore.getDefaultAccountId(),
+      select: (id: string) => this.profileStore.setDefaultAccount(id, false),
+    };
   }
 
   getDefaultHubAccountId(): string | undefined {

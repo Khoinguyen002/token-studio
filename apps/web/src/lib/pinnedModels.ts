@@ -217,7 +217,7 @@ export function togglePinnedModelLocal(
         matchFn: opts?.matchFn,
       })
     : false;
-  const nextValue = alreadyPinned ? null : normalizedEntry;
+  const nextValue = alreadyPinned ? current : normalizedEntry;
   const next: ResolvedProviderPinnedModels = {
     ...prev,
     [provider]: nextValue,

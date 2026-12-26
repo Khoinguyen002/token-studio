@@ -13,7 +13,6 @@ import {
   isNightDiscountActive,
   McpScopeSchema,
   normalizeAccountIdList,
-  normalizePinnedModelEntry,
   normalizeProviderAccountOrder,
   normalizeProviderOrder,
   ReplaceMcpSecretsBodySchema,
@@ -37,13 +36,13 @@ import {
   type ResolvedProviderAccountOrder,
   type ResolvedProviderDefaultThinkingByProvider,
   type ResolvedProviderEnabledModels,
-  type ResolvedProviderPinnedModels,
   type RulePreference,
 } from "@studio/protocol";
 import type { Hono } from "hono";
 import {
   loadStoredConfig,
   refreshRuntimeSecretsFromEnv,
+  prioritize, liveOrder, reconcileOrder, orderSettings,
   saveStoredConfig,
   type StoredConfig,
 } from "../config.js";
@@ -82,8 +81,60 @@ import type { ServerDeps } from "./deps.js";
 export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
   const { config, repo, registry, modelCatalog, sessionManager, sfClient } = deps;
 
+  const accountSources = {
+    muse: deps.museService?.bindAccountOrder?.(head => onAccounts("muse", head)),
+    "agy-acp": deps.agyManager?.bindAccountOrder?.(head => onAccounts("agy-acp", head),
+      ids => orderModels("agy-acp", ids)),
+    "codex-openai": deps.codexOpenAiService?.bindAccountOrder?.(head => onAccounts("codex-openai", head),
+      ids => orderModels("codex-openai", ids)),
+  };
+  function onAccounts(key: keyof typeof accountSources, head?: string) {
+    config.accountOrderByProvider[key] = prioritize(config.accountOrderByProvider[key], head);
+    refreshOrder();
+    saveStoredConfig(orderSettings(config));
+  }
+  function orderModels(key: "agy-acp" | "codex-openai", live: string[]) {
+    const enabled = config.enabledModelsByProvider[key];
+    const order = liveOrder(enabled ?? config.modelOrderByProvider?.[key] ?? [], live);
+    return { order, first: enabled ? enabled.find(id => live.includes(id)) : order[0] };
+  }
+  function refreshOrder() {
+    config.accountOrderByProvider ??= normalizeProviderAccountOrder();
+    for (const key of ["muse", "agy-acp", "codex-openai"] as const) {
+      const source = accountSources[key];
+      if (!source) continue;
+      const current = source.current();
+      const ids = liveOrder(prioritize(config.accountOrderByProvider[key],
+        config.migrateAccountOrder ? current : undefined), source.ids());
+      config.accountOrderByProvider[key] = ids;
+      if (ids[0] && ids[0] !== current) source.select(ids[0]);
+    }
+    config.migrateAccountOrder = false;
+    reconcileOrder(config);
+    for (const key of ["agy-acp", "codex-openai"] as const) {
+      const snapshot = key === "agy-acp" ? deps.agyManager?.getCachedHubModelsSnapshot?.()
+        : deps.codexOpenAiService?.getCachedModelsSnapshot?.();
+      const accountId = config.accountOrderByProvider[key][0];
+      const models = snapshot?.accounts.find(a => a.id === accountId)?.models;
+      if (!models?.length) continue;
+      const live = models.map(m => m.id);
+      const { order, first: model } = orderModels(key, live);
+      if (!config.enabledModelsByProvider[key]) config.modelOrderByProvider![key] = order;
+      config.pinnedModelsByProvider[key] = model ? { model, accountId } : null;
+      if (config.defaultAdapter === key) config.defaultModel = model ?? "";
+    }
+  }
+  config.refreshOrder = refreshOrder;
+  if (config.migrateAccountOrder !== undefined) {
+    const migrate = config.migrateAccountOrder;
+    refreshOrder();
+    if (migrate && Object.keys(loadStoredConfig()).length) saveStoredConfig(orderSettings(config));
+  }
+
   app.get("/api/health", (c) => {
+    refreshOrder();
     return c.json({
+      modelOrderByProvider: config.modelOrderByProvider,
       ok: true,
       authMode: config.authMode,
       defaultAdapter: config.defaultAdapter,
@@ -113,6 +164,7 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
   app.get("/api/models", async (c) => {
     const force = c.req.query("refresh") === "1" || c.req.query("refresh") === "true";
     const catalog = await modelCatalog.getModels("", { force });
+    refreshOrder();
     return c.json({
       region: TOKEN_PLAN_ENDPOINTS.region,
       endpoints: TOKEN_PLAN_ENDPOINTS,
@@ -132,7 +184,9 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
   });
 
   app.get("/api/settings", (c) => {
+    refreshOrder();
     return c.json({
+      modelOrderByProvider: config.modelOrderByProvider,
       authMode: config.authMode,
       defaultAdapter: config.defaultAdapter,
       defaultModel: config.defaultModel,
@@ -228,14 +282,6 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
 
     const d = body.data;
     const toSave: Record<string, unknown> = {};
-    if (d.defaultAdapter !== undefined) {
-      config.defaultAdapter = d.defaultAdapter;
-      toSave.defaultAdapter = d.defaultAdapter;
-    }
-    if (d.defaultModel !== undefined) {
-      config.defaultModel = d.defaultModel;
-      toSave.defaultModel = d.defaultModel;
-    }
     if (d.defaultThinkingLevel !== undefined) {
       const normalizedThinking = d.defaultThinkingLevel?.trim() || null;
       config.defaultThinkingLevel = normalizedThinking;
@@ -385,26 +431,6 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       toSave.defaultThinkingByProvider = nextByProvider;
     }
 
-    if (d.pinnedModelsByProvider !== undefined) {
-      const providerKeys: ConcurrencyProviderKey[] = [
-        "codex",
-        "codex-openai",
-        "agy-acp",
-        "claude-code",
-      ];
-      const nextPinned: ResolvedProviderPinnedModels = {
-        ...DEFAULT_PROVIDER_PINNED_MODELS,
-        ...(config.pinnedModelsByProvider ?? {}),
-      };
-      for (const key of providerKeys) {
-        const val = d.pinnedModelsByProvider[key];
-        if (val === undefined) continue;
-        nextPinned[key] = normalizePinnedModelEntry(val);
-      }
-      config.pinnedModelsByProvider = nextPinned;
-      toSave.pinnedModelsByProvider = nextPinned;
-    }
-
     if (d.nodeOverrides !== undefined) {
       config.nodeOverrides = d.nodeOverrides;
       toSave.nodeOverrides = d.nodeOverrides;
@@ -448,9 +474,21 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       toSave.egressProxyRequired = d.egressProxyRequired;
     }
 
-    saveStoredConfig(toSave);
+    const changed = { ...d.enabledModelsByProvider };
+    if (d.enabledModels !== undefined && changed.codex === undefined) changed.codex = d.enabledModels;
+    for (const key of ["agy-acp", "codex-openai", "codex", "claude-code"] as const) {
+      const order = d.modelOrderByProvider?.[key];
+      if (order !== undefined || changed[key] === null) {
+        config.modelOrderByProvider ??= normalizeProviderAccountOrder();
+        config.modelOrderByProvider[key] = prioritize((order ?? []).map(id => id.trim()));
+      }
+    }
+    reconcileOrder(config, { ...d, enabledModelsByProvider: changed });
+    refreshOrder();
+    saveStoredConfig({ ...toSave, ...orderSettings(config) });
     return c.json({
       ok: true,
+      modelOrderByProvider: config.modelOrderByProvider,
       authMode: config.authMode,
       defaultAdapter: config.defaultAdapter,
       defaultModel: config.defaultModel,

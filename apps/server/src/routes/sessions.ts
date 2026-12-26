@@ -99,6 +99,7 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
     model: string;
     thinkingLevel: string | null;
   } => {
+    config.refreshOrder?.();
     const nodeOv = opts.nodeId ? config.nodeOverrides?.[opts.nodeId] : undefined;
     const configured: {
       adapterId: AdapterId;
@@ -199,8 +200,13 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
       model = canReuseConfiguredOpenAiCompatModel
         ? configured.model
         : deps.openAiCompatService.getDefaultModel(accountId ?? undefined);
-    } else if (sameFamily) {
+    } else if (sameFamily && configured.model) {
       model = configured.model;
+    } else if (adapterId === "muse") {
+      model = "Muse Web";
+    } else if ((adapterId === "codex-openai" || adapterId === "agy-acp") &&
+      config.pinnedModelsByProvider?.[adapterId]) {
+      model = config.pinnedModelsByProvider[adapterId]!.model;
     } else if (adapterId === "codex-openai") {
       model = deps.codexOpenAiService?.getCachedDefaultModel(accountId ?? undefined) ?? "gpt-5.4";
     } else if (adapterId === "agy-acp") {
@@ -214,6 +220,11 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
           : "glm-5.3";
     }
 
+    if (!model || (!opts.model && !opts.project?.defaultModel && !nodeOv?.defaultModel &&
+      (adapterId === "codex-openai" || adapterId === "agy-acp") &&
+      config.enabledModelsByProvider?.[adapterId] && !config.pinnedModelsByProvider?.[adapterId])) {
+      throw new Error("Không có model đang bật cho provider này.");
+    }
     const compatEffort = resolveCompatModelEffort({
       adapterId,
       modelId: model,

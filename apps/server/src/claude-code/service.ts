@@ -40,6 +40,7 @@ import {
   loadStoredConfig,
   SAFE_CLAUDE_PROFILE_ID_RE,
   saveStoredConfig,
+  reconcileOrder, orderSettings, prioritize,
   STUDIO_CLAUDE_HOME_DIR,
   STUDIO_CONFIG_DIR,
   syncClaudeRuntimeMirror,
@@ -651,6 +652,13 @@ export class ClaudeCodeService {
   }
 
   private persistProfilesToDisk(): void {
+    const state = this.config.claudeCode;
+    const ids = this.config.accountOrderByProvider?.["claude-code"];
+    if (ids && state.defaultProfileId && (!ids[0] || state.profiles?.some(p => p.id === ids[0]))) {
+      this.config.accountOrderByProvider["claude-code"] = prioritize(ids, state.defaultProfileId);
+    }
+    reconcileOrder(this.config);
+    this.config.refreshOrder?.();
     const cc = this.config.claudeCode;
     const profiles = (cc.profiles ?? []).map((p) => {
       const copy: StoredClaudeCodeProfile = {
@@ -660,7 +668,7 @@ export class ClaudeCodeService {
         baseUrl: normalizeClaudeBaseUrl(p.baseUrl),
         authToken: p.authToken.trim(),
         authMode: p.authMode ?? "auto",
-        defaultModel: p.defaultModel || "claude-sonnet-4-6",
+        defaultModel: p.defaultModel ?? "claude-sonnet-4-6",
         ...(p.models ? { models: p.models.map((m) => ({ ...m })) } : {}),
         ...(p.enabledModels !== undefined ? { enabledModels: p.enabledModels } : {}),
         ...(p.createdAt !== undefined ? { createdAt: p.createdAt } : {}),
@@ -684,7 +692,7 @@ export class ClaudeCodeService {
       loadStoredConfig().claudeCode !== undefined ||
       fs.existsSync(STUDIO_CONFIG_DIR)
     ) {
-      saveStoredConfig({ claudeCode: storedPayload });
+      saveStoredConfig({ ...orderSettings(this.config), claudeCode: storedPayload });
     }
     syncClaudeRuntimeMirror(cc);
   }
@@ -823,6 +831,9 @@ export class ClaudeCodeService {
   getDefaultModel(profileId?: string): string {
     const prof = this.resolveTargetProfile(profileId);
     const models = this.getModels(prof?.id);
+    if (prof?.enabledModels) {
+      return prof.enabledModels.find(id => models.some(m => m.id === id)) ?? "";
+    }
     const candidate = prof?.defaultModel?.trim() || this.config.claudeCode.defaultModel.trim();
     if (candidate && models.some((m) => m.id === candidate)) {
       return candidate;
@@ -878,8 +889,9 @@ export class ClaudeCodeService {
           ? p.models
           : DEFAULT_CLAUDE_CODE_MODELS.map((m) => ({ ...m }));
       const models = stripForeignPricing(rawModels, creds.adapter).models;
-      const defaultModel =
-        p.defaultModel && models.some((m) => m.id === p.defaultModel)
+      const defaultModel = p.enabledModels
+        ? p.enabledModels.find(id => models.some(m => m.id === id)) ?? ""
+        : p.defaultModel && models.some((m) => m.id === p.defaultModel)
           ? p.defaultModel
           : (models[0]?.id ?? "claude-sonnet-4-6");
 
@@ -1040,8 +1052,9 @@ export class ClaudeCodeService {
         ? this.computeFingerprint(creds.baseUrl, creds.authToken, creds.authHeaderMode)
         : null;
       const quota = fp && cached && cached.fingerprint === fp ? cached.quota : undefined;
-      const defaultModel =
-        prof.defaultModel && enrichedModels.some((m) => m.id === prof.defaultModel)
+      const defaultModel = prof.enabledModels
+        ? prof.enabledModels.find(id => enrichedModels.some(m => m.id === id)) ?? ""
+        : prof.defaultModel && enrichedModels.some((m) => m.id === prof.defaultModel)
           ? prof.defaultModel
           : (enrichedModels[0]?.id ?? "claude-sonnet-4-6");
 
@@ -1196,6 +1209,9 @@ export class ClaudeCodeService {
       };
       await this.enrichProfilePricing(created, dummyCreds, false);
 
+      if (input.defaultModel && created.enabledModels == null) {
+        created.models?.sort((a, b) => Number(b.id === defaultModel) - Number(a.id === defaultModel));
+      }
       profiles.push(created);
       if (input.setAsDefault || !this.config.claudeCode.defaultProfileId || profiles.length === 1) {
         this.config.claudeCode.defaultProfileId = profileId;
@@ -1380,6 +1396,15 @@ export class ClaudeCodeService {
       // Enrich BEFORE writing disk once (eliminates double write + race)
       await this.enrichProfilePricing(existing, nextCreds, originChanged);
 
+      if (patch.defaultModel && patch.enabledModels === undefined) {
+        if (existing.enabledModels) {
+          if (existing.enabledModels.includes(patch.defaultModel)) {
+            existing.enabledModels = prioritize(existing.enabledModels, patch.defaultModel);
+          }
+        } else {
+          existing.models?.sort((a,b) => Number(b.id === patch.defaultModel) - Number(a.id === patch.defaultModel));
+        }
+      }
       const nextFp = nextCreds.configured
         ? this.computeFingerprint(nextCreds.baseUrl, nextCreds.authToken, nextCreds.authHeaderMode)
         : null;
@@ -1693,6 +1718,9 @@ export class ClaudeCodeService {
             prevDefault ??
             "claude-sonnet-4-6");
 
+      // A catalog refresh can add entries but must not change the user's order.
+      const rank = new Map(existingModels.map((m, index) => [m.id, index]));
+      nextModels.sort((a, b) => (rank.get(a.id) ?? rank.size) - (rank.get(b.id) ?? rank.size));
       profile.models = nextModels;
       profile.defaultModel = nextDefaultModel;
       profile.updatedAt = Date.now();
@@ -1713,7 +1741,7 @@ export class ClaudeCodeService {
             addedCount,
             updatedCount,
             removedCount,
-            defaultModel: nextDefaultModel,
+            defaultModel: profile.defaultModel,
             pricingSource: fetchResult.pricingSource ?? null,
           },
         },

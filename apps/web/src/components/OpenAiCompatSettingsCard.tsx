@@ -427,7 +427,7 @@ export function OpenAiCompatSettingsCard({
     setClearKey(false);
     setDefaultModel(profile.defaultModel || "");
     setFetchedModels(null);
-    setMakeDefault(profile.isDefault);
+    setMakeDefault(false);
     setConfirmDeleteId(null);
     resetFormFeedback();
     setEditorOpen(true);
@@ -954,7 +954,7 @@ export function OpenAiCompatSettingsCard({
                       >
                         {p.providerLabel}
                       </span>
-                      {p.isDefault && (
+                      {idx === 0 && (
                         <span className="inline-flex items-center gap-0.5 px-1.5 py-px rounded-full bg-amber-400 text-zinc-950 text-[9.5px] font-medium shrink-0">
                           <Star aria-hidden="true" className="w-2.5 h-2.5 fill-zinc-950 text-zinc-950" />
                           <span>Mặc định</span>
@@ -1001,14 +1001,14 @@ export function OpenAiCompatSettingsCard({
                         </Button>
                       </div>
                     )}
-                    {!p.isDefault && (
+                    {idx !== 0 && (
                       <Button
                         size="icon-2xs"
                         variant="ghost"
                         disabled={settingDefaultId === p.id}
                         onClick={() => void handleSetDefault(p)}
-                        title="Đặt làm profile mặc định"
-                        aria-label={`Đặt ${p.label} làm mặc định`}
+                        title="Đưa lên đầu"
+                        aria-label={`Đưa ${p.label} lên đầu`}
                         className="text-zinc-400 hover:text-amber-300"
                       >
                         {settingDefaultId === p.id ? (
@@ -1361,7 +1361,7 @@ export function OpenAiCompatSettingsCard({
           {/* Optional default model picker from fetched or current models */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-end">
             <label className="space-y-1 block">
-              <span className="text-[11px] text-zinc-400">Default Model (tuỳ chọn)</span>
+              <span className="text-[11px] text-zinc-400">Model đưa lên đầu</span>
               {candidateModels.length > 0 ? (
                 <div className="relative">
                   <select
@@ -1398,7 +1398,7 @@ export function OpenAiCompatSettingsCard({
                 onChange={(e) => setMakeDefault(e.target.checked)}
                 className="rounded border-white/20 bg-agy-surface accent-agy-accent focus:ring-2 focus:ring-agy-accent/40"
               />
-              <span className="text-xs text-zinc-300">Đặt làm profile mặc định</span>
+              <span className="text-xs text-zinc-300">Đưa profile lên đầu</span>
             </label>
           </div>
 
