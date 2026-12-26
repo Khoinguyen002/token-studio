@@ -12,8 +12,8 @@ self.addEventListener("push", (event) => {
   event.waitUntil(
     self.registration.showNotification(data.title || "K Studio", {
       body: data.body || "",
-      icon: "/icon-192.png",
-      badge: "/icon-notification-96.png",
+      icon: "/icon-192.png?v=9020028",
+      badge: "/icon-notification-96.png?v=9020028",
       tag: data.tag || undefined,
       renotify: Boolean(data.tag),
       data: { url: data.url || "/" },

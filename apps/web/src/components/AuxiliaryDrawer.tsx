@@ -566,7 +566,7 @@ export function AuxiliaryDrawer({
             {fullScreen && (
               <div className="flex items-center gap-2 pr-2.5 mr-0.5 border-r border-white/[0.08] min-w-0">
                 <img
-                  src="/favicon-dark.svg"
+                  src="/favicon-dark.svg?v=9020028"
                   alt=""
                   aria-hidden="true"
                   className="w-4 h-4 shrink-0 select-none object-contain"

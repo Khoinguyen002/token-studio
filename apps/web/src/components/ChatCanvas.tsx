@@ -1312,7 +1312,7 @@ export function ChatCanvas({
         />
         <div className="max-w-md space-y-5 relative z-10">
           <div className="w-12 h-12 rounded-2xl bg-agy-surface border border-white/[0.09] flex items-center justify-center mx-auto shadow-[0_8px_24px_rgba(0,0,0,0.35)] overflow-hidden">
-            <img width={48} height={48} src="/icon-192.png" alt="" aria-hidden="true" className="w-12 h-12 object-cover" />
+            <img width={48} height={48} src="/icon-192.png?v=9020028" alt="" aria-hidden="true" className="w-12 h-12 object-cover" />
           </div>
           <div className="space-y-2">
             <h1 className="text-xl font-semibold tracking-tight text-zinc-100">K Studio</h1>
@@ -2681,7 +2681,7 @@ export function ChatCanvas({
           ) : session.turns.length === 0 ? (
             <div className="flex flex-col items-center justify-center text-center select-none pb-8">
               <img
-                src="/favicon-dark.svg"
+                src="/favicon-dark.svg?v=9020028"
                 width={48}
                 height={48}
                 alt=""

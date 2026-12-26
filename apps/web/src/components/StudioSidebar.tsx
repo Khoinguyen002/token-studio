@@ -193,7 +193,7 @@ function ShowMoreButton({
 function StudioMark({ className = "w-5 h-5" }: { className?: string }) {
   return (
     <img
-      src="/favicon-dark.svg"
+      src="/favicon-dark.svg?v=9020028"
       alt=""
       aria-hidden="true"
       className={`${className} select-none object-contain`}
