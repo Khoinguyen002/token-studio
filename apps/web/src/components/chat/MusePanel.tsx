@@ -1,11 +1,13 @@
 import museLogo from "@lobehub/icons-static-svg/icons/muse-color.svg";
 import {
+  AlertTriangle,
   Check,
   ChevronDown,
   ChevronUp,
   Copy,
   Eye,
   EyeOff,
+  Lock,
   Pencil,
   PlugZap,
   Plus,
@@ -13,8 +15,10 @@ import {
   RotateCcw,
   Save,
   ShieldAlert,
+  ShieldCheck,
   Star,
   Trash2,
+  Unlock,
   X,
 } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
@@ -24,6 +28,8 @@ import { sortItemsByAccountOrder } from "../../lib/accountOrder";
 import {
   api,
   type MuseAccountSummary,
+  type MuseAuditAlert,
+  type MuseAuditResponse,
   type MuseQuotaSnapshot,
   type MuseStatus,
 } from "../../lib/api";
@@ -405,6 +411,39 @@ export function MusePanel({ sessionId }: { sessionId: string }) {
   );
 }
 
+const MUSE_ALERT_KIND_LABELS: Record<MuseAuditAlert["kind"], string> = {
+  foreign_thread: "Thread lạ được tạo bên ngoài K Studio",
+  foreign_main_chat: "Tin nhắn lạ trong Main Chat",
+  foreign_message: "Tin nhắn lạ trong thread K Studio",
+  thread_deleted: "Thread bị xoá bên ngoài",
+  thread_archived: "Thread bị lưu trữ (archive)",
+  turn_deleted: "Lượt hội thoại (turn) bị xoá",
+  coverage_lost: "Gián đoạn giám sát xâm nhập",
+  queue_overflow: "Tràn hàng đợi sự kiện giám sát",
+};
+
+const MUSE_SEVERITY_STYLE: Record<MuseAuditAlert["severity"], { label: string; cls: string }> = {
+  critical: { label: "Critical", cls: "bg-rose-500 text-white" },
+  suspect: { label: "Nghi vấn", cls: "bg-amber-400 text-zinc-950" },
+  coverage_lost: { label: "Mất phủ sóng", cls: "bg-orange-400 text-zinc-950" },
+};
+
+function formatAuditTime(ts: number | null | undefined): string {
+  if (!ts || !Number.isFinite(ts)) return "—";
+  try {
+    return new Date(ts).toLocaleString("vi-VN", {
+      hour12: false,
+      day: "2-digit",
+      month: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+  } catch {
+    return new Date(ts).toISOString();
+  }
+}
+
 type FormMode = { kind: "closed" } | { kind: "add" } | { kind: "edit"; accountId: string };
 
 export function MuseSettingsCard({
@@ -472,6 +511,12 @@ export function MuseSettingsCard({
   const [quotaById, setQuotaById] = useState<Record<string, MuseQuotaSnapshot | null>>({});
   const [quotaLoadingById, setQuotaLoadingById] = useState<Record<string, boolean>>({});
   const [quotaErrorById, setQuotaErrorById] = useState<Record<string, string | null>>({});
+  const [auditById, setAuditById] = useState<Record<string, MuseAuditResponse | null>>({});
+  const [auditLoadingById, setAuditLoadingById] = useState<Record<string, boolean>>({});
+  const [auditOpenById, setAuditOpenById] = useState<Record<string, boolean>>({});
+  const [unlockOptsById, setUnlockOptsById] = useState<
+    Record<string, { rotateMcpToken: boolean; rebaseline: boolean }>
+  >({});
   const quotaReqSeqRef = useRef<Record<string, number>>({});
   const accountsGenRef = useRef(0);
 
@@ -876,6 +921,105 @@ export function MuseSettingsCard({
     }
   };
 
+  const loadAccountAudit = async (accountId: string) => {
+    const gen = accountsGenRef.current;
+    setAuditLoadingById((prev) => ({ ...prev, [accountId]: true }));
+    try {
+      const res = await api.museAudit(accountId, 50);
+      if (accountsGenRef.current !== gen) return;
+      setAuditById((prev) => ({ ...prev, [accountId]: res }));
+    } catch (err) {
+      if (accountsGenRef.current !== gen) return;
+      onNotify(
+        err instanceof Error ? err.message : "Không tải được lịch sử cảnh báo Muse.",
+        "error",
+      );
+    } finally {
+      setAuditLoadingById((prev) => ({ ...prev, [accountId]: false }));
+    }
+  };
+
+  const handleToggleWatch = async (acc: MuseAccountSummary) => {
+    const nextEnabled = !acc.intrusionWatchEnabled;
+    setBusyKey(`watch:${acc.id}`);
+    try {
+      const res = await api.museUpdateAccount(acc.id, { intrusionWatchEnabled: nextEnabled });
+      applyStatusSnapshot(res.status, false);
+      onNotify(
+        nextEnabled
+          ? `Đã bật giám sát xâm nhập cho "${acc.label}".`
+          : `Đã tắt giám sát xâm nhập cho "${acc.label}".`,
+        "success",
+      );
+      if (nextEnabled) {
+        void loadAccountAudit(acc.id);
+      }
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : "Không cập nhật được giám sát xâm nhập.",
+        "error",
+      );
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleAuditCheck = async (accountId: string) => {
+    setBusyKey(`audit-check:${accountId}`);
+    try {
+      await api.museAuditCheck(accountId);
+      onNotify("Đã hoàn tất quét kiểm tra xâm nhập.", "success");
+      await Promise.all([loadStatus(false), loadAccountAudit(accountId)]);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Không quét được tài khoản Muse.", "error");
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleAuditAck = async (
+    accountId: string,
+    body: { all: true } | { alertIds: string[] },
+    key: string,
+  ) => {
+    setBusyKey(key);
+    try {
+      await api.museAuditAck({ accountId, ...body });
+      await Promise.all([loadStatus(false), loadAccountAudit(accountId)]);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Không đánh dấu cảnh báo được.", "error");
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleAuditUnlock = async (accountId: string) => {
+    const opts = unlockOptsById[accountId] ?? { rotateMcpToken: false, rebaseline: false };
+    setBusyKey(`unlock:${accountId}`);
+    try {
+      const res = await api.museAuditUnlock({
+        accountId,
+        ...(opts.rotateMcpToken ? { rotateMcpToken: true } : {}),
+        ...(opts.rebaseline ? { rebaseline: true } : {}),
+      });
+      applyStatusSnapshot(res.status, false);
+      if (res.tokenRotated) {
+        setRevealedToken(null);
+      }
+      onNotify(
+        res.tokenRotated
+          ? "Đã mở khóa tài khoản và xoay Bearer token MCP mới (hãy cập nhật Secure Vault trong Muse)."
+          : "Đã mở khóa tài khoản Muse.",
+        "success",
+      );
+      await loadAccountAudit(accountId);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Không mở khóa được tài khoản Muse.", "error");
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
   const { accountOrderByProvider, moveAccount, resetAccountOrder } = useAccountOrder((msg) =>
     onNotify(msg, "error"),
   );
@@ -1163,6 +1307,28 @@ export function MuseSettingsCard({
                             Đang chạy
                           </span>
                         )}
+                        {acc.watch?.quarantined ? (
+                          <span className="rounded-full bg-rose-500 px-2 py-0.5 text-[9.5px] font-semibold text-white">
+                            ĐÃ KHÓA
+                          </span>
+                        ) : acc.watch?.status === "coverage_lost" ? (
+                          <span className="rounded-full bg-amber-400 px-2 py-0.5 text-[9.5px] font-semibold text-zinc-950">
+                            Mất giám sát
+                          </span>
+                        ) : acc.watch?.status === "watching" ? (
+                          <span className="rounded-full bg-emerald-400 px-2 py-0.5 text-[9.5px] font-semibold text-zinc-950">
+                            Đang giám sát
+                          </span>
+                        ) : acc.watch?.status === "initializing" ? (
+                          <span className="rounded-full bg-zinc-600 px-2 py-0.5 text-[9.5px] font-semibold text-zinc-100">
+                            Đang khởi tạo
+                          </span>
+                        ) : null}
+                        {(acc.watch?.unackedAlertCount ?? 0) > 0 && (
+                          <span className="rounded-full tabular-nums bg-rose-500/20 border border-rose-400/35 px-2 py-0.5 text-[9.5px] font-semibold text-rose-200">
+                            {acc.watch.unackedAlertCount} cảnh báo
+                          </span>
+                        )}
                       </div>
                       <div className="text-[10.5px] text-zinc-500 flex items-center gap-2 flex-wrap">
                         <span>Proxy: {acc.proxyHost ? acc.proxyHost : "Trực tiếp"}</span>
@@ -1289,6 +1455,271 @@ export function MuseSettingsCard({
                     onRefresh={() => void loadAccountQuota(acc.id, true)}
                     label={accounts.length > 1 ? acc.label : undefined}
                   />
+
+                  {/* Intrusion Watcher Controls */}
+                  {acc.watch && (() => {
+                    const isAuditOpen = Boolean(auditOpenById[acc.id]);
+                    const auditData = auditById[acc.id] ?? null;
+                    const auditLoading = Boolean(auditLoadingById[acc.id]);
+                    const unlockOpts = unlockOptsById[acc.id] ?? {
+                      rotateMcpToken: false,
+                      rebaseline: false,
+                    };
+                    return (
+                      <div className="space-y-2 rounded-lg border border-white/[0.06] bg-agy-code/60 p-2.5">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <label className="flex items-center gap-2 text-[11px] font-medium text-zinc-200 cursor-pointer select-none">
+                            <input
+                              type="checkbox"
+                              checked={acc.intrusionWatchEnabled}
+                              disabled={!acc.authConfigured || busyKey !== null}
+                              onChange={() => void handleToggleWatch(acc)}
+                              className="rounded border-white/20 bg-agy-surface accent-coastal-500"
+                            />
+                            <ShieldCheck
+                              aria-hidden="true"
+                              className={
+                                acc.watch.quarantined
+                                  ? "w-3.5 h-3.5 text-rose-400"
+                                  : acc.watch.status === "watching"
+                                    ? "w-3.5 h-3.5 text-emerald-400"
+                                    : acc.watch.status === "coverage_lost"
+                                      ? "w-3.5 h-3.5 text-amber-300"
+                                      : "w-3.5 h-3.5 text-zinc-500"
+                              }
+                            />
+                            <span>Giám sát xâm nhập</span>
+                          </label>
+                          <div className="flex items-center gap-1 flex-wrap">
+                            {acc.intrusionWatchEnabled && acc.authConfigured && (
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                disabled={busyKey !== null}
+                                onClick={() => void handleAuditCheck(acc.id)}
+                                title="Quét ngay sessions.list và các thread gần đây"
+                              >
+                                <RefreshCw
+                                  aria-hidden="true"
+                                  className={
+                                    busyKey === `audit-check:${acc.id}`
+                                      ? "w-3 h-3 animate-spin"
+                                      : "w-3 h-3"
+                                  }
+                                />
+                                Quét ngay
+                              </Button>
+                            )}
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => {
+                                const nextOpen = !isAuditOpen;
+                                setAuditOpenById((prev) => ({ ...prev, [acc.id]: nextOpen }));
+                                if (nextOpen && !auditData) {
+                                  void loadAccountAudit(acc.id);
+                                }
+                              }}
+                            >
+                              Lịch sử
+                              {acc.watch.unackedAlertCount > 0
+                                ? ` (${acc.watch.unackedAlertCount})`
+                                : ""}
+                            </Button>
+                          </div>
+                        </div>
+
+                        {acc.intrusionWatchEnabled && (
+                          <div className="flex items-center gap-x-3 gap-y-0.5 flex-wrap text-[10px] text-zinc-500 tabular-nums">
+                            <span>Quét cuối: {formatAuditTime(acc.watch.lastPollAt)}</span>
+                            <span>Sự kiện live: {formatAuditTime(acc.watch.lastLiveEventAt)}</span>
+                            {acc.watch.vmId && (
+                              <span className="font-mono">VM {acc.watch.vmId.slice(0, 8)}</span>
+                            )}
+                            {acc.watch.status === "coverage_lost" && acc.watch.coverageLostReason && (
+                              <span className="text-amber-300">
+                                Gián đoạn: {acc.watch.coverageLostReason}
+                              </span>
+                            )}
+                            {acc.watch.lastError && acc.watch.status !== "coverage_lost" && (
+                              <span className="text-rose-300">{acc.watch.lastError}</span>
+                            )}
+                          </div>
+                        )}
+
+                        {acc.watch.quarantined && (
+                          <div className="space-y-2 rounded-lg border border-rose-500/45 bg-rose-950/45 p-2.5 text-[11px] text-rose-100">
+                            <div className="flex items-start gap-2">
+                              <Lock aria-hidden="true" className="w-3.5 h-3.5 shrink-0 text-rose-300 mt-0.5" />
+                              <div className="min-w-0 space-y-0.5">
+                                <div className="font-semibold text-rose-100">
+                                  Tài khoản đã bị khóa cách ly tự động
+                                </div>
+                                <div className="text-rose-200/90 break-words">
+                                  {acc.watch.quarantineReason || "Phát hiện hoạt động mức critical."}
+                                </div>
+                                <div className="text-[10px] text-rose-300/80 tabular-nums">
+                                  Khoá lúc: {formatAuditTime(acc.watch.quarantinedAt)}
+                                </div>
+                              </div>
+                            </div>
+                            <div className="flex flex-col gap-1 pl-5 text-[10.5px] text-rose-100/90">
+                              <label className="flex items-center gap-2 cursor-pointer select-none">
+                                <input
+                                  type="checkbox"
+                                  checked={unlockOpts.rotateMcpToken}
+                                  onChange={(e) =>
+                                    setUnlockOptsById((prev) => ({
+                                      ...prev,
+                                      [acc.id]: { ...unlockOpts, rotateMcpToken: e.target.checked },
+                                    }))
+                                  }
+                                  className="rounded border-rose-300/40 bg-rose-950/60"
+                                />
+                                Xoay Bearer token MCP dùng chung khi mở khóa
+                              </label>
+                              <label className="flex items-center gap-2 cursor-pointer select-none">
+                                <input
+                                  type="checkbox"
+                                  checked={unlockOpts.rebaseline}
+                                  onChange={(e) =>
+                                    setUnlockOptsById((prev) => ({
+                                      ...prev,
+                                      [acc.id]: { ...unlockOpts, rebaseline: e.target.checked },
+                                    }))
+                                  }
+                                  className="rounded border-rose-300/40 bg-rose-950/60"
+                                />
+                                Lấy lại baseline mới từ VM sau khi mở khóa
+                              </label>
+                            </div>
+                            <div className="flex justify-end">
+                              <Button
+                                variant="danger"
+                                size="sm"
+                                disabled={busyKey !== null}
+                                onClick={() => void handleAuditUnlock(acc.id)}
+                              >
+                                <Unlock aria-hidden="true" className="w-3.5 h-3.5" />
+                                Xác nhận & Mở khóa
+                              </Button>
+                            </div>
+                          </div>
+                        )}
+
+                        {isAuditOpen && (
+                          <div className="space-y-1.5 border-t border-white/[0.06] pt-2">
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                              <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                                Lịch sử cảnh báo ({auditData?.alerts.length ?? 0})
+                              </span>
+                              <div className="flex items-center gap-1">
+                                {(acc.watch.unackedAlertCount ?? 0) > 0 && (
+                                  <Button
+                                    variant="ghost"
+                                    size="sm"
+                                    disabled={busyKey !== null}
+                                    onClick={() =>
+                                      void handleAuditAck(acc.id, { all: true }, `ack-all:${acc.id}`)
+                                    }
+                                  >
+                                    <Check aria-hidden="true" className="w-3 h-3" />
+                                    Đã xem hết
+                                  </Button>
+                                )}
+                                <Button
+                                  variant="ghost"
+                                  size="icon-2xs"
+                                  disabled={auditLoading}
+                                  onClick={() => void loadAccountAudit(acc.id)}
+                                  title="Tải lại lịch sử cảnh báo"
+                                  aria-label="Tải lại lịch sử cảnh báo"
+                                >
+                                  <RefreshCw
+                                    aria-hidden="true"
+                                    className={auditLoading ? "w-3 h-3 animate-spin" : "w-3 h-3"}
+                                  />
+                                </Button>
+                              </div>
+                            </div>
+
+                            {auditLoading && !auditData ? (
+                              <div className="py-2 text-[10.5px] text-zinc-500">Đang tải...</div>
+                            ) : !auditData || auditData.alerts.length === 0 ? (
+                              <div className="py-2 text-[10.5px] text-zinc-500">
+                                Chưa có cảnh báo xâm nhập nào.
+                              </div>
+                            ) : (
+                              <div className="max-h-56 space-y-1.5 overflow-y-auto pr-0.5">
+                                {auditData.alerts.map((al) => {
+                                  const sev = MUSE_SEVERITY_STYLE[al.severity];
+                                  const deviceMismatch = Boolean(al.details?.deviceMismatch);
+                                  const reason =
+                                    typeof al.details?.reason === "string"
+                                      ? al.details.reason
+                                      : null;
+                                  return (
+                                    <div
+                                      key={al.id}
+                                      className={
+                                        al.acknowledgedAt
+                                          ? "flex items-start justify-between gap-2 rounded-lg border border-white/[0.05] bg-agy-surface/40 px-2 py-1.5 text-[10.5px] text-zinc-400"
+                                          : "flex items-start justify-between gap-2 rounded-lg border border-white/[0.10] bg-agy-surface px-2 py-1.5 text-[10.5px] text-zinc-200"
+                                      }
+                                    >
+                                      <div className="min-w-0 space-y-0.5">
+                                        <div className="flex items-center gap-1.5 flex-wrap">
+                                          <span
+                                            className={`rounded-full px-1.5 py-0.5 text-[9px] font-semibold ${sev.cls}`}
+                                          >
+                                            {sev.label}
+                                          </span>
+                                          <span className="font-medium">
+                                            {MUSE_ALERT_KIND_LABELS[al.kind] ?? al.kind}
+                                          </span>
+                                          {deviceMismatch && (
+                                            <span className="rounded bg-rose-500/20 px-1 py-0.2 font-mono text-[9px] text-rose-300">
+                                              deviceMismatch
+                                            </span>
+                                          )}
+                                        </div>
+                                        <div className="flex items-center gap-2 flex-wrap text-[10px] text-zinc-500 font-mono tabular-nums">
+                                          <span>{formatAuditTime(al.createdAt)}</span>
+                                          {al.sessionId && (
+                                            <span>sid:{al.sessionId.slice(0, 12)}</span>
+                                          )}
+                                          {al.messageId && (
+                                            <span>msg:{al.messageId.slice(0, 10)}</span>
+                                          )}
+                                          {reason && <span className="text-zinc-400">{reason}</span>}
+                                        </div>
+                                      </div>
+                                      {!al.acknowledgedAt && (
+                                        <Button
+                                          variant="ghost"
+                                          size="sm"
+                                          disabled={busyKey !== null}
+                                          onClick={() =>
+                                            void handleAuditAck(
+                                              acc.id,
+                                              { alertIds: [al.id] },
+                                              `ack:${al.id}`,
+                                            )
+                                          }
+                                        >
+                                          Đã xem
+                                        </Button>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
               );
             })}

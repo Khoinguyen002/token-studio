@@ -450,6 +450,8 @@ const allowedHostSet = new Set(config.allowedHosts);
 const museService = new MuseService({
   sf: sfClient,
   configDir: STUDIO_CONFIG_DIR,
+  db,
+  broadcastEvent: (ev) => sessionManager.broadcastEvent(ev),
   allowedHostSet,
   redactContext,
   loggerBus,
@@ -730,6 +732,7 @@ server.listen(config.port, "127.0.0.1", () => {
   loggerBus.info("system", "server.boot", `K Studio Server listening on 127.0.0.1:${config.port}`, {
     data: { port: config.port, openAiCompatConfigured: openAiCompatService.isConfigured() },
   });
+  museService.startWatchers();
 });
 
 let shuttingDown = false;

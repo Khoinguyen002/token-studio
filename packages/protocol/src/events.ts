@@ -12,6 +12,7 @@ import {
   TurnTriggerSchema,
 } from "./tasks.js";
 import { SessionTodoItemSchema } from "./todos.js";
+import { MuseAuditAlertSchema, MuseAuditSummarySchema } from "./muse.js";
 
 export const AdapterIdSchema = z.enum([
   "claude-code",
@@ -369,6 +370,18 @@ export const StudioEventSchema = z.discriminatedUnion("type", [
     messageId: z.string().nullable(),
     phase: z.enum(["draining", "aborting"]).nullable(),
     waitingTools: z.array(z.string()).optional(),
+  }),
+  z.object({
+    type: z.literal("muse_audit_alert"),
+    accountId: z.string(),
+    accountLabel: z.string(),
+    alert: MuseAuditAlertSchema,
+    quarantined: z.boolean(),
+  }),
+  z.object({
+    type: z.literal("muse_watch_status"),
+    accountId: z.string(),
+    watch: MuseAuditSummarySchema,
   }),
 ]);
 

@@ -35,6 +35,7 @@ import {
 } from "@studio/protocol";
 import {
   Activity,
+  AlertTriangle,
   Archive,
   ArrowLeftRight,
   Bot,
@@ -60,6 +61,7 @@ import {
   Paperclip,
   Play,
   RotateCw,
+  ShieldAlert,
   Sparkles,
   Square,
   SquarePen,
@@ -2838,6 +2840,65 @@ export function ChatCanvas({
           onClearTodos={onClearTodos}
         />
       )}
+
+      {/* Muse Intrusion Watcher Banners */}
+      {session.adapterId === "muse" && (() => {
+        const activeMuseAcc = museStatus?.accounts.find((a) => a.id === effectiveSelectedAccount);
+        const watch = activeMuseAcc?.watch;
+        if (!activeMuseAcc || !watch) return null;
+        if (watch.quarantined) {
+          return (
+            <div
+              role="alert"
+              className="mx-3 mb-2 flex items-center justify-between gap-2.5 flex-wrap rounded-xl border border-rose-500/45 bg-rose-950/55 px-3.5 py-2 text-xs text-rose-100"
+            >
+              <div className="flex items-start gap-2 min-w-0">
+                <ShieldAlert aria-hidden="true" className="w-4 h-4 shrink-0 text-rose-300 mt-0.5" />
+                <div className="min-w-0 space-y-0.5">
+                  <div className="font-semibold text-rose-100">
+                    Tài khoản Muse &ldquo;{activeMuseAcc.label}&rdquo; đang bị khóa cách ly
+                  </div>
+                  <div className="text-[11px] text-rose-200/90 break-words">
+                    {watch.quarantineReason ||
+                      "Phát hiện hoạt động bất thường. Mọi lượt chat và lease MCP đã bị chặn cho đến khi bạn xác nhận mở khóa."}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => onOpenSettings("global", "providers", "muse")}
+                className="shrink-0 rounded-lg border border-rose-300/40 bg-rose-500/25 px-2.5 py-1 text-[11px] font-medium text-rose-100 hover:bg-rose-500/35 transition-colors cursor-pointer"
+              >
+                Mở cài đặt Muse
+              </button>
+            </div>
+          );
+        }
+        if (watch.status === "coverage_lost") {
+          return (
+            <div
+              role="status"
+              className="mx-3 mb-2 flex items-center justify-between gap-2.5 flex-wrap rounded-xl border border-amber-400/35 bg-amber-950/40 px-3 py-1.5 text-[11.5px] text-amber-100"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertTriangle aria-hidden="true" className="w-3.5 h-3.5 shrink-0 text-amber-300" />
+                <span className="truncate">
+                  Mất giám sát xâm nhập trên &ldquo;{activeMuseAcc.label}&rdquo;
+                  {watch.coverageLostReason ? ` · ${watch.coverageLostReason}` : ""}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => onOpenSettings("global", "providers", "muse")}
+                className="shrink-0 rounded-lg border border-amber-300/35 bg-amber-500/20 px-2 py-0.5 text-[11px] font-medium text-amber-100 hover:bg-amber-500/30 transition-colors cursor-pointer"
+              >
+                Kiểm tra
+              </button>
+            </div>
+          );
+        }
+        return null;
+      })()}
 
       {/* Floating Composer */}
       <ChatComposer

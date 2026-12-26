@@ -1,0 +1,846 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { Hono } from "hono";
+import { openStudioDatabase } from "../../dist/db/database.js";
+import { MuseService } from "../../dist/agent/muse.js";
+import { hashMusePrompt, MuseAuditStore } from "../../dist/agent/muse-watcher.js";
+
+const HOST = "agent.dounus.id.vn";
+const INITIAL_TOKEN = "muse_mcp_watcher_test_token_0123456789";
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitFor(fn, timeoutMs = 2000, stepMs = 15) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (fn()) return;
+    await delay(stepMs);
+  }
+  assert.fail(`Timed out waiting for condition after ${timeoutMs}ms`);
+}
+
+function createFakeTransport(opts = {}) {
+  const state = {
+    vmId: opts.vmId ?? "vm-one",
+    primarySessionId: opts.primarySessionId ?? "primary-1",
+    sessions: opts.sessions ? opts.sessions.map((s) => ({ ...s })) : [],
+    histories: new Map(
+      Object.entries(opts.histories ?? {}).map(([k, v]) => [k, structuredClone(v)]),
+    ),
+    handlers: null,
+    connected: true,
+    watchStartCalls: 0,
+    runTurnCalls: 0,
+    runTurnHook: null,
+    historyErrorByThread: new Map(),
+  };
+
+  const transport = {
+    state,
+    isConnected() {
+      return state.connected;
+    },
+    getStageDir() {
+      return null;
+    },
+    async reload() {
+      state.connected = false;
+    },
+    async test() {
+      return { ok: true, vmIdPrefix: state.vmId.slice(0, 8), latencyMs: 5, error: null };
+    },
+    setWatcherHandlers(h) {
+      state.handlers = h;
+    },
+    async watchStart() {
+      state.watchStartCalls += 1;
+      state.connected = true;
+      state.handlers?.onReady?.({
+        vmId: state.vmId,
+        primarySessionId: state.primarySessionId,
+        connGen: state.watchStartCalls,
+      });
+      return {
+        ok: true,
+        vmId: state.vmId,
+        primarySessionId: state.primarySessionId,
+        connGen: state.watchStartCalls,
+      };
+    },
+    async watchStop() {
+      return { ok: true };
+    },
+    async auditSessions() {
+      return {
+        ok: true,
+        vmId: state.vmId,
+        sessions: state.sessions.map((s) => ({ ...s })),
+      };
+    },
+    async auditHistory(threadId, _limit = 20) {
+      const key = threadId ?? state.primarySessionId;
+      if (state.historyErrorByThread.has(key)) {
+        return state.historyErrorByThread.get(key);
+      }
+      const entry = state.histories.get(key) ?? {
+        transcriptRevision: 1,
+        hasMore: false,
+        events: [],
+      };
+      return {
+        ok: true,
+        vmId: state.vmId,
+        sessionId: threadId ?? null,
+        transcriptRevision: entry.transcriptRevision,
+        hasMore: Boolean(entry.hasMore),
+        events: structuredClone(entry.events),
+      };
+    },
+    async runTurn(req, cb) {
+      state.runTurnCalls += 1;
+      const tid = req.threadId || `kstudio-thread-${state.runTurnCalls}`;
+      cb.onThread?.(tid, state.vmId);
+      if (state.runTurnHook) return state.runTurnHook(req, cb, tid);
+      cb.onDelta?.("ok");
+      return { threadId: tid, text: "ok" };
+    },
+    close() {
+      state.connected = false;
+    },
+  };
+  return transport;
+}
+
+function createHarness(opts = {}) {
+  const dir = mkdtempSync(path.join(tmpdir(), "muse-watcher-test-"));
+  const dbPath = path.join(dir, "studio.db");
+  const db = openStudioDatabase(dbPath);
+  const broadcastEvents = [];
+  const transports = new Map();
+
+  const makeTransport = (accountId) => {
+    const existing = transports.get(accountId);
+    if (existing) return existing;
+    const t = createFakeTransport(opts.transportOpts);
+    transports.set(accountId, t);
+    return t;
+  };
+
+  const sf = {
+    async fsRequest() {
+      return { id: "1", ok: true, entries: [] };
+    },
+    async getNode() {
+      return { id: "n", os: "linux", platform: "linux/amd64" };
+    },
+  };
+
+  const service = new MuseService({
+    sf,
+    configDir: dir,
+    db,
+    token: opts.token ?? INITIAL_TOKEN,
+    allowedHostSet: new Set([HOST]),
+    broadcastEvent: (ev) => broadcastEvents.push(ev),
+    transportFactory: (accountId) => makeTransport(accountId),
+    watcherOptions: {
+      pollIntervalMs: opts.pollIntervalMs ?? 60_000,
+      pollJitterMs: 0,
+      coverageLostGraceMs: opts.coverageLostGraceMs ?? 80,
+      startupGraceMs: opts.startupGraceMs ?? 0,
+      roundRobinPerPoll: 3,
+      ...(opts.reconnectBackoffMs ? { reconnectBackoffMs: opts.reconnectBackoffMs } : {}),
+    },
+  });
+
+  const app = new Hono();
+  service.registerApiRoutes(app);
+  app.all("/muse-mcp", (c) => service.handleMcpRequest(c));
+
+  const apiReq = async (url, init = {}) => {
+    const headers = { host: HOST, ...(init.headers ?? {}) };
+    if (init.body && !headers["content-type"]) {
+      headers["content-type"] = "application/json";
+    }
+    return app.request(url, { ...init, headers });
+  };
+
+  const mcpCall = async (body, token = INITIAL_TOKEN) => {
+    return app.request("/muse-mcp", {
+      method: "POST",
+      headers: {
+        host: HOST,
+        "content-type": "application/json",
+        authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(body),
+    });
+  };
+
+  const createAccount = async ({ label = "Muse Test", cookie = "hatch_sess=cookie_abc_123456", watch = true } = {}) => {
+    const res = await apiReq("/api/muse/accounts", {
+      method: "POST",
+      body: JSON.stringify({
+        label,
+        cookie,
+        makeDefault: true,
+        intrusionWatchEnabled: watch,
+      }),
+    });
+    assert.equal(res.status, 201);
+    const json = await res.json();
+    const accId = json.account.id;
+    const t = makeTransport(accId);
+    return { account: json.account, accountId: accId, transport: t };
+  };
+
+  const cleanup = () => {
+    service.closeAll();
+    try {
+      db.close();
+    } catch {
+      // ignore
+    }
+    rmSync(dir, { recursive: true, force: true });
+  };
+
+  return {
+    dir,
+    dbPath,
+    db,
+    service,
+    app,
+    broadcastEvents,
+    transports,
+    apiReq,
+    mcpCall,
+    createAccount,
+    cleanup,
+  };
+}
+
+test("1. Schema v24 creates 5 muse_audit_* tables and is idempotent", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "muse-schema-v24-"));
+  const dbPath = path.join(dir, "studio.db");
+  try {
+    const db1 = openStudioDatabase(dbPath);
+    const ver1 = db1.prepare("PRAGMA user_version").get().user_version;
+    assert.equal(ver1, 24);
+    const tables = db1
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'muse_audit_%' ORDER BY name")
+      .all()
+      .map((r) => r.name);
+    assert.deepEqual(tables, [
+      "muse_audit_alerts",
+      "muse_audit_messages",
+      "muse_audit_outbound_intents",
+      "muse_audit_state",
+      "muse_audit_threads",
+    ]);
+    db1.close();
+
+    const db2 = openStudioDatabase(dbPath);
+    const ver2 = db2.prepare("PRAGMA user_version").get().user_version;
+    assert.equal(ver2, 24);
+    db2.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("2. Baseline + proactive Main Chat assistant message causes zero false positives", async () => {
+  const h = createHarness({
+    transportOpts: {
+      vmId: "vm-base",
+      primarySessionId: "primary-1",
+      sessions: [
+        { sessionId: "primary-1", isPrimary: true, isThread: false, archived: false, updatedAtMs: 1000 },
+        { sessionId: "legacy-1", isPrimary: false, isThread: true, archived: false, updatedAtMs: 900 },
+      ],
+      histories: {
+        "primary-1": { transcriptRevision: 10, hasMore: false, events: [] },
+        "legacy-1": { transcriptRevision: 5, hasMore: false, events: [] },
+      },
+    },
+  });
+  try {
+    const { accountId, transport } = await h.createAccount({ watch: true });
+    await waitFor(() => h.service.getWatcher().getSummary(accountId, true).status === "watching");
+
+    transport.state.histories.set("primary-1", {
+      transcriptRevision: 11,
+      hasMore: false,
+      events: [
+        {
+          seq: 11,
+          eventName: "message.assistant",
+          role: "assistant",
+          messageId: "assist-proactive-1",
+          occurredAtMs: Date.now(),
+          deviceId: "",
+          contentSha256: hashMusePrompt("Daily brief"),
+          hasKstudioHeader: false,
+        },
+      ],
+    });
+    transport.state.handlers.onEvent({
+      event: "main_chat_activity",
+      sessionId: "primary-1",
+      messageId: "assist-proactive-1",
+      seq: 11,
+    });
+    await h.service.getWatcher().runManualCheck(accountId);
+    const audit = await (await h.apiReq(`/api/muse/audit?accountId=${accountId}`)).json();
+    assert.equal(audit.alerts.length, 0);
+    assert.equal(audit.watch.quarantined, false);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("3. Live sessions.updated foreign_thread and thread_deleted trigger critical quarantine, revokeLeases, and block MCP + runTurn", async () => {
+  const h = createHarness({
+    transportOpts: {
+      vmId: "vm-crit",
+      primarySessionId: "primary-1",
+      sessions: [
+        { sessionId: "primary-1", isPrimary: true, isThread: false, archived: false, updatedAtMs: 1000 },
+      ],
+    },
+  });
+  try {
+    const { accountId, transport } = await h.createAccount({ watch: true });
+    await waitFor(() => h.service.getWatcher().getSummary(accountId, true).status === "watching");
+
+    // Start an in-flight turn to prove auto-revokeLeases fires
+    let resolveTurn;
+    let leaseTokenCaptured = null;
+    transport.state.runTurnHook = async (req, _cb, tid) => {
+      const m = req.prompt.match(/leaseToken:\s*([a-f0-9]+)/i);
+      leaseTokenCaptured = m?.[1] ?? null;
+      await new Promise((r) => {
+        resolveTurn = r;
+      });
+      return { threadId: tid, text: "done" };
+    };
+    const turnPromise = h.service.runTurn({
+      sessionId: "s-live",
+      turnId: "t-live",
+      accountId,
+      node: "n",
+      base: "demo",
+      projectName: "demo",
+      prompt: "hello",
+      emit: () => {},
+      signal: AbortSignal.timeout(5000),
+      writable: false,
+    });
+    await waitFor(() => leaseTokenCaptured !== null);
+
+    // Foreign thread created outside K Studio
+    transport.state.sessions.push({
+      sessionId: "foreign-99",
+      isPrimary: false,
+      isThread: true,
+      archived: false,
+      updatedAtMs: Date.now(),
+    });
+    transport.state.handlers.onEvent({
+      event: "sessions.updated",
+      sessionId: "foreign-99",
+      change: "session.start",
+      hasSession: true,
+      archived: false,
+      isPrimary: false,
+      isThread: true,
+    });
+
+    await waitFor(() => h.service.getWatcher().isQuarantined(accountId), 2500);
+    resolveTurn?.();
+    await turnPromise.catch(() => {});
+
+    // MCP call with revoked leaseToken must fail / be denied
+    const mcpRes = await h.mcpCall({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "node_list", arguments: { leaseToken: leaseTokenCaptured, path: "" } },
+    });
+    const mcpJson = await mcpRes.json();
+    assert.ok(mcpJson.error || mcpJson.result?.isError);
+
+    // Next turn must be blocked by quarantine
+    await assert.rejects(
+      () =>
+        h.service.runTurn({
+          sessionId: "s-next",
+          turnId: "t-next",
+          accountId,
+          node: "n",
+          base: "demo",
+          projectName: "demo",
+          prompt: "blocked",
+          emit: () => {},
+          signal: AbortSignal.timeout(5000),
+          writable: false,
+        }),
+      /khóa cách ly/i,
+    );
+
+    const audit = await (await h.apiReq(`/api/muse/audit?accountId=${accountId}`)).json();
+    assert.ok(audit.alerts.some((a) => a.kind === "foreign_thread" && a.severity === "critical"));
+    assert.equal(audit.watch.quarantined, true);
+
+    // Also verify thread_deleted on a known K Studio thread produces critical alert
+    await h.apiReq("/api/muse/audit/unlock", {
+      method: "POST",
+      body: JSON.stringify({ accountId }),
+    });
+    transport.state.sessions = transport.state.sessions.filter(
+      (s) => s.sessionId !== "kstudio-thread-1",
+    );
+    transport.state.handlers.onEvent({
+      event: "sessions.updated",
+      sessionId: "kstudio-thread-1",
+      change: "session.delete",
+      hasSession: false,
+    });
+    await waitFor(() => h.service.getWatcher().isQuarantined(accountId), 2500);
+    const audit2 = await (await h.apiReq(`/api/muse/audit?accountId=${accountId}`)).json();
+    assert.ok(audit2.alerts.some((a) => a.kind === "thread_deleted" && a.severity === "critical"));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("4. Live sessions.updated thread_archived creates suspect alert without quarantining", async () => {
+  const h = createHarness({
+    transportOpts: {
+      vmId: "vm-arch",
+      primarySessionId: "primary-1",
+      sessions: [
+        { sessionId: "primary-1", isPrimary: true, isThread: false, archived: false, updatedAtMs: 1000 },
+        { sessionId: "t-kstudio", isPrimary: false, isThread: true, archived: false, updatedAtMs: 1000 },
+      ],
+    },
+  });
+  try {
+    const { accountId, transport } = await h.createAccount({ watch: true });
+    await waitFor(() => h.service.getWatcher().getSummary(accountId, true).status === "watching");
+
+    transport.state.sessions = transport.state.sessions.filter((s) => s.sessionId !== "t-kstudio");
+    transport.state.handlers.onEvent({
+      event: "sessions.updated",
+      sessionId: "t-kstudio",
+      change: "session.archive",
+      hasSession: true,
+      archived: true,
+      isPrimary: false,
+      isThread: true,
+    });
+    await waitFor(() => {
+      const s = h.service.getWatcher().getSummary(accountId, true);
+      return s.unackedAlertCount >= 1;
+    });
+    const audit = await (await h.apiReq(`/api/muse/audit?accountId=${accountId}`)).json();
+    assert.equal(audit.watch.quarantined, false);
+    assert.ok(audit.alerts.some((a) => a.kind === "thread_archived" && a.severity === "suspect"));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("5. delete_turn (transcriptRevision bump, unchanged updatedAtMs): poll->suspect, Pre-Turn Gate->critical & blocks leaseToken", async () => {
+  const h = createHarness({
+    transportOpts: {
+      vmId: "vm-delturn",
+      primarySessionId: "primary-1",
+      sessions: [
+        { sessionId: "primary-1", isPrimary: true, isThread: false, archived: false, updatedAtMs: 1000 },
+        { sessionId: "t-active", isPrimary: false, isThread: true, archived: false, updatedAtMs: 1000 },
+      ],
+      histories: {
+        "primary-1": { transcriptRevision: 1, hasMore: false, events: [] },
+        "t-active": {
+          transcriptRevision: 10,
+          hasMore: false,
+          events: [
+            {
+              seq: 1,
+              eventName: "message.user",
+              role: "user",
+              messageId: "m-1",
+              occurredAtMs: 1000,
+              deviceId: "n1",
+              contentSha256: hashMusePrompt("first"),
+              hasKstudioHeader: true,
+            },
+          ],
+        },
+      },
+    },
+  });
+  try {
+    const { accountId, transport } = await h.createAccount({ watch: true });
+    await waitFor(() => h.service.getWatcher().getSummary(accountId, true).status === "watching");
+
+    // Simulate chat.delete_turn: transcriptRevision 10 -> 12, updatedAtMs unchanged, message m-1 removed
+    transport.state.histories.set("t-active", {
+      transcriptRevision: 12,
+      hasMore: false,
+      events: [],
+    });
+
+    // Background manual check (poll) -> suspect only, no quarantine
+    await h.service.getWatcher().runManualCheck(accountId);
+    let audit = await (await h.apiReq(`/api/muse/audit?accountId=${accountId}`)).json();
+    assert.equal(audit.watch.quarantined, false);
+    assert.ok(audit.alerts.some((a) => a.kind === "turn_deleted" && a.severity === "suspect"));
+
+    // Bump again for Pre-Turn Gate
+    transport.state.histories.set("t-active", {
+      transcriptRevision: 14,
+      hasMore: false,
+      events: [],
+    });
+    const callsBefore = transport.state.runTurnCalls;
+    await assert.rejects(() =>
+      h.service.runTurn({
+        sessionId: "s-del",
+        turnId: "t-del",
+        accountId,
+        externalSessionId: "t-active",
+        node: "n",
+        base: "demo",
+        projectName: "demo",
+        prompt: "next turn",
+        emit: () => {},
+        signal: AbortSignal.timeout(5000),
+        writable: false,
+      }),
+    );
+    assert.equal(transport.state.runTurnCalls, callsBefore);
+    audit = await (await h.apiReq(`/api/muse/audit?accountId=${accountId}`)).json();
+    assert.equal(audit.watch.quarantined, true);
+    assert.ok(audit.alerts.some((a) => a.kind === "turn_deleted" && a.severity === "critical"));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("6. Outbound intent matches without user_message_ack and rejects concurrent foreign message", async () => {
+  const h = createHarness({
+    transportOpts: {
+      vmId: "vm-intent",
+      primarySessionId: "primary-1",
+      sessions: [
+        { sessionId: "primary-1", isPrimary: true, isThread: false, archived: false, updatedAtMs: 1000 },
+        { sessionId: "t-intent", isPrimary: false, isThread: true, archived: false, updatedAtMs: 1000 },
+      ],
+      histories: {
+        "primary-1": { transcriptRevision: 1, hasMore: false, events: [] },
+        "t-intent": { transcriptRevision: 1, hasMore: false, events: [] },
+      },
+    },
+  });
+  try {
+    const { accountId, transport } = await h.createAccount({ watch: true });
+    await waitFor(() => h.service.getWatcher().getSummary(accountId, true).status === "watching");
+    const nodeId = h.service.store.getAuthConfig(accountId).nodeId;
+
+    // Run turn WITHOUT calling onUserMessageAck
+    let capturedPrompt = "";
+    transport.state.runTurnHook = async (req, cb) => {
+      capturedPrompt = req.prompt;
+      cb.onThread?.("t-intent", "vm-intent");
+      return { threadId: "t-intent", text: "ok" };
+    };
+    await h.service.runTurn({
+      sessionId: "s-int",
+      turnId: "t-int-1",
+      accountId,
+      externalSessionId: "t-intent",
+      node: "n",
+      base: "demo",
+      projectName: "demo",
+      prompt: "legit prompt",
+      emit: () => {},
+      signal: AbortSignal.timeout(5000),
+      writable: false,
+    });
+
+    // History returns our legit prompt with matching deviceId -> MUST match pending intent, zero alerts
+    transport.state.histories.set("t-intent", {
+      transcriptRevision: 2,
+      hasMore: false,
+      events: [
+        {
+          seq: 2,
+          eventName: "message.user",
+          role: "user",
+          messageId: "m-legit",
+          occurredAtMs: Date.now(),
+          deviceId: nodeId,
+          contentSha256: hashMusePrompt(capturedPrompt),
+          hasKstudioHeader: true,
+        },
+      ],
+    });
+    await h.service.getWatcher().runManualCheck(accountId);
+    let audit = await (await h.apiReq(`/api/muse/audit?accountId=${accountId}`)).json();
+    assert.equal(audit.alerts.length, 0);
+    assert.equal(audit.watch.quarantined, false);
+
+    // Now a concurrent foreign message arrives with spoofed/different deviceId or text
+    transport.state.histories.set("t-intent", {
+      transcriptRevision: 3,
+      hasMore: false,
+      events: [
+        {
+          seq: 2,
+          eventName: "message.user",
+          role: "user",
+          messageId: "m-legit",
+          occurredAtMs: Date.now(),
+          deviceId: nodeId,
+          contentSha256: hashMusePrompt(capturedPrompt),
+          hasKstudioHeader: true,
+        },
+        {
+          seq: 3,
+          eventName: "message.user",
+          role: "user",
+          messageId: "m-foreign",
+          occurredAtMs: Date.now(),
+          deviceId: "attacker-device",
+          contentSha256: hashMusePrompt("hijacked message"),
+          hasKstudioHeader: false,
+        },
+      ],
+    });
+    await h.service.getWatcher().runManualCheck(accountId);
+    audit = await (await h.apiReq(`/api/muse/audit?accountId=${accountId}`)).json();
+    assert.equal(audit.watch.quarantined, true);
+    assert.ok(audit.alerts.some((a) => a.kind === "foreign_message" && a.severity === "critical"));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("7. Concurrent turn + watcher: toggling watch, editing label, and deleting account avoid 409 Conflict", async () => {
+  const h = createHarness();
+  try {
+    const { accountId, transport } = await h.createAccount({ watch: true });
+    await waitFor(() => h.service.getWatcher().getSummary(accountId, true).status === "watching");
+
+    let releaseTurn;
+    transport.state.runTurnHook = async (_req, cb, tid) => {
+      cb.onThread?.(tid, "vm-one");
+      await new Promise((r) => {
+        releaseTurn = r;
+      });
+      return { threadId: tid, text: "done" };
+    };
+    const turnPromise = h.service.runTurn({
+      sessionId: "s-conc",
+      turnId: "t-conc",
+      accountId,
+      node: "n",
+      base: "demo",
+      projectName: "demo",
+      prompt: "busy turn",
+      emit: () => {},
+      signal: AbortSignal.timeout(5000),
+      writable: false,
+    });
+    await waitFor(() => typeof releaseTurn === "function");
+
+    const toggleOff = await h.apiReq(`/api/muse/accounts/${accountId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ intrusionWatchEnabled: false, label: "Muse Renamed" }),
+    });
+    assert.equal(toggleOff.status, 200);
+
+    const toggleOn = await h.apiReq(`/api/muse/accounts/${accountId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ intrusionWatchEnabled: true }),
+    });
+    assert.equal(toggleOn.status, 200);
+
+    releaseTurn?.();
+    await turnPromise;
+
+    const delRes = await h.apiReq(`/api/muse/accounts/${accountId}`, { method: "DELETE" });
+    assert.equal(delRes.status, 200);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("8. Cookie rotation to a new vmId isolates (accountId, vmId) baseline without false positive", async () => {
+  const h = createHarness({
+    transportOpts: {
+      vmId: "vm-alpha",
+      primarySessionId: "p-alpha",
+      sessions: [
+        { sessionId: "p-alpha", isPrimary: true, isThread: false, archived: false, updatedAtMs: 1000 },
+        { sessionId: "alpha-thread", isPrimary: false, isThread: true, archived: false, updatedAtMs: 1000 },
+      ],
+    },
+  });
+  try {
+    const { accountId, transport } = await h.createAccount({ watch: true });
+    await waitFor(() => h.service.getWatcher().getSummary(accountId, true).status === "watching");
+
+    // Rotate cookie -> switch mock VM
+    transport.state.vmId = "vm-beta";
+    transport.state.primarySessionId = "p-beta";
+    transport.state.sessions = [
+      { sessionId: "p-beta", isPrimary: true, isThread: false, archived: false, updatedAtMs: 2000 },
+      { sessionId: "beta-thread", isPrimary: false, isThread: true, archived: false, updatedAtMs: 2000 },
+    ];
+    const patchRes = await h.apiReq(`/api/muse/accounts/${accountId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ cookie: "hatch_sess=rotated_cookie_xyz_987654" }),
+    });
+    assert.equal(patchRes.status, 200);
+
+    await waitFor(() => {
+      const s = h.service.getWatcher().getSummary(accountId, true);
+      return s.vmId === "vm-beta" && s.status === "watching";
+    }, 3000);
+    const audit = await (await h.apiReq(`/api/muse/audit?accountId=${accountId}`)).json();
+    assert.equal(audit.alerts.length, 0);
+    assert.equal(audit.watch.quarantined, false);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("9. Queue overflow and disconnect past grace enter coverage_lost, reconnect restores watching", async () => {
+  const h = createHarness({
+    coverageLostGraceMs: 40,
+    startupGraceMs: 0,
+    reconnectBackoffMs: [200],
+  });
+  try {
+    const { accountId, transport } = await h.createAccount({ watch: true });
+    await waitFor(() => h.service.getWatcher().getSummary(accountId, true).status === "watching");
+
+    // Phase A: queue_overflow -> alert + no quarantine -> automatic reconnect restores watching
+    transport.state.handlers.onOverflow({ connGen: 1, dropped: 3 });
+    await waitFor(() => {
+      const s = h.service.getWatcher().getSummary(accountId, true);
+      return s.unackedAlertCount >= 1;
+    });
+    let audit = await (await h.apiReq(`/api/muse/audit?accountId=${accountId}`)).json();
+    assert.equal(audit.watch.quarantined, false);
+    assert.ok(audit.alerts.some((a) => a.kind === "queue_overflow" && a.severity === "coverage_lost"));
+    await waitFor(() => {
+      const s = h.service.getWatcher().getSummary(accountId, true);
+      return (
+        transport.state.watchStartCalls >= 2 &&
+        s.status === "watching" &&
+        s.coverageLostSince === null
+      );
+    }, 2000);
+
+    // Phase B: disconnect past grace -> coverage_lost alert + status -> automatic reconnect restores watching
+    transport.state.handlers.onDisconnected({ connGen: 2, reason: "ws_drop", isAuthError: false });
+    await waitFor(() => h.service.getWatcher().getSummary(accountId, true).status === "coverage_lost", 1500);
+    audit = await (await h.apiReq(`/api/muse/audit?accountId=${accountId}`)).json();
+    assert.equal(audit.watch.quarantined, false);
+    assert.ok(audit.alerts.some((a) => a.kind === "coverage_lost"));
+    await waitFor(() => {
+      const s = h.service.getWatcher().getSummary(accountId, true);
+      return (
+        transport.state.watchStartCalls >= 3 &&
+        s.status === "watching" &&
+        s.coverageLostSince === null
+      );
+    }, 2000);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("10. muse_audit_alerts.details_json strips leaseToken and raw prompt text", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "muse-redact-audit-"));
+  const db = openStudioDatabase(path.join(dir, "studio.db"));
+  try {
+    const store = new MuseAuditStore(db);
+    store.insertAlert({
+      accountId: "acc_1",
+      vmId: "vm-1",
+      severity: "critical",
+      kind: "foreign_message",
+      sessionId: "s-1",
+      messageId: "m-1",
+      details: {
+        deviceMismatch: true,
+        leaseToken: "super_secret_lease_token_12345",
+        prompt: "Top secret user prompt content",
+        content: "Raw body leak",
+        reason: "device_mismatch",
+      },
+    });
+    const row = db.prepare("SELECT details_json FROM muse_audit_alerts LIMIT 1").get();
+    assert.doesNotMatch(row.details_json, /super_secret_lease_token_12345/);
+    assert.doesNotMatch(row.details_json, /Top secret user prompt content/);
+    assert.doesNotMatch(row.details_json, /Raw body leak/);
+    assert.match(row.details_json, /deviceMismatch/);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("11. Unlock API with rotateMcpToken clears quarantine and rotates shared MCP token", async () => {
+  const h = createHarness();
+  try {
+    const { accountId, transport } = await h.createAccount({ watch: true });
+    await waitFor(() => h.service.getWatcher().getSummary(accountId, true).status === "watching");
+
+    transport.state.sessions.push({
+      sessionId: "foreign-unlock",
+      isPrimary: false,
+      isThread: true,
+      archived: false,
+      updatedAtMs: Date.now(),
+    });
+    transport.state.handlers.onEvent({
+      event: "sessions.updated",
+      sessionId: "foreign-unlock",
+      change: "session.start",
+      hasSession: true,
+      archived: false,
+      isPrimary: false,
+      isThread: true,
+    });
+    await waitFor(() => h.service.getWatcher().isQuarantined(accountId), 2500);
+
+    const unlockRes = await h.apiReq("/api/muse/audit/unlock", {
+      method: "POST",
+      body: JSON.stringify({ accountId, rotateMcpToken: true }),
+    });
+    assert.equal(unlockRes.status, 200);
+    const unlockJson = await unlockRes.json();
+    assert.equal(unlockJson.ok, true);
+    assert.equal(unlockJson.tokenRotated, true);
+    assert.equal(unlockJson.watch.quarantined, false);
+
+    // Old MCP token must now return 401
+    const oldMcpRes = await h.mcpCall(
+      { jsonrpc: "2.0", id: 1, method: "initialize", params: {} },
+      INITIAL_TOKEN,
+    );
+    assert.equal(oldMcpRes.status, 401);
+  } finally {
+    h.cleanup();
+  }
+});

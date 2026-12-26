@@ -11,6 +11,8 @@ import {
   type ClaudeCodeStatus,
   type CodexOpenAiStatus,
   type FleetHubInfo,
+  type MuseAuditAlert,
+  type MuseAuditSummary,
   type MuseStatus,
   type OpenAiCompatQuota,
   type OpenAiCompatStatus,
@@ -728,7 +730,36 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
     });
   }, [refreshMeta, showToast]);
 
-  const studio = useStudioSessions(showToast, workspaceNodeId);
+  const museEventHandlersRef = useRef<{
+    onWatchStatus?: (ev: { accountId: string; watch: MuseAuditSummary }) => void;
+    onAuditAlert?: (ev: {
+      accountId: string;
+      accountLabel: string;
+      alert: MuseAuditAlert;
+      quarantined: boolean;
+    }) => void;
+  }>({});
+  const handleMuseWatchStatusEvent = useCallback(
+    (ev: { accountId: string; watch: MuseAuditSummary }) => {
+      museEventHandlersRef.current.onWatchStatus?.(ev);
+    },
+    [],
+  );
+  const handleMuseAuditAlertEvent = useCallback(
+    (ev: {
+      accountId: string;
+      accountLabel: string;
+      alert: MuseAuditAlert;
+      quarantined: boolean;
+    }) => {
+      museEventHandlersRef.current.onAuditAlert?.(ev);
+    },
+    [],
+  );
+  const studio = useStudioSessions(showToast, workspaceNodeId, {
+    onMuseWatchStatus: handleMuseWatchStatusEvent,
+    onMuseAuditAlert: handleMuseAuditAlertEvent,
+  });
   const activeSession = studio.activeSession;
   const drawerReqNonceRef = useRef(0);
 
@@ -1551,6 +1582,58 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
   useEffect(() => {
     refreshMuseStatus();
   }, [refreshMuseStatus]);
+  museEventHandlersRef.current = {
+    onWatchStatus: ({ accountId, watch }) => {
+      setMuseStatus((prev) => {
+        if (!prev) {
+          refreshMuseStatus();
+          return prev;
+        }
+        const exists = prev.accounts.some((a) => a.id === accountId);
+        if (!exists) {
+          refreshMuseStatus();
+          return prev;
+        }
+        return {
+          ...prev,
+          accounts: prev.accounts.map((a) =>
+            a.id === accountId
+              ? {
+                  ...a,
+                  intrusionWatchEnabled: watch.enabled,
+                  watch,
+                }
+              : a,
+          ),
+        };
+      });
+    },
+    onAuditAlert: ({ accountId, accountLabel, alert, quarantined }) => {
+      refreshMuseStatus();
+      const label = accountLabel || accountId;
+      const kindMap: Record<MuseAuditAlert["kind"], string> = {
+        foreign_thread: "phát hiện thread lạ",
+        foreign_main_chat: "tin nhắn lạ trong Main Chat",
+        foreign_message: "tin nhắn lạ trong thread",
+        thread_deleted: "thread bị xoá bên ngoài",
+        thread_archived: "thread bị lưu trữ",
+        turn_deleted: "turn hội thoại bị xoá",
+        coverage_lost: "mất giám sát xâm nhập",
+        queue_overflow: "tràn hàng đợi giám sát",
+      };
+      const reason = kindMap[alert.kind] ?? alert.kind;
+      if (alert.severity === "critical") {
+        showToast(
+          quarantined
+            ? `[Muse · ${label}] ĐÃ KHÓA CÁCH LY: ${reason}. Vào Settings → Muse để kiểm tra & mở khóa.`
+            : `[Muse · ${label}] Cảnh báo nghiêm trọng: ${reason}.`,
+          "error",
+        );
+      } else {
+        showToast(`[Muse · ${label}] Cảnh báo bảo mật: ${reason}.`, "warning");
+      }
+    },
+  };
 
   const handleSelectWorkspace = useCallback(
     (nodeId: string) => {

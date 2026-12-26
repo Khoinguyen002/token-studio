@@ -18,6 +18,7 @@ export interface MuseAccountRecord {
   id: string;
   label: string;
   tierName?: string | null;
+  intrusionWatchEnabled?: boolean;
   createdAt: number;
   updatedAt: number;
   deleting?: boolean;
@@ -273,6 +274,7 @@ export class MuseAccountStore {
           : rec.tierName === null
             ? { tierName: null }
             : {}),
+        ...(rec.intrusionWatchEnabled === true ? { intrusionWatchEnabled: true } : {}),
         createdAt: typeof rec.createdAt === "number" ? rec.createdAt : Date.now(),
         updatedAt: typeof rec.updatedAt === "number" ? rec.updatedAt : Date.now(),
         ...(rec.deleting === true ? { deleting: true } : {}),
@@ -486,6 +488,7 @@ export class MuseAccountStore {
     cookie: string;
     proxyUrl?: string;
     makeDefault?: boolean;
+    intrusionWatchEnabled?: boolean;
   }): MuseAccountRecord {
     if (this.liveAccounts().length >= MAX_MUSE_ACCOUNTS) {
       throw new MuseStoreError(`Đã đạt giới hạn tối đa ${MAX_MUSE_ACCOUNTS} tài khoản Muse.`, 400);
@@ -506,6 +509,7 @@ export class MuseAccountStore {
     const record: MuseAccountRecord = {
       id,
       label,
+      ...(input.intrusionWatchEnabled === true ? { intrusionWatchEnabled: true } : {}),
       createdAt: now,
       updatedAt: now,
     };
@@ -543,8 +547,18 @@ export class MuseAccountStore {
 
   updateAccount(
     accountId: string,
-    patch: { label?: string | null; cookie?: string; proxyUrl?: string },
-  ): { account: MuseAccountRecord; cookieChanged: boolean; proxyChanged: boolean } {
+    patch: {
+      label?: string | null;
+      cookie?: string;
+      proxyUrl?: string;
+      intrusionWatchEnabled?: boolean;
+    },
+  ): {
+    account: MuseAccountRecord;
+    cookieChanged: boolean;
+    proxyChanged: boolean;
+    watchChanged: boolean;
+  } {
     const id = assertValidAccountId(accountId);
     const idx = this.state.accounts.findIndex((a) => a.id === id && !a.deleting);
     if (idx < 0) {
@@ -556,6 +570,11 @@ export class MuseAccountStore {
     const nextProxy = patch.proxyUrl !== undefined ? patch.proxyUrl.trim() : currentAuth.proxyUrl;
     const cookieChanged = patch.cookie !== undefined && nextCookie !== currentAuth.cookie;
     const proxyChanged = patch.proxyUrl !== undefined && nextProxy !== currentAuth.proxyUrl;
+    const nextWatch =
+      patch.intrusionWatchEnabled !== undefined
+        ? Boolean(patch.intrusionWatchEnabled)
+        : Boolean(current.intrusionWatchEnabled);
+    const watchChanged = nextWatch !== Boolean(current.intrusionWatchEnabled);
     const nextAuth: MuseAuthConfig = {
       cookie: nextCookie,
       proxyUrl: nextProxy,
@@ -569,9 +588,11 @@ export class MuseAccountStore {
           : id === "default"
             ? "Mặc định"
             : id;
+    const { intrusionWatchEnabled: _prevWatch, ...baseCurrent } = current;
     const updated: MuseAccountRecord = {
-      ...current,
+      ...baseCurrent,
       label: nextLabel,
+      ...(nextWatch ? { intrusionWatchEnabled: true } : {}),
       updatedAt: Date.now(),
     };
     const nextAccounts = [...this.state.accounts];
@@ -584,13 +605,13 @@ export class MuseAccountStore {
     if (this.configDir && (cookieChanged || proxyChanged)) {
       atomicWriteFile0600(this.getAuthFilePathInternal(id), `${JSON.stringify(nextAuth)}\n`);
     }
-    if (this.configDir && (nextLabel !== current.label || cookieChanged || proxyChanged)) {
+    if (this.configDir && (nextLabel !== current.label || cookieChanged || proxyChanged || watchChanged)) {
       this.persistRegistry(nextState);
     }
 
     this.state = nextState;
     this.authCache.set(id, nextAuth);
-    return { account: { ...updated }, cookieChanged, proxyChanged };
+    return { account: { ...updated }, cookieChanged, proxyChanged, watchChanged };
   }
 
   updateTierName(accountId: string, tierName: string | null): void {

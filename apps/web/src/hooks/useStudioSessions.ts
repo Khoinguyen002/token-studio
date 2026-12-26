@@ -12,6 +12,8 @@ import {
   type WakeupPausedState,
   type AttachedContext,
   type CompactSessionResult,
+  type MuseAuditAlert,
+  type MuseAuditSummary,
   type PermissionMode,
   type ProjectRecord,
   type QueuedMessage,
@@ -262,7 +264,21 @@ export function applyEventToTurn(turn: StoredTurn, event: StudioEvent): StoredTu
   }
 }
 
-export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
+export interface UseStudioSessionsOptions {
+  onMuseWatchStatus?: (event: { accountId: string; watch: MuseAuditSummary }) => void;
+  onMuseAuditAlert?: (event: {
+    accountId: string;
+    accountLabel: string;
+    alert: MuseAuditAlert;
+    quarantined: boolean;
+  }) => void;
+}
+
+export function useStudioSessions(
+  onToast: NotifyFn,
+  workspaceNodeId: string,
+  options?: UseStudioSessionsOptions,
+) {
   // Each remote node workspace remembers its own last active session.
   const storageKey = `${ACTIVE_SESSION_STORAGE_KEY}:node:${workspaceNodeId}`;
   const [allProjects, setAllProjects] = useState<ProjectRecord[]>([]);
@@ -362,6 +378,8 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
   const pendingDeltaRef = useRef<PendingDeltaBatch | null>(null);
   const pendingOptimisticRef = useRef<Map<string, StoredTurn>>(new Map());
   const forceWsReconnectRef = useRef<() => void>(() => {});
+  const onMuseWatchStatusRef = useRef(options?.onMuseWatchStatus);
+  const onMuseAuditAlertRef = useRef(options?.onMuseAuditAlert);
   const rafRef = useRef<number | null>(null);
 
   activeSessionIdRef.current = activeSessionId;
@@ -371,6 +389,8 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
   pendingFilesRef.current = pendingFilesBySession;
   draftsRef.current = drafts;
   subagentsBySessionRef.current = subagentsBySession;
+  onMuseWatchStatusRef.current = options?.onMuseWatchStatus;
+  onMuseAuditAlertRef.current = options?.onMuseAuditAlert;
 
   // Workspace scoping: Pure Hub shows only the active remote node's sessions.
   // The raw list stays intact so WS events belonging to other workspaces never
@@ -997,6 +1017,24 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
 
         if (event.type === "session_todos_updated") {
           setTodosBySession((prev) => ({ ...prev, [event.sessionId]: event.items }));
+          return;
+        }
+
+        if (event.type === "muse_watch_status") {
+          onMuseWatchStatusRef.current?.({
+            accountId: event.accountId,
+            watch: event.watch,
+          });
+          return;
+        }
+
+        if (event.type === "muse_audit_alert") {
+          onMuseAuditAlertRef.current?.({
+            accountId: event.accountId,
+            accountLabel: event.accountLabel,
+            alert: event.alert,
+            quarantined: event.quarantined,
+          });
           return;
         }
 

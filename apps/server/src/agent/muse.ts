@@ -5,22 +5,37 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
+import type { DatabaseSync } from "node:sqlite";
 import type { Context, Hono } from "hono";
 import { ConcurrencySemaphore } from "@studio/adapters";
 import {
   CreateMuseAccountBodySchema,
+  MuseAuditAckBodySchema,
+  MuseAuditCheckBodySchema,
+  MuseAuditUnlockBodySchema,
   RevokeMuseLeaseBodySchema,
   SetDefaultMuseAccountBodySchema,
   TurnWidgetSchema,
   UpdateMuseAccountBodySchema,
   type AttachedContext,
   type MuseAccountSummary,
+  type MuseAuditAlert,
   type MuseLeaseSummary,
   type MuseQuotaSnapshot,
   type PermissionMode,
   type StudioEvent,
   type TurnWidget,
 } from "@studio/protocol";
+import {
+  makeDefaultOffWatchSummary,
+  MuseIntrusionWatcher,
+  type MuseAuditHistoryEvent,
+  type MuseAuditHistoryResult,
+  type MuseAuditSessionItem,
+  type MuseAuditSessionsResult,
+  type MuseWatcherEventPayload,
+  type MuseWatcherHandlers,
+} from "./muse-watcher.js";
 import { z } from "zod";
 import {
   MuseAccountNotFoundError,
@@ -1002,7 +1017,8 @@ export function sanitizeMuseWidget(raw: unknown, context?: RedactContext): TurnW
 }
 
 export interface MuseTurnTransportCallbacks {
-  onThread?: (threadId: string) => void;
+  onThread?: (threadId: string, vmId?: string | null) => void;
+  onUserMessageAck?: (ack: { threadId: string; messageId: string; vmId?: string | null }) => void;
   onStatus?: (text: string) => void;
   onDelta?: (delta: string) => void;
   onWidget?: (widget: TurnWidget) => void;
@@ -1015,6 +1031,18 @@ export interface MuseTransport {
   reload(): Promise<void>;
   test(): Promise<{ ok: boolean; vmIdPrefix?: string | null; latencyMs?: number; error?: string | null }>;
   quota?(): Promise<{ ok: boolean; quota?: MuseQuotaSnapshot | null; error?: string | null }>;
+  setWatcherHandlers?(handlers: MuseWatcherHandlers | null): void;
+  watchStart?(): Promise<{
+    ok: boolean;
+    vmId?: string | null;
+    primarySessionId?: string | null;
+    connGen?: number;
+    error?: string | null;
+    isAuthError?: boolean;
+  }>;
+  watchStop?(): Promise<{ ok: boolean }>;
+  auditSessions?(): Promise<MuseAuditSessionsResult>;
+  auditHistory?(threadId: string | null, limit?: number): Promise<MuseAuditHistoryResult>;
   runTurn(
     req: {
       threadId?: string | null;
@@ -1034,6 +1062,29 @@ type WorkerEvent = {
   reqId?: string;
   code?: string;
   threadId?: string | null;
+  sessionId?: string | null;
+  primarySessionId?: string | null;
+  messageId?: string | null;
+  vmId?: string | null;
+  connGen?: number;
+  isAuthError?: boolean;
+  httpStatus?: number | null;
+  event?: string;
+  change?: string | null;
+  hasSession?: boolean;
+  archived?: boolean | null;
+  isPrimary?: boolean | null;
+  isThread?: boolean | null;
+  updatedAtMs?: number | null;
+  unreadCount?: number | null;
+  seq?: number | null;
+  tsMs?: number | null;
+  dropped?: number;
+  reason?: string | null;
+  sessions?: MuseAuditSessionItem[];
+  events?: MuseAuditHistoryEvent[];
+  transcriptRevision?: number | null;
+  hasMore?: boolean;
   text?: string;
   delta?: string;
   ok?: boolean;
@@ -1078,6 +1129,27 @@ export class PythonMuseWorkerTransport implements MuseTransport {
       procGen: number;
       resolve: (res: { ok: boolean; quota?: MuseQuotaSnapshot | null; error?: string | null }) => void;
     }
+  >();
+  private watcherHandlers: MuseWatcherHandlers | null = null;
+  private pendingWatchStart: {
+    procGen: number;
+    reqId: string;
+    resolve: (res: {
+      ok: boolean;
+      vmId?: string | null;
+      primarySessionId?: string | null;
+      connGen?: number;
+      error?: string | null;
+      isAuthError?: boolean;
+    }) => void;
+  } | null = null;
+  private pendingAuditSessions = new Map<
+    string,
+    { procGen: number; resolve: (res: MuseAuditSessionsResult) => void }
+  >();
+  private pendingAuditHistory = new Map<
+    string,
+    { procGen: number; resolve: (res: MuseAuditHistoryResult) => void }
   >();
   private activeTurn: {
     procGen: number;
@@ -1154,6 +1226,28 @@ export class PythonMuseWorkerTransport implements MuseTransport {
       if (entry.procGen !== gen) continue;
       this.pendingQuotas.delete(id);
       entry.resolve({ ok: false, quota: null, error: message });
+    }
+    if (this.pendingWatchStart?.procGen === gen) {
+      const entry = this.pendingWatchStart;
+      this.pendingWatchStart = null;
+      entry.resolve({ ok: false, error: message });
+    }
+    for (const [id, entry] of [...this.pendingAuditSessions.entries()]) {
+      if (entry.procGen !== gen) continue;
+      this.pendingAuditSessions.delete(id);
+      entry.resolve({ ok: false, error: message });
+    }
+    for (const [id, entry] of [...this.pendingAuditHistory.entries()]) {
+      if (entry.procGen !== gen) continue;
+      this.pendingAuditHistory.delete(id);
+      entry.resolve({ ok: false, error: message });
+    }
+    if (this.watcherHandlers) {
+      try {
+        this.watcherHandlers.onDisconnected?.({ reason: message });
+      } catch {
+        // ignore watcher callback error
+      }
     }
     if (this.activeTurn?.procGen === gen) {
       const t = this.activeTurn;
@@ -1279,6 +1373,104 @@ export class PythonMuseWorkerTransport implements MuseTransport {
         }
         return;
       }
+      if (ev.type === "watcher_ready") {
+        if (this.pendingWatchStart?.procGen === myGen && (!ev.reqId || ev.reqId === this.pendingWatchStart.reqId)) {
+          const entry = this.pendingWatchStart;
+          this.pendingWatchStart = null;
+          if (ev.ok) this.connected = true;
+          entry.resolve({
+            ok: Boolean(ev.ok),
+            vmId: typeof ev.vmId === "string" ? ev.vmId : null,
+            primarySessionId: typeof ev.primarySessionId === "string" ? ev.primarySessionId : null,
+            connGen: typeof ev.connGen === "number" ? ev.connGen : undefined,
+            error: ev.error ?? null,
+            isAuthError: Boolean(ev.isAuthError),
+          });
+        }
+        if (ev.ok) {
+          this.watcherHandlers?.onReady?.({
+            vmId: typeof ev.vmId === "string" ? ev.vmId : null,
+            primarySessionId: typeof ev.primarySessionId === "string" ? ev.primarySessionId : null,
+            connGen: typeof ev.connGen === "number" ? ev.connGen : undefined,
+          });
+        }
+        return;
+      }
+      if (ev.type === "watcher_event") {
+        if (typeof ev.event === "string") {
+          const payload: MuseWatcherEventPayload = {
+            connGen: typeof ev.connGen === "number" ? ev.connGen : undefined,
+            event: ev.event,
+            sessionId: typeof ev.sessionId === "string" ? ev.sessionId : null,
+            change: typeof ev.change === "string" ? ev.change : null,
+            hasSession: typeof ev.hasSession === "boolean" ? ev.hasSession : undefined,
+            archived: typeof ev.archived === "boolean" ? ev.archived : null,
+            isPrimary: typeof ev.isPrimary === "boolean" ? ev.isPrimary : null,
+            isThread: typeof ev.isThread === "boolean" ? ev.isThread : null,
+            updatedAtMs: typeof ev.updatedAtMs === "number" ? ev.updatedAtMs : null,
+            unreadCount: typeof ev.unreadCount === "number" ? ev.unreadCount : null,
+            messageId: typeof ev.messageId === "string" ? ev.messageId : null,
+            seq: typeof ev.seq === "number" ? ev.seq : null,
+            tsMs: typeof ev.tsMs === "number" ? ev.tsMs : null,
+          };
+          this.watcherHandlers?.onEvent?.(payload);
+        }
+        return;
+      }
+      if (ev.type === "watcher_overflow") {
+        this.watcherHandlers?.onOverflow?.({
+          connGen: typeof ev.connGen === "number" ? ev.connGen : undefined,
+          dropped: typeof ev.dropped === "number" ? ev.dropped : 1,
+        });
+        return;
+      }
+      if (ev.type === "watcher_disconnected") {
+        this.watcherHandlers?.onDisconnected?.({
+          connGen: typeof ev.connGen === "number" ? ev.connGen : undefined,
+          reason: typeof ev.reason === "string" ? ev.reason : null,
+          isAuthError: Boolean(ev.isAuthError),
+        });
+        return;
+      }
+      if (ev.type === "watcher_stopped") {
+        return;
+      }
+      if (ev.type === "audit_sessions_result") {
+        if (ev.reqId && this.pendingAuditSessions.has(ev.reqId)) {
+          const entry = this.pendingAuditSessions.get(ev.reqId)!;
+          if (entry.procGen === myGen) {
+            this.pendingAuditSessions.delete(ev.reqId);
+            entry.resolve({
+              ok: Boolean(ev.ok),
+              vmId: typeof ev.vmId === "string" ? ev.vmId : null,
+              sessions: Array.isArray(ev.sessions) ? ev.sessions : undefined,
+              error: ev.error ?? null,
+              httpStatus: typeof ev.httpStatus === "number" ? ev.httpStatus : null,
+            });
+          }
+        }
+        return;
+      }
+      if (ev.type === "audit_history_result") {
+        if (ev.reqId && this.pendingAuditHistory.has(ev.reqId)) {
+          const entry = this.pendingAuditHistory.get(ev.reqId)!;
+          if (entry.procGen === myGen) {
+            this.pendingAuditHistory.delete(ev.reqId);
+            entry.resolve({
+              ok: Boolean(ev.ok),
+              vmId: typeof ev.vmId === "string" ? ev.vmId : null,
+              sessionId: typeof ev.sessionId === "string" ? ev.sessionId : null,
+              transcriptRevision:
+                typeof ev.transcriptRevision === "number" ? ev.transcriptRevision : null,
+              hasMore: Boolean(ev.hasMore),
+              events: Array.isArray(ev.events) ? ev.events : undefined,
+              error: ev.error ?? null,
+              httpStatus: typeof ev.httpStatus === "number" ? ev.httpStatus : null,
+            });
+          }
+        }
+        return;
+      }
       const turn = this.activeTurn;
       if (!turn || turn.procGen !== myGen || (ev.reqId && ev.reqId !== turn.reqId)) return;
       if (ev.type === "cancelled") {
@@ -1289,7 +1481,18 @@ export class PythonMuseWorkerTransport implements MuseTransport {
       if (ev.type === "thread" && typeof ev.threadId === "string" && ev.threadId) {
         this.connected = true;
         turn.lastThreadId = ev.threadId;
-        turn.cb.onThread?.(ev.threadId);
+        turn.cb.onThread?.(ev.threadId, typeof ev.vmId === "string" ? ev.vmId : null);
+      } else if (
+        ev.type === "user_message_ack" &&
+        typeof ev.threadId === "string" &&
+        typeof ev.messageId === "string" &&
+        ev.messageId
+      ) {
+        turn.cb.onUserMessageAck?.({
+          threadId: ev.threadId,
+          messageId: ev.messageId,
+          vmId: typeof ev.vmId === "string" ? ev.vmId : null,
+        });
       } else if (ev.type === "status" && typeof ev.text === "string") {
         turn.cb.onStatus?.(ev.text);
       } else if (ev.type === "delta" && typeof ev.delta === "string") {
@@ -1420,6 +1623,109 @@ export class PythonMuseWorkerTransport implements MuseTransport {
       } catch (err) {
         this.pendingQuotas.delete(reqId);
         done({ ok: false, quota: null, error: err instanceof Error ? err.message : String(err) });
+      }
+    });
+  }
+
+  setWatcherHandlers(handlers: MuseWatcherHandlers | null): void {
+    this.watcherHandlers = handlers;
+  }
+
+  async watchStart(): Promise<{
+    ok: boolean;
+    vmId?: string | null;
+    primarySessionId?: string | null;
+    connGen?: number;
+    error?: string | null;
+    isAuthError?: boolean;
+  }> {
+    const { gen } = await this.ensureProc();
+    const reqId = randomUUID();
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (this.pendingWatchStart?.reqId === reqId) {
+          this.pendingWatchStart = null;
+          resolve({ ok: false, error: "watch_start timed out." });
+        }
+      }, 30_000);
+      timer.unref?.();
+      const done = (res: {
+        ok: boolean;
+        vmId?: string | null;
+        primarySessionId?: string | null;
+        connGen?: number;
+        error?: string | null;
+        isAuthError?: boolean;
+      }) => {
+        clearTimeout(timer);
+        resolve(res);
+      };
+      this.pendingWatchStart = { procGen: gen, reqId, resolve: done };
+      try {
+        this.send({ cmd: "watch_start", reqId });
+      } catch (err) {
+        if (this.pendingWatchStart?.reqId === reqId) this.pendingWatchStart = null;
+        done({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    });
+  }
+
+  async watchStop(): Promise<{ ok: boolean }> {
+    if (!this.proc) return { ok: true };
+    try {
+      this.send({ cmd: "watch_stop", reqId: randomUUID() });
+      return { ok: true };
+    } catch {
+      return { ok: false };
+    }
+  }
+
+  async auditSessions(): Promise<MuseAuditSessionsResult> {
+    const { gen } = await this.ensureProc();
+    const reqId = randomUUID();
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (this.pendingAuditSessions.has(reqId)) {
+          this.pendingAuditSessions.delete(reqId);
+          resolve({ ok: false, error: "audit_sessions timed out." });
+        }
+      }, 25_000);
+      timer.unref?.();
+      const done = (res: MuseAuditSessionsResult) => {
+        clearTimeout(timer);
+        resolve(res);
+      };
+      this.pendingAuditSessions.set(reqId, { procGen: gen, resolve: done });
+      try {
+        this.send({ cmd: "audit_sessions", reqId });
+      } catch (err) {
+        this.pendingAuditSessions.delete(reqId);
+        done({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    });
+  }
+
+  async auditHistory(threadId: string | null, limit = 20): Promise<MuseAuditHistoryResult> {
+    const { gen } = await this.ensureProc();
+    const reqId = randomUUID();
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (this.pendingAuditHistory.has(reqId)) {
+          this.pendingAuditHistory.delete(reqId);
+          resolve({ ok: false, error: "audit_history timed out." });
+        }
+      }, 25_000);
+      timer.unref?.();
+      const done = (res: MuseAuditHistoryResult) => {
+        clearTimeout(timer);
+        resolve(res);
+      };
+      this.pendingAuditHistory.set(reqId, { procGen: gen, resolve: done });
+      try {
+        this.send({ cmd: "audit_history", reqId, threadId: threadId ?? null, limit });
+      } catch (err) {
+        this.pendingAuditHistory.delete(reqId);
+        done({ ok: false, error: err instanceof Error ? err.message : String(err) });
       }
     });
   }
@@ -1635,6 +1941,8 @@ export interface MuseLifecycleHooks {
 export interface MuseServiceOptions {
   sf?: Pick<SfClient, "fsRequest"> & Partial<Pick<SfClient, "exec" | "getNode">>;
   configDir?: string;
+  db?: DatabaseSync;
+  broadcastEvent?: (ev: StudioEvent) => void;
   token?: string;
   authConfig?: Partial<MuseAuthConfig>;
   transport?: MuseTransport;
@@ -1646,6 +1954,14 @@ export interface MuseServiceOptions {
   attachmentsDirResolver?: (sessionId: string) => string;
   subagentManager?: MuseSubagentBridge;
   getStoredConfig?: () => StoredConfig;
+  watcherOptions?: {
+    pollIntervalMs?: number;
+    pollJitterMs?: number;
+    coverageLostGraceMs?: number;
+    startupGraceMs?: number;
+    roundRobinPerPoll?: number;
+    reconnectBackoffMs?: number[];
+  };
 }
 
 const INLINE_MEDIA_EXTS = new Set([
@@ -2038,6 +2354,8 @@ export class MuseService {
   private readonly allowedHostSet?: ReadonlySet<string>;
   private readonly redactContext?: RedactContext;
   private readonly loggerBus?: LoggerBus;
+  private readonly broadcastEvent?: (ev: StudioEvent) => void;
+  private readonly watcher: MuseIntrusionWatcher | null;
   private readonly getStoredConfig: () => StoredConfig;
   private readonly attachmentsDirResolver: (sessionId: string) => string;
   private readonly defaultTransport?: MuseTransport;
@@ -2065,6 +2383,7 @@ export class MuseService {
     this.allowedHostSet = opts.allowedHostSet;
     this.redactContext = opts.redactContext;
     this.loggerBus = opts.loggerBus;
+    this.broadcastEvent = opts.broadcastEvent;
     this.getStoredConfig = opts.getStoredConfig ?? loadStoredConfig;
     this.attachmentsDirResolver = opts.attachmentsDirResolver ?? ensureAttachmentsDir;
     this.subagentManager = opts.subagentManager ?? null;
@@ -2079,6 +2398,41 @@ export class MuseService {
     for (const acc of this.store.listAccounts()) {
       this.getOrCreateRuntime(acc.id);
     }
+    this.watcher = opts.db
+      ? new MuseIntrusionWatcher({
+          db: opts.db,
+          store: this.store,
+          loggerBus: this.loggerBus,
+          broadcastEvent: this.broadcastEvent,
+          getTransport: (accountId) => this.runtimes.get(accountId)?.transport ?? null,
+          ensureTransportForWatch: (accountId) => {
+            if (this.shuttingDown) return null;
+            const auth = this.store.getAuthConfig(accountId);
+            if (!auth?.cookie) return null;
+            const rt = this.getOrCreateRuntime(accountId);
+            if (rt.state !== "ready") return null;
+            try {
+              const transport = this.ensureTransport(rt);
+              return { transport, nodeId: auth.nodeId };
+            } catch {
+              return null;
+            }
+          },
+          getAccountLabel: (accountId) => this.store.getAccount(accountId)?.label ?? accountId,
+          onCriticalQuarantine: (accountId) => {
+            this.revokeLeases({ accountId });
+          },
+          ...opts.watcherOptions,
+        })
+      : null;
+  }
+
+  startWatchers(): void {
+    this.watcher?.startAllEnabled(2_500);
+  }
+
+  getWatcher(): MuseIntrusionWatcher | null {
+    return this.watcher;
   }
 
   setSubagentManager(manager: MuseSubagentBridge | null): void {
@@ -2149,6 +2503,7 @@ export class MuseService {
   }
 
   private async disposeTransport(runtime: MuseAccountRuntime): Promise<void> {
+    this.watcher?.stopAccount(runtime.accountId);
     const t = runtime.transport;
     if (!t) return;
     if (t === this.defaultTransport) {
@@ -2278,6 +2633,10 @@ export class MuseService {
         vmIdPrefix: rt?.vmIdPrefix ?? null,
         quota,
         quotaError: rt?.quotaError ?? null,
+        intrusionWatchEnabled: Boolean(acc.intrusionWatchEnabled),
+        watch: this.watcher
+          ? this.watcher.getSummary(acc.id, Boolean(acc.intrusionWatchEnabled))
+          : makeDefaultOffWatchSummary(Boolean(acc.intrusionWatchEnabled)),
         createdAt: acc.createdAt,
         updatedAt: acc.updatedAt,
       };
@@ -2776,6 +3135,7 @@ export class MuseService {
 
   async closeAll(): Promise<void> {
     this.shuttingDown = true;
+    this.watcher?.stopAll();
     this.revokeLeases({ all: true });
     const transports = new Set<MuseTransport>();
     for (const rt of this.runtimes.values()) {
@@ -2889,9 +3249,13 @@ export class MuseService {
           cookie: parsed.data.cookie,
           proxyUrl,
           makeDefault: parsed.data.makeDefault,
+          intrusionWatchEnabled: parsed.data.intrusionWatchEnabled,
         });
         this.getOrCreateRuntime(acc.id);
         this.bumpSecretVersion();
+        if (acc.intrusionWatchEnabled) {
+          this.watcher?.syncAccountWatch(acc.id);
+        }
         const status = this.buildStatusPayload(c, acc.id);
         const account = status.accounts.find((a) => a.id === acc.id) ?? null;
         return jsonNoStore(c, { ok: true, account, status }, 201);
@@ -2921,12 +3285,19 @@ export class MuseService {
                 label: parsed.data.label,
                 cookie: parsed.data.cookie,
                 proxyUrl,
+                intrusionWatchEnabled: parsed.data.intrusionWatchEnabled,
               }),
             )
-          : this.store.updateAccount(existing.id, { label: parsed.data.label });
+          : this.store.updateAccount(existing.id, {
+              label: parsed.data.label,
+              intrusionWatchEnabled: parsed.data.intrusionWatchEnabled,
+            });
 
         if (updated.cookieChanged) {
           this.lifecycleHooks.onInvalidateAccountSessions?.(existing.id);
+        }
+        if (updated.watchChanged || (mutatesTransport && updated.account.intrusionWatchEnabled)) {
+          this.watcher?.syncAccountWatch(existing.id);
         }
         const status = this.buildStatusPayload(c, existing.id);
         const account = status.accounts.find((a) => a.id === existing.id) ?? null;
@@ -2958,8 +3329,114 @@ export class MuseService {
         await this.runAccountMutation(existing.id, "deleting", () => {
           this.store.deleteAccount(existing.id);
         });
+        this.watcher?.purgeAccount(existing.id);
         this.lifecycleHooks.onInvalidateAccountSessions?.(existing.id);
         return jsonNoStore(c, { ok: true, status: this.buildStatusPayload(c) });
+      } catch (err) {
+        return this.routeError(c, err);
+      }
+    });
+
+    app.get("/api/muse/audit", (c) => {
+      try {
+        const requestedId = c.req.query("accountId")?.trim() || undefined;
+        const targetAcc = this.store.resolveAccountForRequest(requestedId);
+        if (!targetAcc) {
+          return jsonNoStore(c, { error: "Chưa cấu hình tài khoản Muse." }, 404);
+        }
+        const limitRaw = Number(c.req.query("limit") ?? "50");
+        const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(200, Math.floor(limitRaw))) : 50;
+        return jsonNoStore(c, {
+          accountId: targetAcc.id,
+          watch: this.watcher
+            ? this.watcher.getSummary(targetAcc.id, Boolean(targetAcc.intrusionWatchEnabled))
+            : makeDefaultOffWatchSummary(Boolean(targetAcc.intrusionWatchEnabled)),
+          alerts: this.watcher ? this.watcher.listAlerts(targetAcc.id, limit) : [],
+        });
+      } catch (err) {
+        return this.routeError(c, err);
+      }
+    });
+
+    app.post("/api/muse/audit/check", async (c) => {
+      const raw = await c.req.json().catch(() => ({}));
+      const parsed = MuseAuditCheckBodySchema.safeParse(raw ?? {});
+      if (!parsed.success) {
+        return jsonNoStore(c, { error: "Invalid audit check payload" }, 400);
+      }
+      try {
+        const targetAcc = this.store.resolveAccountForRequest(parsed.data.accountId);
+        if (!targetAcc) {
+          return jsonNoStore(c, { error: "Chưa cấu hình tài khoản Muse." }, 404);
+        }
+        const watch = this.watcher
+          ? await this.watcher.runManualCheck(targetAcc.id)
+          : makeDefaultOffWatchSummary(Boolean(targetAcc.intrusionWatchEnabled));
+        return jsonNoStore(c, {
+          ok: true,
+          accountId: targetAcc.id,
+          watch,
+          alerts: this.watcher ? this.watcher.listAlerts(targetAcc.id, 50) : [],
+        });
+      } catch (err) {
+        return this.routeError(c, err);
+      }
+    });
+
+    app.post("/api/muse/audit/ack", async (c) => {
+      const raw = await c.req.json().catch(() => null);
+      const parsed = MuseAuditAckBodySchema.safeParse(raw);
+      if (!parsed.success) {
+        return jsonNoStore(c, { error: "Invalid audit ack payload" }, 400);
+      }
+      try {
+        const targetAcc = this.store.resolveAccountForRequest(parsed.data.accountId);
+        if (!targetAcc) throw new MuseAccountNotFoundError(parsed.data.accountId);
+        const ackedCount = this.watcher
+          ? "all" in parsed.data
+            ? this.watcher.ackAlerts(targetAcc.id, { all: true })
+            : this.watcher.ackAlerts(targetAcc.id, { alertIds: parsed.data.alertIds })
+          : 0;
+        return jsonNoStore(c, {
+          ok: true,
+          ackedCount,
+          accountId: targetAcc.id,
+          watch: this.watcher
+            ? this.watcher.getSummary(targetAcc.id, Boolean(targetAcc.intrusionWatchEnabled))
+            : makeDefaultOffWatchSummary(Boolean(targetAcc.intrusionWatchEnabled)),
+        });
+      } catch (err) {
+        return this.routeError(c, err);
+      }
+    });
+
+    app.post("/api/muse/audit/unlock", async (c) => {
+      const raw = await c.req.json().catch(() => null);
+      const parsed = MuseAuditUnlockBodySchema.safeParse(raw);
+      if (!parsed.success) {
+        return jsonNoStore(c, { error: "Invalid audit unlock payload" }, 400);
+      }
+      try {
+        const targetAcc = this.store.resolveAccountForRequest(parsed.data.accountId);
+        if (!targetAcc) throw new MuseAccountNotFoundError(parsed.data.accountId);
+        let tokenRotated = false;
+        if (parsed.data.rotateMcpToken) {
+          this.rotateToken();
+          tokenRotated = true;
+        }
+        const watch = this.watcher
+          ? await this.watcher.unlockAccount(targetAcc.id, {
+              rebaseline: Boolean(parsed.data.rebaseline),
+            })
+          : makeDefaultOffWatchSummary(Boolean(targetAcc.intrusionWatchEnabled));
+        return jsonNoStore(c, {
+          ok: true,
+          accountId: targetAcc.id,
+          tokenRotated,
+          tokenFingerprint: fingerprintToken(this.token),
+          watch,
+          status: this.buildStatusPayload(c, targetAcc.id),
+        });
       } catch (err) {
         return this.routeError(c, err);
       }
@@ -3016,6 +3493,9 @@ export class MuseService {
         );
         if (updated.cookieChanged) {
           this.lifecycleHooks.onInvalidateAccountSessions?.(targetAcc.id);
+        }
+        if (updated.account.intrusionWatchEnabled) {
+          this.watcher?.syncAccountWatch(targetAcc.id);
         }
         const auth = this.store.getAuthConfig(targetAcc.id);
         return jsonNoStore(c, {
@@ -3391,6 +3871,11 @@ export class MuseService {
     if (!auth?.cookie) {
       throw new Error(`Tài khoản Muse "${targetAcc.label}" chưa cấu hình cookie.`);
     }
+    if (this.watcher?.isQuarantined(targetAcc.id)) {
+      throw new Error(
+        `Tài khoản Muse "${targetAcc.label}" đang bị khóa cách ly do phát hiện hoạt động lạ. Vào Settings → Muse để kiểm tra và mở khóa.`,
+      );
+    }
 
     const rawPrompt =
       typeof input.prompt === "string" && input.prompt.trim().length > 0
@@ -3474,6 +3959,23 @@ export class MuseService {
         leaseSignal.throwIfAborted();
 
         const transport = this.ensureTransport(op.runtime);
+        if (this.watcher?.isQuarantined(targetAcc.id)) {
+          throw new Error(
+            `Tài khoản Muse "${targetAcc.label}" đang bị khóa cách ly do phát hiện hoạt động lạ. Vào Settings → Muse để kiểm tra và mở khóa.`,
+          );
+        }
+        if (targetAcc.intrusionWatchEnabled && input.externalSessionId && this.watcher) {
+          const gate = await this.watcher.verifyThreadBeforeTurn(
+            targetAcc.id,
+            input.externalSessionId,
+          );
+          if (!gate.ok) {
+            throw new Error(
+              gate.error ||
+                "Phát hiện bất thường trên thread Muse trước khi gửi lượt. Đã dừng để bảo vệ tài khoản.",
+            );
+          }
+        }
         const projectName =
           input.projectName?.trim() || path.posix.basename(scope.nodePath.replace(/\\/g, "/")) || scope.nodePath;
         const leaseToken = crypto.randomBytes(16).toString("hex");
@@ -3510,6 +4012,7 @@ export class MuseService {
         const pendingWidgets: TurnWidget[] = [];
         const seenWidgetIds = new Set<string>();
         let resolvedThreadId: string | null = input.externalSessionId ?? null;
+        let releasePendingThreadStart: (() => void) | null = null;
         let inbound: { attachments: MuseInboundAttachment[]; cleanup: () => void } = {
           attachments: [],
           cleanup: () => {},
@@ -3576,6 +4079,20 @@ export class MuseService {
             promptText,
           ].join("\n");
 
+          const turnIntent = this.watcher
+            ? this.watcher.recordTurnIntent({
+                accountId: targetAcc.id,
+                threadId: input.externalSessionId ?? null,
+                turnId: input.turnId,
+                promptText: musePrompt,
+                deviceId: auth.nodeId,
+              })
+            : null;
+          releasePendingThreadStart =
+            !input.externalSessionId && this.watcher
+              ? this.watcher.beginPendingThreadStart(targetAcc.id)
+              : null;
+
           const res = await transport.runTurn(
             {
               threadId: input.externalSessionId ?? null,
@@ -3585,8 +4102,30 @@ export class MuseService {
               signal: leaseSignal,
             },
             {
-              onThread: (tid) => {
+              onThread: (tid, vmId) => {
                 resolvedThreadId = tid;
+                this.watcher?.onTurnThreadKnown({
+                  accountId: targetAcc.id,
+                  vmId,
+                  threadId: tid,
+                  studioSessionId: input.sessionId,
+                });
+                releasePendingThreadStart?.();
+                releasePendingThreadStart = null;
+              },
+              onUserMessageAck: (ack) => {
+                if (turnIntent) {
+                  this.watcher?.onTurnUserMessageAck({
+                    intentId: turnIntent.intentId,
+                    accountId: targetAcc.id,
+                    vmId: ack.vmId,
+                    threadId: ack.threadId,
+                    messageId: ack.messageId,
+                    turnId: input.turnId,
+                    promptSha256: turnIntent.promptSha256,
+                    deviceId: auth.nodeId,
+                  });
+                }
               },
               onWidget: (raw) => {
                 if (leaseSignal.aborted || pendingWidgets.length >= MAX_WIDGETS_PER_TURN) return;
@@ -3636,7 +4175,14 @@ export class MuseService {
             },
           );
 
-          if (res.threadId) resolvedThreadId = res.threadId;
+          if (res.threadId) {
+            resolvedThreadId = res.threadId;
+            this.watcher?.onTurnThreadKnown({
+              accountId: targetAcc.id,
+              threadId: res.threadId,
+              studioSessionId: input.sessionId,
+            });
+          }
 
           const tail = redactor.finish();
           if (!leaseSignal.aborted) {
@@ -3677,6 +4223,8 @@ export class MuseService {
           await this.waitForDrain(lease);
           return { threadId: resolvedThreadId };
         } finally {
+          releasePendingThreadStart?.();
+          releasePendingThreadStart = null;
           inbound.cleanup();
           // H10: Always abort lease controller on normal completion too
           if (!lease.controller.signal.aborted) {

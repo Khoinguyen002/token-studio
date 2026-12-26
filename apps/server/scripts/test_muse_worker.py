@@ -144,3 +144,233 @@ class MultiAccountWorkerTests(unittest.TestCase):
             worker.emit = orig_emit
             ctrl.ensure_gateway = orig_gw
 
+
+class IntrusionWatcherWorkerTests(unittest.TestCase):
+    def test_io_loop_cleans_up_send_batch_on_ws_close(self):
+        import queue as queue_mod
+        import threading
+
+        g = object.__new__(worker.MultiplexedGateway)
+        g.closed = False
+        g.close_error = None
+        g._outbox = queue_mod.Queue()
+        g._streams_lock = threading.Lock()
+        g._streams = {}
+        g._stream_meta = {}
+        g._chunks = {}
+        g.last_io_at = 0.0
+        g.last_rx_at = 0.0
+
+        class ClosedWS:
+            def close(self):
+                pass
+
+        g.ws = ClosedWS()
+        done_ev = threading.Event()
+        err_box = [None]
+        g._outbox.put(("send_batch", [], done_ev, err_box))
+        g._drain_outbox = lambda: False
+
+        g._io_loop()
+        self.assertTrue(g.closed)
+        self.assertTrue(done_ev.is_set())
+        self.assertIsNotNone(err_box[0])
+
+    def test_io_loop_watch_queue_overflow_fires_callback_without_blocking(self):
+        import queue as queue_mod
+        import threading
+        import time
+
+        overflow_calls = []
+
+        class FakeNoise:
+            def decrypt(self, data):
+                return data
+
+        class TwoFrameWS:
+            def __init__(self, frame_bytes):
+                self._frames = [frame_bytes, frame_bytes]
+
+            def recv(self, timeout=0.2):
+                if self._frames:
+                    return self._frames.pop(0), 0
+                return b"", worker.CurlWsFlag.CLOSE
+
+            def close(self):
+                pass
+
+        sf = worker.gw.ServiceFrame(stream_id=7)
+        sr = worker.gw.ServiceResponse(payload=sf.SerializeToString())
+        ntf = worker.gw.NoiseTransportFrame(payload=sr.SerializeToString(), total_chunks=1)
+        raw = ntf.SerializeToString()
+
+        g = object.__new__(worker.MultiplexedGateway)
+        g.closed = False
+        g.close_error = None
+        g.noise = FakeNoise()
+        g.ws = TwoFrameWS(raw)
+        g._outbox = queue_mod.Queue()
+        g._streams_lock = threading.Lock()
+        q = queue_mod.Queue(maxsize=1)
+        g._streams = {7: q}
+        g._stream_meta = {
+            7: {"kind": "watch", "on_overflow": lambda: overflow_calls.append(1)}
+        }
+        g._chunks = {}
+        g.last_io_at = time.monotonic()
+        g.last_rx_at = time.monotonic()
+        g._drain_outbox = lambda: True
+
+        g._io_loop()
+        self.assertEqual(len(overflow_calls), 1)
+        self.assertEqual(q.qsize(), 1)
+
+    def test_handle_audit_history_hashes_text_and_redacts_raw_prompt_and_lease(self):
+        import hashlib
+        import json
+
+        emitted = []
+        ctrl = worker.WorkerController()
+        orig_emit = worker.emit
+        orig_gw = ctrl.ensure_gateway
+        raw_prompt = "[K Studio · leaseToken: deadbeefcafebabe0011223344556677]\nSecret prompt body"
+
+        class FakeConn:
+            vm_id = "vm-audit-1"
+
+            def call_json(self, method, body=None, timeout=15):
+                self.last = (method, body)
+                return {
+                    "transcript_revision": 42,
+                    "has_more": False,
+                    "chat_events": [
+                        {
+                            "seq": 10,
+                            "event_name": "message.user",
+                            "role": "user",
+                            "occurred_at_ms": 1700000000000,
+                            "payload": {
+                                "message_id": "msg-1",
+                                "content": f"  {raw_prompt}  ",
+                                "chat_context": {"device_id": "node-abc"},
+                                "metadata": {"client_device_id": "meta-xyz"},
+                            },
+                        }
+                    ],
+                }
+
+        try:
+            worker.emit = lambda obj: emitted.append(obj)
+            ctrl.ensure_gateway = lambda force_reconnect=False: (FakeConn(), {"nodeId": "node-abc"})
+            ctrl.handle_audit_history("req-h1", thread_id="t-1", limit=15)
+            self.assertEqual(len(emitted), 1)
+            out = emitted[0]
+            self.assertEqual(out["type"], "audit_history_result")
+            self.assertTrue(out["ok"])
+            self.assertEqual(out["transcriptRevision"], 42)
+            self.assertFalse(out["hasMore"])
+            ev = out["events"][0]
+            expected_sha = hashlib.sha256(raw_prompt.strip().encode("utf-8")).hexdigest()
+            self.assertEqual(ev["contentSha256"], expected_sha)
+            self.assertTrue(ev["hasKstudioHeader"])
+            self.assertEqual(ev["deviceId"], "node-abc")
+            serialized = json.dumps(out)
+            self.assertNotIn("deadbeefcafebabe0011223344556677", serialized)
+            self.assertNotIn("Secret prompt body", serialized)
+        finally:
+            worker.emit = orig_emit
+            ctrl.ensure_gateway = orig_gw
+
+    def test_watch_start_forwards_sessions_updated_and_close_gateway_notifies_disconnect(self):
+        import json
+        import queue as queue_mod
+        import threading
+        import time
+
+        emitted = []
+        closed_sids = []
+        ctrl = worker.WorkerController()
+        orig_emit = worker.emit
+        orig_gw = ctrl.ensure_gateway
+
+        class FakeConn:
+            vm_id = "vm-watch-1"
+            closed = False
+
+            def __init__(self):
+                self.q = queue_mod.Queue()
+
+            def open_request(self, method, body=None, max_queue=0, stream_kind="turn", on_overflow=None):
+                self.sub_args = (method, body, max_queue, stream_kind, callable(on_overflow))
+                return 99, self.q
+
+            def close_stream(self, sid, send_reset=True):
+                closed_sids.append(sid)
+
+            def close(self):
+                self.closed = True
+
+        fake_conn = FakeConn()
+        events_payloads = [
+            {"event": "res", "payload": {"subscribed": True, "session_id": "primary-1"}},
+            {
+                "event": "sessions.updated",
+                "payload": {"change": "session.start", "session": {"session_id": "t-new", "archived": False}},
+            },
+            {
+                "event": "sessions.updated",
+                "payload": {"change": "session.archive", "session": {"session_id": "t-new", "archived": True}},
+            },
+            {
+                "event": "sessions.updated",
+                "payload": {"change": "session.delete", "session_id": "t-new"},
+            },
+        ]
+        stream_data = "".join(f"{json.dumps(p)}\n" for p in events_payloads).encode("utf-8")
+        sf = worker.gw.ServiceFrame(stream_id=99)
+        sf.response.status = 200
+        sf.response.body = stream_data
+        fake_conn.q.put(sf)
+
+        try:
+            worker.emit = lambda obj: emitted.append(obj)
+            ctrl.ensure_gateway = lambda force_reconnect=False: (fake_conn, {"nodeId": "node-1"})
+            ctrl._gw = fake_conn
+            ctrl._conn_gen = 3
+            ctrl.handle_watch_start("req-w1")
+
+            deadline = time.time() + 2.0
+            while time.time() < deadline:
+                if len([e for e in emitted if e.get("type") == "watcher_event"]) >= 3:
+                    break
+                time.sleep(0.02)
+
+            self.assertEqual(fake_conn.sub_args[0], "chat.subscribe")
+            self.assertEqual(fake_conn.sub_args[2], 512)
+            self.assertEqual(fake_conn.sub_args[3], "watch")
+            self.assertTrue(fake_conn.sub_args[4])
+
+            ready = [e for e in emitted if e.get("type") == "watcher_ready"]
+            self.assertEqual(len(ready), 1)
+            self.assertTrue(ready[0]["ok"])
+            self.assertEqual(ready[0]["primarySessionId"], "primary-1")
+
+            w_events = [e for e in emitted if e.get("type") == "watcher_event"]
+            self.assertEqual(len(w_events), 3)
+            self.assertEqual(
+                [e["change"] for e in w_events],
+                ["session.start", "session.archive", "session.delete"],
+            )
+
+            ctrl.close_gateway()
+            self.assertIn(99, closed_sids)
+            disc = [e for e in emitted if e.get("type") == "watcher_disconnected"]
+            self.assertEqual(len(disc), 1)
+            self.assertEqual(disc[0]["connGen"], 3)
+            self.assertEqual(disc[0]["reason"], "gateway_closed")
+        finally:
+            worker.emit = orig_emit
+            ctrl.ensure_gateway = orig_gw
+
+
+

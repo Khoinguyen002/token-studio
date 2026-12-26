@@ -22,6 +22,104 @@ export const MuseQuotaSnapshotSchema = z.object({
 });
 export type MuseQuotaSnapshot = z.infer<typeof MuseQuotaSnapshotSchema>;
 
+export const MuseWatchStatusSchema = z.enum([
+  "off",
+  "initializing",
+  "watching",
+  "coverage_lost",
+  "quarantined",
+]);
+export type MuseWatchStatus = z.infer<typeof MuseWatchStatusSchema>;
+
+export const MuseAuditSeveritySchema = z.enum([
+  "critical",
+  "suspect",
+  "coverage_lost",
+]);
+export type MuseAuditSeverity = z.infer<typeof MuseAuditSeveritySchema>;
+
+export const MuseAuditAlertKindSchema = z.enum([
+  "foreign_thread",
+  "foreign_main_chat",
+  "foreign_message",
+  "thread_deleted",
+  "thread_archived",
+  "turn_deleted",
+  "coverage_lost",
+  "queue_overflow",
+]);
+export type MuseAuditAlertKind = z.infer<typeof MuseAuditAlertKindSchema>;
+
+export const MuseAuditAlertSchema = z.object({
+  id: z.string(),
+  accountId: z.string(),
+  vmId: z.string(),
+  severity: MuseAuditSeveritySchema,
+  kind: MuseAuditAlertKindSchema,
+  sessionId: z.string().nullable(),
+  messageId: z.string().nullable(),
+  details: z.record(z.string(), z.unknown()),
+  createdAt: z.number(),
+  acknowledgedAt: z.number().nullable(),
+});
+export type MuseAuditAlert = z.infer<typeof MuseAuditAlertSchema>;
+
+export const MuseAuditSummarySchema = z.object({
+  enabled: z.boolean(),
+  vmId: z.string().nullable(),
+  status: MuseWatchStatusSchema,
+  quarantined: z.boolean(),
+  quarantinedAt: z.number().nullable(),
+  quarantineReason: z.string().nullable(),
+  unackedAlertCount: z.number().int().nonnegative(),
+  unackedCriticalCount: z.number().int().nonnegative(),
+  coverageLostSince: z.number().nullable(),
+  coverageLostReason: z.string().nullable(),
+  lastLiveEventAt: z.number().nullable(),
+  lastPollAt: z.number().nullable(),
+  lastError: z.string().nullable(),
+});
+export type MuseAuditSummary = z.infer<typeof MuseAuditSummarySchema>;
+
+export const MuseAuditResponseSchema = z.object({
+  accountId: z.string(),
+  watch: MuseAuditSummarySchema,
+  alerts: z.array(MuseAuditAlertSchema),
+});
+export type MuseAuditResponse = z.infer<typeof MuseAuditResponseSchema>;
+
+export const MuseAuditCheckBodySchema = z
+  .object({
+    accountId: z.string().trim().min(1).max(64).optional(),
+  })
+  .strict();
+export type MuseAuditCheckBody = z.infer<typeof MuseAuditCheckBodySchema>;
+
+export const MuseAuditAckBodySchema = z.union([
+  z
+    .object({
+      accountId: z.string().trim().min(1).max(64),
+      all: z.literal(true),
+    })
+    .strict(),
+  z
+    .object({
+      accountId: z.string().trim().min(1).max(64),
+      alertIds: z.array(z.string().trim().min(1).max(128)).min(1).max(200),
+    })
+    .strict(),
+]);
+export type MuseAuditAckBody = z.infer<typeof MuseAuditAckBodySchema>;
+
+export const MuseAuditUnlockBodySchema = z
+  .object({
+    accountId: z.string().trim().min(1).max(64),
+    rotateMcpToken: z.boolean().optional(),
+    rebaseline: z.boolean().optional(),
+  })
+  .strict();
+export type MuseAuditUnlockBody = z.infer<typeof MuseAuditUnlockBodySchema>;
+
 export const MuseAccountSummarySchema = z.object({
   id: z.string(),
   label: z.string(),
@@ -35,6 +133,8 @@ export const MuseAccountSummarySchema = z.object({
   vmIdPrefix: z.string().nullable(),
   quota: MuseQuotaSnapshotSchema.nullable(),
   quotaError: z.string().nullable(),
+  intrusionWatchEnabled: z.boolean(),
+  watch: MuseAuditSummarySchema,
   createdAt: z.number(),
   updatedAt: z.number(),
 });
@@ -93,6 +193,7 @@ export const CreateMuseAccountBodySchema = z
     cookie: z.string().trim().min(1).max(32_768).refine(noCrLf, NO_CRLF_MSG),
     proxyUrl: z.string().trim().max(2_048).refine(noCrLf, NO_CRLF_MSG).optional(),
     makeDefault: z.boolean().optional(),
+    intrusionWatchEnabled: z.boolean().optional(),
   })
   .strict();
 export type CreateMuseAccountBody = z.infer<typeof CreateMuseAccountBodySchema>;
@@ -102,6 +203,7 @@ export const UpdateMuseAccountBodySchema = z
     label: z.string().trim().max(80).refine(noCrLf, NO_CRLF_MSG).nullable().optional(),
     cookie: z.string().trim().min(1).max(32_768).refine(noCrLf, NO_CRLF_MSG).optional(),
     proxyUrl: z.string().trim().max(2_048).refine(noCrLf, NO_CRLF_MSG).optional(),
+    intrusionWatchEnabled: z.boolean().optional(),
   })
   .strict();
 export type UpdateMuseAccountBody = z.infer<typeof UpdateMuseAccountBodySchema>;

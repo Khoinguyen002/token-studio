@@ -3,7 +3,95 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-const CURRENT_SCHEMA_VERSION = 23;
+const CURRENT_SCHEMA_VERSION = 24;
+
+function ensureMuseAuditTables(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS muse_audit_state (
+      account_id TEXT NOT NULL,
+      vm_id TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'off',
+      primary_session_id TEXT,
+      baseline_captured_at INTEGER,
+      quarantined_at INTEGER,
+      quarantine_reason TEXT,
+      quarantine_alert_id TEXT,
+      last_live_event_at INTEGER,
+      last_poll_at INTEGER,
+      coverage_lost_since INTEGER,
+      coverage_lost_reason TEXT,
+      last_error TEXT,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (account_id, vm_id)
+    );
+    CREATE TABLE IF NOT EXISTS muse_audit_threads (
+      account_id TEXT NOT NULL,
+      vm_id TEXT NOT NULL,
+      session_id TEXT NOT NULL,
+      origin TEXT NOT NULL,
+      is_primary INTEGER NOT NULL DEFAULT 0,
+      archived INTEGER NOT NULL DEFAULT 0,
+      created_at_ms INTEGER,
+      last_updated_at_ms INTEGER,
+      last_transcript_revision INTEGER,
+      last_max_seq INTEGER,
+      last_checked_at INTEGER,
+      deleted_at INTEGER,
+      studio_session_id TEXT,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (account_id, vm_id, session_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_muse_audit_threads_checked
+      ON muse_audit_threads(account_id, vm_id, deleted_at, last_checked_at);
+    CREATE TABLE IF NOT EXISTS muse_audit_messages (
+      account_id TEXT NOT NULL,
+      vm_id TEXT NOT NULL,
+      session_id TEXT NOT NULL,
+      message_id TEXT NOT NULL,
+      origin TEXT NOT NULL,
+      role TEXT NOT NULL,
+      seq INTEGER,
+      device_id TEXT,
+      prompt_sha256 TEXT,
+      occurred_at_ms INTEGER,
+      created_at INTEGER NOT NULL,
+      deleted_detected_at INTEGER,
+      PRIMARY KEY (account_id, vm_id, session_id, message_id)
+    );
+    CREATE TABLE IF NOT EXISTS muse_audit_outbound_intents (
+      intent_id TEXT PRIMARY KEY,
+      account_id TEXT NOT NULL,
+      vm_id TEXT,
+      session_id TEXT,
+      turn_id TEXT NOT NULL,
+      prompt_sha256 TEXT NOT NULL,
+      device_id TEXT,
+      sent_at INTEGER NOT NULL,
+      resolved_message_id TEXT,
+      status TEXT NOT NULL DEFAULT 'pending',
+      updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_muse_audit_intents_pending
+      ON muse_audit_outbound_intents(account_id, status, sent_at);
+    CREATE TABLE IF NOT EXISTS muse_audit_alerts (
+      id TEXT PRIMARY KEY,
+      account_id TEXT NOT NULL,
+      vm_id TEXT NOT NULL,
+      severity TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      session_id TEXT,
+      message_id TEXT,
+      details_json TEXT NOT NULL DEFAULT '{}',
+      created_at INTEGER NOT NULL,
+      acknowledged_at INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_muse_audit_alerts_acc
+      ON muse_audit_alerts(account_id, vm_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_muse_audit_alerts_unacked
+      ON muse_audit_alerts(account_id, acknowledged_at);
+  `);
+}
 
 function ensureSessionTodosTable(db: DatabaseSync): void {
   db.exec(`
@@ -774,6 +862,10 @@ export function openStudioDatabase(dbPath: string): DatabaseSync {
         ensureSessionTodosTable(db);
       }
 
+      if (currentVersion < 24) {
+        ensureMuseAuditTables(db);
+      }
+
       db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
     });
   }
@@ -803,6 +895,7 @@ export function openStudioDatabase(dbPath: string): DatabaseSync {
   ensureSubagentColumns(db);
   ensureTurnsFtsTable(db);
   ensureSessionTodosTable(db);
+  ensureMuseAuditTables(db);
   repairLocalProjectScratchWorkDirs(db);
 
   const projCols = db.prepare("PRAGMA table_info(projects)").all() as Array<{ name?: string }>;

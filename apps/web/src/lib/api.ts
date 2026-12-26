@@ -37,6 +37,11 @@ import type {
   McpScope,
   McpToolSummary,
   MuseAccountSummary,
+  MuseAuditAckBody,
+  MuseAuditAlert,
+  MuseAuditResponse,
+  MuseAuditSummary,
+  MuseAuditUnlockBody,
   MuseLeaseSummary,
   MuseQuotaSnapshot,
   MuseStatus,
@@ -310,6 +315,11 @@ export interface EgressProxyProbeResponse {
 
 export type {
   MuseAccountSummary,
+  MuseAuditAckBody,
+  MuseAuditAlert,
+  MuseAuditResponse,
+  MuseAuditSummary,
+  MuseAuditUnlockBody,
   MuseLeaseSummary,
   MuseQuotaSnapshot,
   MuseStatus,
@@ -378,6 +388,7 @@ export const api = {
     cookie: string;
     proxyUrl?: string;
     makeDefault?: boolean;
+    intrusionWatchEnabled?: boolean;
   }) =>
     requestJson<{ ok: boolean; account: MuseAccountSummary | null; status: MuseStatus }>(
       "/api/muse/accounts",
@@ -385,7 +396,12 @@ export const api = {
     ),
   museUpdateAccount: (
     accountId: string,
-    body: { label?: string | null; cookie?: string; proxyUrl?: string },
+    body: {
+      label?: string | null;
+      cookie?: string;
+      proxyUrl?: string;
+      intrusionWatchEnabled?: boolean;
+    },
   ) =>
     requestJson<{ ok: boolean; account: MuseAccountSummary | null; status: MuseStatus }>(
       "/api/muse/accounts/" + encodeURIComponent(accountId),
@@ -432,6 +448,34 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  museAudit: (accountId?: string, limit?: number) => {
+    const qs = new URLSearchParams();
+    if (accountId) qs.set("accountId", accountId);
+    if (typeof limit === "number" && Number.isFinite(limit)) qs.set("limit", String(limit));
+    const query = qs.toString();
+    return requestJson<MuseAuditResponse>(query ? `/api/muse/audit?${query}` : "/api/muse/audit");
+  },
+  museAuditCheck: (accountId?: string) =>
+    requestJson<{ ok: boolean; results: Array<{ accountId: string; watch: MuseAuditSummary }> }>(
+      "/api/muse/audit/check",
+      {
+        method: "POST",
+        body: JSON.stringify(accountId ? { accountId } : {}),
+      },
+    ),
+  museAuditAck: (body: MuseAuditAckBody) =>
+    requestJson<{ ok: boolean; accountId: string; ackedCount: number; watch: MuseAuditSummary }>(
+      "/api/muse/audit/ack",
+      { method: "POST", body: JSON.stringify(body) },
+    ),
+  museAuditUnlock: (body: MuseAuditUnlockBody) =>
+    requestJson<{
+      ok: boolean;
+      accountId: string;
+      tokenRotated: boolean;
+      watch: MuseAuditSummary;
+      status: MuseStatus;
+    }>("/api/muse/audit/unlock", { method: "POST", body: JSON.stringify(body) }),
   // Meta & Settings
   health: () => requestJson<HealthResponse>("/api/health"),
   adapters: () => requestJson<{ adapters: AdapterStatus[] }>("/api/adapters"),
