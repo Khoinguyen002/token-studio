@@ -137,6 +137,7 @@ interface DomUserItem {
   textLen?: number;
   textTail?: string;
   textHash?: string;
+  deliveryError?: string;
   domIndex?: number;
 }
 
@@ -205,9 +206,17 @@ function hashNormalizedPrompt(norm: string): string {
   return (h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0");
 }
 
+function formatDeliveryErrorMessage(raw: string): string {
+  if (/delivery not confirmed/i.test(raw)) {
+    return 'Muse không xác nhận gửi tin nhắn ("Delivery not confirmed" — kết nối Noise/proxy tạm gián đoạn). Hãy kiểm tra thread trên Muse trước khi gửi lại để tránh gửi trùng.';
+  }
+  return "Muse báo lỗi không xác nhận gửi tin nhắn (kết nối Noise/proxy tạm gián đoạn). Hãy kiểm tra thread trên Muse trước khi gửi lại.";
+}
+
 /**
  * C1 / R2-C1: Strict admission matcher — NEVER accepts empty expected prompts,
- * 40-char prefix collisions, busy optimistic bubbles, or middle-tampered long prompts.
+ * 40-char prefix collisions, busy optimistic bubbles, delivery-error bubbles,
+ * or middle-tampered long prompts.
  */
 function matchesConfirmedPrompt(
   u: DomUserItem,
@@ -215,6 +224,7 @@ function matchesConfirmedPrompt(
   expectedPromptHash?: string,
 ): boolean {
   if (u.busy) return false;
+  if (u.deliveryError) return false;
   if (expectedPromptFullNorm.length === 0) return false;
   if (typeof u.textPreview !== "string") return false;
   const norm = u.textPreview.replace(/\s+/g, " ").trim();
@@ -292,6 +302,10 @@ function parseAndValidateDomSnapshot(
       typeof u.textHash === "string" && /^[0-9a-f]{16}$/i.test(u.textHash)
         ? u.textHash.toLowerCase()
         : undefined;
+    const deliveryError =
+      typeof u.deliveryError === "string"
+        ? u.deliveryError.replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 120)
+        : "";
     userItems.push({
       id: u.id,
       busy: Boolean(u.busy),
@@ -303,6 +317,7 @@ function parseAndValidateDomSnapshot(
         ? { textTail: u.textTail.slice(0, MAX_USER_TAIL_LEN) }
         : {}),
       ...(textHash !== undefined ? { textHash } : {}),
+      ...(deliveryError ? { deliveryError } : {}),
       ...(domIndex !== undefined ? { domIndex } : {}),
     });
   }
@@ -873,11 +888,29 @@ function buildBridgeInstallScript(bindingName: string, bridgeToken: string): str
       return (h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0");
     };
 
+    const extractUserDeliveryError = (el) => {
+      try {
+        const alertEl = el.querySelector('[role="alert"][data-pel-impression="error_content_impression"], [role="alert"]');
+        if (!alertEl) return null;
+        const txt = String(alertEl.textContent || "").replace(/\\s+/g, " ").trim().slice(0, 120);
+        const isErrImpression = alertEl.getAttribute("data-pel-impression") === "error_content_impression";
+        if (
+          isErrImpression ||
+          /delivery not confirmed|failed to send|could not send|message not sent|network error|không gửi được/i.test(txt)
+        ) {
+          return txt || "Delivery not confirmed";
+        }
+        return null;
+      } catch {
+        return null;
+      }
+    };
+
     const extractUserPreview = (el) => {
       try {
         const clone = el.cloneNode(true);
         if (clone && typeof clone.querySelectorAll === "function") {
-          clone.querySelectorAll("[data-copy-exclude]").forEach((n) => n.remove());
+          clone.querySelectorAll('[data-copy-exclude], [role="alert"]').forEach((n) => n.remove());
         }
         const norm = (clone?.textContent || el.textContent || "")
           .replace(/^\\s*you:\\s*/i, "")
@@ -915,7 +948,14 @@ function buildBridgeInstallScript(bindingName: string, bridgeToken: string): str
         const id = el.getAttribute("data-message-id") || ("idx-" + i);
         if (role === "user") {
           const pv = extractUserPreview(el);
-          userItems.push({ id, busy: isAriaBusy(el), ...pv, domIndex: i });
+          const deliveryError = extractUserDeliveryError(el);
+          userItems.push({
+            id,
+            busy: isAriaBusy(el),
+            ...pv,
+            ...(deliveryError ? { deliveryError } : {}),
+            domIndex: i,
+          });
         } else if (role === "assistant") {
           const bgTaskState = classifyBackgroundTask(el, "assistant");
           assistantItems.push({
@@ -2201,6 +2241,26 @@ export class ChromeCdpMuseTransport implements MuseTransport {
     if (isDraftSettled(check)) {
       return;
     }
+    if ((check.path === "/thread/new" || check.routeKey === "draft") && (check.msgCount ?? 0) > 0 && !check.hasStop) {
+      await client.send("Page.navigate", { url: `${MUSE_ORIGIN}/thread/new` });
+      const reloaded = await this.waitFor(
+        async () => {
+          const st = await this.readAuthAndRoute(client);
+          if (!isAllowedMuseUrl(st.url) || isAuthCheckpointUrl(st.url) || st.hasLogin) {
+            throw new MuseChromeCheckpointError();
+          }
+          return isDraftSettled(st);
+        },
+        DEFAULT_NAV_TIMEOUT_MS,
+        signal,
+      );
+      if (!reloaded) {
+        throw new Error("Không làm mới được side-thread (/thread/new) trên Chrome GUI.");
+      }
+      await new Promise((r) => setTimeout(r, 350));
+      signal.throwIfAborted();
+      return;
+    }
     if (!check.hasComposeBtn) {
       await client.evaluate(`(() => {
         if (!/^https:\\/\\/(www\\.)?muse\\.ai(\\/|$)/i.test(location.href)) return false;
@@ -3245,6 +3305,11 @@ export class ChromeCdpMuseTransport implements MuseTransport {
         if (fresh) {
           const freshUsers = fresh.userItems.filter((u) => !preExistingIds.has(u.id));
           const freshAssistants = fresh.assistantItems.filter((a) => !preExistingIds.has(a.id));
+          const failedUser = freshUsers.find((u) => Boolean(u.deliveryError));
+          if (failedUser && !fresh.hasStop && !freshAssistants.some(isActiveNewAssistant)) {
+            finishErr(new Error(formatDeliveryErrorMessage(failedUser.deliveryError!)));
+            return;
+          }
           const hasConfirmedNow = freshUsers.some((u) =>
             matchesConfirmedPrompt(u, expectedPromptFullNorm, expectedPromptHash),
           );
@@ -3280,6 +3345,11 @@ export class ChromeCdpMuseTransport implements MuseTransport {
         const afterAssistants = afterSnap
           ? afterSnap.assistantItems.filter((a) => !preExistingIds.has(a.id))
           : [];
+        const afterFailedUser = afterUsers.find((u) => Boolean(u.deliveryError));
+        if (afterFailedUser && !afterSnap?.hasStop && !afterAssistants.some(isActiveNewAssistant)) {
+          finishErr(new Error(formatDeliveryErrorMessage(afterFailedUser.deliveryError!)));
+          return;
+        }
         const afterConfirmed = afterUsers.some((u) =>
           matchesConfirmedPrompt(u, expectedPromptFullNorm, expectedPromptHash),
         );
@@ -3430,6 +3500,25 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       }
 
       const newUsers = userItems.filter((u) => !preExistingIds.has(u.id));
+      if (newUsers.length > 0 && sendInitiated && !done && dispatchState !== "acked") {
+        const failedSelf = newUsers.find(
+          (u) =>
+            Boolean(u.deliveryError) &&
+            (u.id === sentUserMsgId ||
+              matchesExpectedPrompt(u.textPreview, expectedPromptNorm) ||
+              newUsers.length === 1),
+        );
+        if (
+          failedSelf &&
+          !snap.hasStop &&
+          !assistantItems.some((a) => !preExistingIds.has(a.id) && isActiveNewAssistant(a))
+        ) {
+          dispatchState = "delivery_unknown";
+          watchdogTriggered = true;
+          finishErr(new Error(formatDeliveryErrorMessage(failedSelf.deliveryError!)));
+          return;
+        }
+      }
       if (newUsers.length > 0) {
         if (!sentUserMsgId) {
           // R2-C1: Only set confirmedUserAck when BOTH strict full-content match AND resolvedThreadId exist in the SAME snapshot

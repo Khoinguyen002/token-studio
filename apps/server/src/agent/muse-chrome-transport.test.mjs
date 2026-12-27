@@ -5626,3 +5626,247 @@ test("P0-7: Post-dispatch ACK watchdog clears unsent draft, recovers late ACK (H
   assert.equal(rFlicker.clearDraftCalled, true);
 });
 
+test("Delivery not confirmed alert: bridge extraction excludes alert from prompt, never confirms ACK on existing/new thread, fails fast & fast-reloads stale /thread/new", async () => {
+  // Case A: Execute real bridge install script in vm with a user bubble containing [role="alert"]
+  let bridgeScript = "";
+  const capSrv = await createFakeCdpServer({
+    getUrl: () => "https://muse.ai/thread/new",
+    onCommand: (method, params) => {
+      if (method === "Runtime.evaluate") {
+        const expr = params.expression || "";
+        if (expr.includes("__kstudio_muse_bridge_cleanup") && !expr.includes("if (typeof window.__kstudio_muse_bridge_cleanup === 'function')")) {
+          bridgeScript = expr;
+          return { result: { value: null } };
+        }
+        if (expr.includes("shellReady") && expr.includes("hasComposeBtn")) {
+          return { result: { value: { url: "https://muse.ai/thread/new", path: "/thread/new", hasLogin: false, shellReady: true, hasTextarea: true, hasComposeBtn: false, routeKey: "draft", msgCount: 0, hasStop: false } } };
+        }
+      }
+      return { result: { value: true } };
+    },
+  });
+  const capTransport = new ChromeCdpMuseTransport({ cdpUrl: capSrv.cdpUrl, accountId: "acc-dnc-vm", postDispatchAckTimeoutMs: 500 });
+  try {
+    await capTransport.runTurn({ threadId: null, prompt: "hi", signal: AbortSignal.timeout(400) }, {}).catch(() => {});
+  } finally {
+    await capTransport.close();
+    await capSrv.close();
+  }
+  assert.ok(bridgeScript.includes("extractUserDeliveryError"));
+
+  const mkEl = (tag, attrs = {}, children = [], textVal = "") => {
+    const node = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      attrs,
+      childNodes: children,
+      children: children.filter((c) => c.nodeType === 1),
+      parentElement: null,
+      hasAttribute: (k) => k in attrs,
+      getAttribute: (k) => attrs[k] ?? null,
+      get textContent() {
+        return textVal || this.childNodes.map((c) => c.textContent ?? c.nodeValue ?? "").join("");
+      },
+      remove() {
+        if (!this.parentElement) return;
+        this.parentElement.childNodes = this.parentElement.childNodes.filter((ch) => ch !== this);
+        this.parentElement.children = this.parentElement.childNodes.filter((ch) => ch.nodeType === 1);
+      },
+      cloneNode() {
+        return mkEl(
+          tag,
+          { ...attrs },
+          this.childNodes.map((c) => (c.nodeType === 3 ? { nodeType: 3, nodeValue: c.nodeValue } : c.cloneNode())),
+          textVal,
+        );
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const match = (n) => {
+          if (sel.includes("[role=\"alert\"]") && n.getAttribute?.("role") === "alert") return true;
+          if (sel.includes("[data-copy-exclude]") && n.hasAttribute?.("data-copy-exclude")) return true;
+          return false;
+        };
+        const walk = (n) => {
+          for (const c of n.children || []) {
+            if (match(c)) out.push(c);
+            walk(c);
+          }
+        };
+        walk(this);
+        return out;
+      },
+      querySelector(sel) {
+        if (sel.includes('role="alert"')) {
+          return this.querySelectorAll('[role="alert"]')[0] ?? null;
+        }
+        return null;
+      },
+    };
+    for (const c of node.children) c.parentElement = node;
+    return node;
+  };
+  const promptText = mkEl("span", {}, [], "xin chào dnc");
+  const alertEl = mkEl("div", { role: "alert", "data-pel-impression": "error_content_impression" }, [], "Delivery not confirmed");
+  const userEl = mkEl("div", { "data-message-item": "true", "data-message-id": "u-dnc-1", "data-message-role": "user" }, [promptText, alertEl]);
+  const win = { __kstudio_dom_event: () => {} };
+  const doc = {
+    body: mkEl("body", {}, [userEl]),
+    querySelectorAll: (sel) => (sel.includes("data-message-item") ? [userEl] : []),
+    querySelector: () => null,
+  };
+  const snap = vm.runInNewContext(bridgeScript, {
+    window: win,
+    document: doc,
+    location: { href: "https://muse.ai/thread/new", origin: "https://muse.ai", pathname: "/thread/new" },
+    MutationObserver: class { observe() {} disconnect() {} },
+    setTimeout,
+    clearTimeout,
+    URL,
+  });
+  assert.equal(snap.userItems.length, 1);
+  assert.equal(snap.userItems[0].deliveryError, "Delivery not confirmed");
+  assert.equal(snap.userItems[0].textPreview, "xin chào dnc");
+  assert.equal(snap.userItems[0].textLen, "xin chào dnc".length);
+
+  // Helper for Cases B, C, D
+  const runDncTurn = async ({ threadId, startPath = "/thread/new", initialMsgCount = 0 }) => {
+    const tid = threadId ?? "88888888-7777-4666-8555-444444444444";
+    let curPath = threadId ? `/thread/${tid}` : startPath;
+    let curUrl = `https://muse.ai${curPath}`;
+    let curMsgCount = initialMsgCount;
+    let bridgeToken = "";
+    let lastEmit = null;
+    let sent = false;
+    let pageNavCalls = [];
+    let composeClicks = 0;
+    const acks = [];
+    const makeSnap = (over = {}) => ({
+      bridgeToken,
+      url: curUrl,
+      path: curPath,
+      threadId: curPath.startsWith("/thread/") && curPath !== "/thread/new" ? tid : null,
+      routeKey: curPath === "/thread/new" ? "draft" : "thread",
+      slotState: "closed",
+      hasStop: false,
+      hasLogin: false,
+      connStatus: "",
+      unreadCount: 0,
+      userItems: [],
+      assistantItems: [],
+      sidebarRows: [],
+      switcherUnread: false,
+      ...over,
+    });
+    const srv = await createFakeCdpServer({
+      getUrl: () => curUrl,
+      onCommand: (method, params, { emit }) => {
+        lastEmit = emit;
+        if (method === "Page.navigate") {
+          pageNavCalls.push(params.url);
+          if (params.url.endsWith("/thread/new")) {
+            curPath = "/thread/new";
+            curUrl = "https://muse.ai/thread/new";
+            curMsgCount = 0;
+          }
+          return {};
+        }
+        if (method === "Runtime.evaluate") {
+          const expr = params.expression || "";
+          if (expr.includes("shellReady") && expr.includes("hasComposeBtn")) {
+            return {
+              result: {
+                value: {
+                  url: curUrl,
+                  path: curPath,
+                  hasLogin: false,
+                  shellReady: true,
+                  hasTextarea: true,
+                  hasComposeBtn: true,
+                  routeKey: curPath === "/thread/new" ? "draft" : "thread",
+                  msgCount: curMsgCount,
+                  hasStop: false,
+                },
+              },
+            };
+          }
+          if (expr.includes("hatch-chat-compose") && expr.includes(".click()")) {
+            composeClicks += 1;
+            return { result: { value: true } };
+          }
+          if (expr.includes("__kstudio_muse_bridge_cleanup") && !expr.includes("if (typeof window.__kstudio_muse_bridge_cleanup === 'function')")) {
+            const tm = expr.match(/"bridgeToken":"([a-f0-9]+)"/);
+            if (tm) bridgeToken = tm[1];
+            return { result: { value: makeSnap() } };
+          }
+          if (expr.includes("HTMLTextAreaElement.prototype")) return { result: { value: { ok: true, msgCount: 0 } } };
+          if (expr.includes("__kstudio_wait_send_ready")) return { result: { value: true } };
+          if (expr.includes("__kstudio_check_send_accepted")) {
+            if (sent) return { result: { value: { status: "accepted" } } };
+            return {
+              result: {
+                value: { status: "pending", taMissing: false, msgCount: 0, msgCountIncreased: false, slotOpen: true, sendEnabled: true, draftMatches: true, hasRect: true, x: 100, y: 100 },
+              },
+            };
+          }
+          if (expr.includes("chat_send_message") && expr.includes(".click()")) {
+            sent = true;
+            setTimeout(() => {
+              lastEmit?.("Runtime.bindingCalled", {
+                name: "__kstudio_dom_event",
+                payload: JSON.stringify(
+                  makeSnap({
+                    slotState: "closed",
+                    hasStop: false,
+                    userItems: [{ id: "u-err-1", busy: false, textPreview: "xin chào dnc", textLen: 12, deliveryError: "Delivery not confirmed" }],
+                  }),
+                ),
+              });
+            }, 40);
+            return { result: { value: true } };
+          }
+          if (expr.includes("__kstudio_muse_snapshot")) return { result: { value: makeSnap() } };
+          return { result: { value: { url: curUrl, title: "Chat — Muse" } } };
+        }
+        return {};
+      },
+    });
+    const t = new ChromeCdpMuseTransport({ cdpUrl: srv.cdpUrl, accountId: "acc-dnc", postDispatchAckTimeoutMs: 5000 });
+    const startedAt = Date.now();
+    try {
+      const err = await t
+        .runTurn(
+          { threadId, prompt: "xin chào dnc", signal: AbortSignal.timeout(4000) },
+          { onUserMessageAck: (a) => acks.push(a) },
+        )
+        .then(() => null, (e) => e);
+      return { err, elapsedMs: Date.now() - startedAt, acks, pageNavCalls, composeClicks };
+    } finally {
+      await t.close();
+      await srv.close();
+    }
+  };
+
+  // Case B: Existing /thread/<uuid> never emits confirmed ACK and fails fast (< 1500ms vs 5000ms watchdog)
+  const rExisting = await runDncTurn({ threadId: "88888888-7777-4666-8555-444444444444" });
+  assert.ok(rExisting.err);
+  assert.match(String(rExisting.err), /Delivery not confirmed/i);
+  assert.ok(rExisting.elapsedMs < 1500, `expected fail-fast, took ${rExisting.elapsedMs}ms`);
+  assert.equal(rExisting.acks.some((a) => a.confirmed === true), false);
+
+  // Case C: New /thread/new fails fast cleanly
+  const rNew = await runDncTurn({ threadId: null, startPath: "/thread/new", initialMsgCount: 0 });
+  assert.ok(rNew.err);
+  assert.match(String(rNew.err), /Delivery not confirmed/i);
+  assert.ok(rNew.elapsedMs < 1500, `expected fail-fast, took ${rNew.elapsedMs}ms`);
+  assert.equal(rNew.acks.length, 0);
+
+  // Case D: Stale /thread/new with msgCount=1 fast-reloads via Page.navigate without compose-button wait
+  const rStale = await runDncTurn({ threadId: null, startPath: "/thread/new", initialMsgCount: 1 });
+  assert.ok(rStale.err);
+  assert.match(String(rStale.err), /Delivery not confirmed/i);
+  assert.ok(rStale.pageNavCalls.some((u) => u.endsWith("/thread/new")));
+  assert.equal(rStale.composeClicks, 0);
+  assert.ok(rStale.elapsedMs < 1800, `expected fast reload + fail-fast, took ${rStale.elapsedMs}ms`);
+});
+
