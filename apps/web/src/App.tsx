@@ -1609,16 +1609,27 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
             a.id === accountId
               ? {
                   ...a,
-                  intrusionWatchEnabled: watch.enabled,
+                  intrusionWatchEnabled:
+                    a.transport === "chrome-cdp" ? a.intrusionWatchEnabled : watch.enabled,
                   watch,
                 }
               : a,
           ),
         };
       });
+      window.dispatchEvent(
+        new CustomEvent("studio:muse-watch-event", {
+          detail: { type: "watch_status", accountId, watch },
+        }),
+      );
     },
     onAuditAlert: ({ accountId, accountLabel, alert, quarantined }) => {
       refreshMuseStatus();
+      window.dispatchEvent(
+        new CustomEvent("studio:muse-watch-event", {
+          detail: { type: "audit_alert", accountId, alert, quarantined },
+        }),
+      );
       const label = accountLabel || accountId;
       const kindMap: Record<MuseAuditAlert["kind"], string> = {
         foreign_thread: "phát hiện thread lạ",

@@ -18,6 +18,7 @@ import {
 
 const MUSE_ORIGIN = "https://muse.ai";
 const DOM_BINDING_NAME = "__kstudio_dom_event";
+const IDLE_BINDING_NAME = "__kstudio_idle_dom_event";
 const MAX_MEDIA_BYTES = 25 * 1024 * 1024;
 const MAX_MEDIA_PER_TURN = 8;
 const MAX_MEDIA_CONCURRENCY = 2;
@@ -28,12 +29,23 @@ const DEFAULT_MCP_COOLDOWN_MS = 2_000;
 const DEFAULT_BG_TASK_COOLDOWN_MS = 5_000;
 const DEFAULT_BG_TASK_MAX_WAIT_MS = 180_000;
 const DEFAULT_PROMOTION_GRACE_MS = 4_000;
+const DEFAULT_POST_DISPATCH_ACK_TIMEOUT_MS = 15_000;
 const DEFAULT_NAV_TIMEOUT_MS = 15_000;
 const DEFAULT_COMPOSE_TIMEOUT_MS = 8_000;
 const DEFAULT_SEND_TIMEOUT_MS = 4_000;
 const DEFAULT_STOP_WAIT_MS = 4_000;
 const HEARTBEAT_MS = 500;
 const BRIDGE_THROTTLE_MS = 30;
+const IDLE_WATCH_THROTTLE_MS = 500;
+const IDLE_HEALTH_CHECK_MS = 5_000;
+const IDLE_RECONNECT_BACKOFF_MS = [10_000, 30_000, 60_000];
+const MAX_SIDEBAR_ROWS = 30;
+const MAX_SEEN_EVENT_KEYS = 256;
+const MAX_USER_PREVIEW_LEN = 4096;
+const MAX_USER_TAIL_LEN = 200;
+const MAX_IDLE_HEALTH_FAILURES = 2;
+const WATCH_HEARTBEAT_EMIT_INTERVAL_MS = 30_000;
+const PENDING_NEW_THREAD_GRACE_MS = 20_000;
 const UUID_THREAD_RE =
   /^\/thread\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\/|$)/i;
 const GENERIC_THREAD_RE = /^\/thread\/([^/?#]+)/i;
@@ -76,9 +88,25 @@ export class MuseChromeCheckpointError extends Error {
 }
 
 export interface MuseChromeForeignActivityEvent {
-  kind: "foreign_message" | "unread_indicator";
+  kind:
+    | "foreign_message"
+    | "foreign_thread"
+    | "foreign_main_chat"
+    | "thread_deleted"
+    | "unread_indicator";
+  severity?: "critical" | "suspect";
   threadId?: string | null;
   messageId?: string | null;
+  reason?: string;
+  details?: Record<string, unknown>;
+}
+
+export interface SidebarRowSummary {
+  idx: number;
+  isMain: boolean;
+  isCurrent: boolean;
+  hasUnread: boolean;
+  sig: string;
 }
 
 export interface ChromeCdpMuseTransportOptions {
@@ -86,11 +114,19 @@ export interface ChromeCdpMuseTransportOptions {
   accountId: string;
   stageDir?: string;
   onForeignActivity?: (info: MuseChromeForeignActivityEvent) => void;
+  onWatchStatus?: (ev: {
+    status: "initializing" | "watching" | "coverage_lost" | "off";
+    reason?: string | null;
+    lastEventAt?: number;
+  }) => void;
   settleQuietMs?: number;
   mcpPostToolCooldownMs?: number;
   bgTaskPostCooldownMs?: number;
   bgTaskMaxWaitMs?: number;
   promotionGraceMs?: number;
+  postDispatchAckTimeoutMs?: number;
+  idleReconnectBackoffMs?: number[];
+  idleHealthCheckMs?: number;
   clientFactory?: (cdpUrl: string) => CdpClient;
 }
 
@@ -98,6 +134,9 @@ interface DomUserItem {
   id: string;
   busy: boolean;
   textPreview?: string;
+  textLen?: number;
+  textTail?: string;
+  textHash?: string;
   domIndex?: number;
 }
 
@@ -124,6 +163,8 @@ export interface MuseDomSnapshot {
   hasLogin: boolean;
   connStatus: string;
   unreadCount: number;
+  sidebarRows?: SidebarRowSummary[];
+  switcherUnread?: boolean;
   userItems: DomUserItem[];
   assistantItems: DomAssistantItem[];
 }
@@ -146,6 +187,67 @@ function matchesExpectedPrompt(
     return norm.startsWith(pfxExpected) || expectedPromptNorm.startsWith(pfxNorm);
   }
   return false;
+}
+
+/**
+ * Deterministic 64-bit (16-hex) dual-32bit hash (FNV-1a + DJB2) matching the
+ * identical helper injected inside the Chrome DOM bridge script.
+ */
+function hashNormalizedPrompt(norm: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 5381;
+  for (let i = 0; i < norm.length; i++) {
+    const c = norm.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 = Math.imul(h2, 33) ^ c;
+  }
+  return (h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0");
+}
+
+/**
+ * C1 / R2-C1: Strict admission matcher — NEVER accepts empty expected prompts,
+ * 40-char prefix collisions, busy optimistic bubbles, or middle-tampered long prompts.
+ */
+function matchesConfirmedPrompt(
+  u: DomUserItem,
+  expectedPromptFullNorm: string,
+  expectedPromptHash?: string,
+): boolean {
+  if (u.busy) return false;
+  if (expectedPromptFullNorm.length === 0) return false;
+  if (typeof u.textPreview !== "string") return false;
+  const norm = u.textPreview.replace(/\s+/g, " ").trim();
+  if (norm.length === 0) return false;
+  const expectedHash = expectedPromptHash ?? hashNormalizedPrompt(expectedPromptFullNorm);
+  if (expectedPromptFullNorm.length <= MAX_USER_PREVIEW_LEN) {
+    if (norm !== expectedPromptFullNorm) return false;
+    if (typeof u.textHash === "string" && u.textHash.toLowerCase() !== expectedHash) {
+      return false;
+    }
+    return true;
+  }
+  const expectedHead = expectedPromptFullNorm.slice(0, MAX_USER_PREVIEW_LEN).trimEnd();
+  const expectedTail = expectedPromptFullNorm.slice(-MAX_USER_TAIL_LEN).trimStart();
+  return (
+    norm.trimEnd() === expectedHead &&
+    u.textLen === expectedPromptFullNorm.length &&
+    typeof u.textTail === "string" &&
+    u.textTail.replace(/\s+/g, " ").trim().trimStart() === expectedTail &&
+    typeof u.textHash === "string" &&
+    u.textHash.toLowerCase() === expectedHash
+  );
+}
+
+function sanitizeIdleWatchReason(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? "");
+  if (/chưa có tab muse/i.test(raw)) return "Chưa có tab Muse nào đang mở trên Chrome GUI.";
+  if (/checkpoint|đăng nhập/i.test(raw)) return "Chrome GUI yêu cầu đăng nhập/checkpoint Muse.";
+  if (/dom observer bị mất/i.test(raw)) return "Chrome DOM observer bị mất sau khi tải lại trang.";
+  if (/econnrefused|fetch failed|timeout|abort|socket|closed|mất kết nối/i.test(raw)) {
+    return "Chrome CDP mất kết nối hoặc không phản hồi.";
+  }
+  return "Chrome CDP gặp lỗi khi giám sát DOM.";
 }
 
 function isAllowedMediaSrc(src: string): boolean {
@@ -182,10 +284,25 @@ function parseAndValidateDomSnapshot(
       typeof u.domIndex === "number" && Number.isInteger(u.domIndex) && u.domIndex >= 0
         ? u.domIndex
         : undefined;
+    const textLen =
+      typeof u.textLen === "number" && Number.isInteger(u.textLen) && u.textLen >= 0
+        ? u.textLen
+        : undefined;
+    const textHash =
+      typeof u.textHash === "string" && /^[0-9a-f]{16}$/i.test(u.textHash)
+        ? u.textHash.toLowerCase()
+        : undefined;
     userItems.push({
       id: u.id,
       busy: Boolean(u.busy),
-      ...(typeof u.textPreview === "string" ? { textPreview: u.textPreview.slice(0, 200) } : {}),
+      ...(typeof u.textPreview === "string"
+        ? { textPreview: u.textPreview.slice(0, MAX_USER_PREVIEW_LEN) }
+        : {}),
+      ...(textLen !== undefined ? { textLen } : {}),
+      ...(typeof u.textTail === "string"
+        ? { textTail: u.textTail.slice(0, MAX_USER_TAIL_LEN) }
+        : {}),
+      ...(textHash !== undefined ? { textHash } : {}),
       ...(domIndex !== undefined ? { domIndex } : {}),
     });
   }
@@ -216,6 +333,34 @@ function parseAndValidateDomSnapshot(
         : [],
     });
   }
+  let sidebarRows: SidebarRowSummary[] | undefined;
+  if (Array.isArray(o.sidebarRows)) {
+    sidebarRows = [];
+    for (const rawRow of o.sidebarRows) {
+      if (sidebarRows.length >= MAX_SIDEBAR_ROWS) break;
+      if (!rawRow || typeof rawRow !== "object" || Array.isArray(rawRow)) continue;
+      const r = rawRow as Record<string, unknown>;
+      if (
+        typeof r.idx !== "number" ||
+        !Number.isInteger(r.idx) ||
+        r.idx < 0 ||
+        typeof r.isMain !== "boolean" ||
+        typeof r.isCurrent !== "boolean" ||
+        typeof r.hasUnread !== "boolean" ||
+        typeof r.sig !== "string" ||
+        !/^[0-9a-f]{1,16}$/i.test(r.sig)
+      ) {
+        continue;
+      }
+      sidebarRows.push({
+        idx: r.idx,
+        isMain: r.isMain,
+        isCurrent: r.isCurrent,
+        hasUnread: r.hasUnread,
+        sig: r.sig.toLowerCase(),
+      });
+    }
+  }
   return {
     bridgeToken: typeof o.bridgeToken === "string" ? o.bridgeToken : undefined,
     url: o.url,
@@ -227,6 +372,8 @@ function parseAndValidateDomSnapshot(
     hasLogin: Boolean(o.hasLogin),
     connStatus: typeof o.connStatus === "string" ? o.connStatus : "",
     unreadCount: typeof o.unreadCount === "number" && Number.isFinite(o.unreadCount) ? o.unreadCount : 0,
+    ...(sidebarRows !== undefined ? { sidebarRows } : {}),
+    ...(typeof o.switcherUnread === "boolean" ? { switcherUnread: o.switcherUnread } : {}),
     userItems,
     assistantItems,
   };
@@ -714,19 +861,42 @@ function buildBridgeInstallScript(bindingName: string, bridgeToken: string): str
       return null;
     };
 
+    const hashNorm = (norm) => {
+      let h1 = 0x811c9dc5;
+      let h2 = 5381;
+      for (let i = 0; i < norm.length; i++) {
+        const c = norm.charCodeAt(i);
+        h1 ^= c;
+        h1 = Math.imul(h1, 0x01000193);
+        h2 = Math.imul(h2, 33) ^ c;
+      }
+      return (h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0");
+    };
+
     const extractUserPreview = (el) => {
       try {
         const clone = el.cloneNode(true);
         if (clone && typeof clone.querySelectorAll === "function") {
           clone.querySelectorAll("[data-copy-exclude]").forEach((n) => n.remove());
         }
-        return (clone?.textContent || el.textContent || "")
+        const norm = (clone?.textContent || el.textContent || "")
           .replace(/^\\s*you:\\s*/i, "")
           .replace(/\\s+/g, " ")
-          .trim()
-          .slice(0, 160);
+          .trim();
+        return {
+          textPreview: norm.slice(0, ${MAX_USER_PREVIEW_LEN}),
+          textLen: norm.length,
+          textHash: hashNorm(norm),
+          ...(norm.length > ${MAX_USER_PREVIEW_LEN} ? { textTail: norm.slice(-${MAX_USER_TAIL_LEN}) } : {}),
+        };
       } catch {
-        return (el.textContent || "").replace(/^\\s*you:\\s*/i, "").replace(/\\s+/g, " ").trim().slice(0, 160);
+        const norm = (el.textContent || "").replace(/^\\s*you:\\s*/i, "").replace(/\\s+/g, " ").trim();
+        return {
+          textPreview: norm.slice(0, ${MAX_USER_PREVIEW_LEN}),
+          textLen: norm.length,
+          textHash: hashNorm(norm),
+          ...(norm.length > ${MAX_USER_PREVIEW_LEN} ? { textTail: norm.slice(-${MAX_USER_TAIL_LEN}) } : {}),
+        };
       }
     };
 
@@ -744,7 +914,8 @@ function buildBridgeInstallScript(bindingName: string, bridgeToken: string): str
         const role = el.getAttribute("data-message-role") || "";
         const id = el.getAttribute("data-message-id") || ("idx-" + i);
         if (role === "user") {
-          userItems.push({ id, busy: isAriaBusy(el), textPreview: extractUserPreview(el), domIndex: i });
+          const pv = extractUserPreview(el);
+          userItems.push({ id, busy: isAriaBusy(el), ...pv, domIndex: i });
         } else if (role === "assistant") {
           const bgTaskState = classifyBackgroundTask(el, "assistant");
           assistantItems.push({
@@ -768,6 +939,24 @@ function buildBridgeInstallScript(bindingName: string, bridgeToken: string): str
       });
       const connEl = document.querySelector(SEL.connectionStatus);
       const unreadEls = document.querySelectorAll(SEL.unreadIndicator);
+      const hashText = (s) => {
+        let h = 2166136261;
+        const str = String(s || "").replace(/\\s+/g, " ").trim().toLowerCase();
+        for (let i = 0; i < str.length; i++) {
+          h ^= str.charCodeAt(i);
+          h = Math.imul(h, 16777619);
+        }
+        return (h >>> 0).toString(16).padStart(8, "0");
+      };
+      const rowEls = Array.from(document.querySelectorAll('[data-testid="hatch-thread-row"]')).slice(0, ${MAX_SIDEBAR_ROWS});
+      const sidebarRows = rowEls.map((el, idx) => ({
+        idx,
+        isMain: idx === 0,
+        isCurrent: typeof el.getAttribute === "function" && el.getAttribute("aria-current") === "page",
+        hasUnread: Boolean(typeof el.querySelector === "function" && el.querySelector('[data-testid="hatch-side-chat-unread-indicator"]')),
+        sig: hashText(el.innerText || el.textContent || ""),
+      }));
+      const switcherUnread = Boolean(document.querySelector('[data-testid="hatch-chat-switcher-unread-indicator"]'));
       return {
         bridgeToken: CFG.bridgeToken,
         url: location.href,
@@ -779,6 +968,8 @@ function buildBridgeInstallScript(bindingName: string, bridgeToken: string): str
         hasLogin,
         connStatus: connEl ? (connEl.textContent || "").trim() : "",
         unreadCount: unreadEls.length,
+        sidebarRows,
+        switcherUnread,
         userItems,
         assistantItems,
       };
@@ -833,6 +1024,330 @@ function buildBridgeInstallScript(bindingName: string, bridgeToken: string): str
 
     return takeSnapshot();
   })()`;
+}
+
+interface IdleDomSnapshot {
+  bridgeToken?: string;
+  url: string;
+  path: string;
+  hasLogin: boolean;
+  sidebarRows: SidebarRowSummary[];
+  switcherUnread: boolean;
+  mainUserIds: string[];
+}
+
+function parseAndValidateIdleSnapshot(
+  raw: unknown,
+  expectedToken: string,
+): IdleDomSnapshot | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const o = raw as Record<string, unknown>;
+  if (o.bridgeToken !== expectedToken) return null;
+  if (typeof o.url !== "string" || typeof o.path !== "string") return null;
+  if (!isAllowedMuseUrl(o.url) && !isAuthCheckpointUrl(o.url)) return null;
+  const sidebarRows: SidebarRowSummary[] = [];
+  if (Array.isArray(o.sidebarRows)) {
+    for (const rawRow of o.sidebarRows) {
+      if (sidebarRows.length >= MAX_SIDEBAR_ROWS) break;
+      if (!rawRow || typeof rawRow !== "object" || Array.isArray(rawRow)) continue;
+      const r = rawRow as Record<string, unknown>;
+      if (
+        typeof r.idx !== "number" ||
+        !Number.isInteger(r.idx) ||
+        r.idx < 0 ||
+        typeof r.isMain !== "boolean" ||
+        typeof r.isCurrent !== "boolean" ||
+        typeof r.hasUnread !== "boolean" ||
+        typeof r.sig !== "string" ||
+        !/^[0-9a-f]{1,16}$/i.test(r.sig)
+      ) {
+        continue;
+      }
+      sidebarRows.push({
+        idx: r.idx,
+        isMain: r.isMain,
+        isCurrent: r.isCurrent,
+        hasUnread: r.hasUnread,
+        sig: r.sig.toLowerCase(),
+      });
+    }
+  }
+  const mainUserIds = Array.isArray(o.mainUserIds)
+    ? o.mainUserIds.filter((s): s is string => typeof s === "string" && s.length > 0 && s.length <= 200)
+    : [];
+  return {
+    bridgeToken: expectedToken,
+    url: o.url,
+    path: o.path,
+    hasLogin: Boolean(o.hasLogin),
+    sidebarRows,
+    switcherUnread: Boolean(o.switcherUnread),
+    mainUserIds,
+  };
+}
+
+function buildIdleWatchInstallScript(bindingName: string, bridgeToken: string): string {
+  const cfg = JSON.stringify({
+    bindingName,
+    bridgeToken,
+    throttleMs: IDLE_WATCH_THROTTLE_MS,
+    maxRows: MAX_SIDEBAR_ROWS,
+  });
+  return `(() => {
+    const CFG = ${cfg};
+    if (typeof window.__kstudio_idle_watch_cleanup === "function") {
+      try { window.__kstudio_idle_watch_cleanup(); } catch {}
+    }
+    const hashText = (s) => {
+      let h = 2166136261;
+      const str = String(s || "").replace(/\\s+/g, " ").trim().toLowerCase();
+      for (let i = 0; i < str.length; i++) {
+        h ^= str.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+      }
+      return (h >>> 0).toString(16).padStart(8, "0");
+    };
+    const takeIdleSnapshot = () => {
+      const pathname = location.pathname || "/";
+      const hasLogin = Array.from(document.querySelectorAll("button, a")).some((el) => {
+        const t = (el.textContent || "").trim();
+        return /^(log in|sign in|create an account)$/i.test(t) || /log in or create an account/i.test(t);
+      });
+      const rowEls = Array.from(document.querySelectorAll('[data-testid="hatch-thread-row"]')).slice(0, CFG.maxRows);
+      const sidebarRows = rowEls.map((el, idx) => ({
+        idx,
+        isMain: idx === 0,
+        isCurrent: typeof el.getAttribute === "function" && el.getAttribute("aria-current") === "page",
+        hasUnread: Boolean(typeof el.querySelector === "function" && el.querySelector('[data-testid="hatch-side-chat-unread-indicator"]')),
+        sig: hashText(el.innerText || el.textContent || ""),
+      }));
+      const switcherUnread = Boolean(document.querySelector('[data-testid="hatch-chat-switcher-unread-indicator"]'));
+      const mainUserIds =
+        pathname === "/"
+          ? Array.from(document.querySelectorAll('[data-message-item="true"][data-message-role="user"]'))
+              .map((el) => (typeof el.getAttribute === "function" ? el.getAttribute("data-message-id") : "") || "")
+              .filter(Boolean)
+          : [];
+      return {
+        bridgeToken: CFG.bridgeToken,
+        url: location.href,
+        path: pathname,
+        hasLogin,
+        sidebarRows,
+        switcherUnread,
+        mainUserIds,
+      };
+    };
+    window.__kstudio_idle_watch_snapshot = takeIdleSnapshot;
+    let timer = null;
+    let lastPayload = "";
+    const flush = () => {
+      timer = null;
+      if (typeof window[CFG.bindingName] !== "function") return;
+      try {
+        const snap = takeIdleSnapshot();
+        const serialized = JSON.stringify(snap);
+        if (serialized !== lastPayload) {
+          lastPayload = serialized;
+          window[CFG.bindingName](serialized);
+        }
+      } catch {}
+    };
+    const schedule = () => {
+      if (timer !== null) return;
+      timer = setTimeout(flush, CFG.throttleMs);
+    };
+    const observer = new MutationObserver(schedule);
+    observer.observe(document.body || document.documentElement, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ["aria-current", "data-testid"],
+    });
+    window.__kstudio_idle_watch_cleanup = () => {
+      observer.disconnect();
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      delete window.__kstudio_idle_watch_cleanup;
+      delete window.__kstudio_idle_watch_snapshot;
+    };
+    return takeIdleSnapshot();
+  })()`;
+}
+
+function addBoundedSeenKey(set: Set<string>, key: string): void {
+  if (set.has(key)) return;
+  if (set.size >= MAX_SEEN_EVENT_KEYS) {
+    const oldest = set.values().next().value;
+    if (oldest !== undefined) set.delete(oldest);
+  }
+  set.add(key);
+}
+
+export function detectSidebarIntrusion(
+  baseline: { rows: SidebarRowSummary[]; switcherUnread: boolean },
+  current: { rows: SidebarRowSummary[]; switcherUnread: boolean },
+  opts: {
+    isCreatingNewThread: boolean;
+    pendingNewThreadExpired?: boolean;
+    isIdle: boolean;
+    seenEventKeys: Set<string>;
+  },
+): MuseChromeForeignActivityEvent[] {
+  if (current.rows.length === 0 && baseline.rows.length > 0) return [];
+  const baseMainUnread = baseline.rows.find((r) => r.isMain)?.hasUnread ?? false;
+  const emitOnce = (key: string, ev: MuseChromeForeignActivityEvent, out: MuseChromeForeignActivityEvent[]) => {
+    if (opts.seenEventKeys.has(key)) return;
+    addBoundedSeenKey(opts.seenEventKeys, key);
+    out.push(ev);
+  };
+  // H9 / R2-M2: Delayed sidebar hydration (only Main Chat -> full list without new side unread dots),
+  // while still inspecting Main Chat unread and switcherUnread in the same snapshot.
+  if (
+    baseline.rows.length <= 1 &&
+    current.rows.length > baseline.rows.length + 1 &&
+    !current.rows.some((r) => !r.isMain && r.hasUnread)
+  ) {
+    const hydrationEvents: MuseChromeForeignActivityEvent[] = [];
+    const curMain = current.rows.find((r) => r.isMain);
+    if (curMain && (opts.isIdle || !curMain.isCurrent) && !baseMainUnread && curMain.hasUnread) {
+      emitOnce("unread:main", {
+        kind: "unread_indicator",
+        severity: "suspect",
+        reason: "Phát hiện thông báo chưa đọc mới trên Main Chat của Muse.",
+        details: { isMain: true, sig: curMain.sig },
+      }, hydrationEvents);
+    }
+    if (!baseline.switcherUnread && current.switcherUnread) {
+      emitOnce("unread:switcher", {
+        kind: "unread_indicator",
+        severity: "suspect",
+        reason: "Phát hiện chỉ báo chưa đọc mới trên nút chuyển hội thoại Muse.",
+        details: { switcherUnread: true },
+      }, hydrationEvents);
+    }
+    return hydrationEvents;
+  }
+  const events: MuseChromeForeignActivityEvent[] = [];
+  const baseSideRows = baseline.rows.filter((r) => !r.isMain);
+  const baseSideSigs = new Set(baseSideRows.map((r) => r.sig));
+  const baseUnreadBySig = new Map<string, boolean>();
+  for (const r of baseSideRows) {
+    baseUnreadBySig.set(r.sig, Boolean(baseUnreadBySig.get(r.sig)) || r.hasUnread);
+  }
+  const baseTopSideRow = baseSideRows[0] ?? null;
+  const baseTopSideSig = baseTopSideRow?.sig ?? null;
+  const hasCurrentSideRow = current.rows.some((r) => !r.isMain && r.isCurrent);
+
+  const emit = (key: string, ev: MuseChromeForeignActivityEvent) => emitOnce(key, ev, events);
+
+  for (const r of current.rows) {
+    if (r.isMain) {
+      if ((opts.isIdle || !r.isCurrent) && !baseMainUnread && r.hasUnread) {
+        emit("unread:main", {
+          kind: "unread_indicator",
+          severity: "suspect",
+          reason: "Phát hiện thông báo chưa đọc mới trên Main Chat của Muse.",
+          details: { isMain: true, sig: r.sig },
+        });
+      }
+      continue;
+    }
+
+    if (!opts.isIdle && r.isCurrent) continue;
+
+    if (!baseSideSigs.has(r.sig)) {
+      const allowPendingNewCurrent =
+        !opts.isIdle &&
+        opts.isCreatingNewThread &&
+        !opts.pendingNewThreadExpired &&
+        r.idx === 1 &&
+        current.rows.length === baseline.rows.length + 1 &&
+        !hasCurrentSideRow;
+      if (allowPendingNewCurrent) continue;
+
+      if (current.rows.length > baseline.rows.length) {
+        emit(`foreign_thread:new:${r.sig}`, {
+          kind: "foreign_thread",
+          severity: "critical",
+          reason: "Phát hiện side-chat mới lạ xuất hiện trên sidebar Muse.",
+          details: { idx: r.idx, sig: r.sig, hasUnread: r.hasUnread },
+        });
+      } else if (current.rows.length === baseline.rows.length && r.idx === 1) {
+        // H9: Distinguish top unread thread pushing bottom row off window from rename/scroll shift
+        if (r.hasUnread) {
+          emit(`foreign_thread:new:${r.sig}`, {
+            kind: "foreign_thread",
+            severity: "critical",
+            reason: "Phát hiện side-chat mới lạ có tin nhắn chưa đọc ở đầu sidebar Muse.",
+            details: { idx: r.idx, sig: r.sig, hasUnread: true },
+          });
+        } else {
+          emit(`unread:top-changed:${r.sig}`, {
+            kind: "unread_indicator",
+            severity: "suspect",
+            reason: "Phát hiện thay đổi tiêu đề hoặc hội thoại mới ở đầu sidebar Muse.",
+            details: { idx: r.idx, sig: r.sig, hasUnread: false },
+          });
+        }
+      }
+      continue;
+    }
+
+    if (
+      r.idx === 1 &&
+      baseTopSideSig !== null &&
+      r.sig !== baseTopSideSig &&
+      r.hasUnread
+    ) {
+      emit(`foreign_thread:jump:${r.sig}`, {
+        kind: "foreign_thread",
+        severity: "critical",
+        reason: "Phát hiện hoạt động mới trên một side-chat khác nhảy lên đầu danh sách Muse.",
+        details: { idx: r.idx, sig: r.sig },
+      });
+      continue;
+    }
+
+    if (r.hasUnread && !baseUnreadBySig.get(r.sig)) {
+      emit(`unread:side:${r.sig}`, {
+        kind: "unread_indicator",
+        severity: "suspect",
+        reason: "Phát hiện thông báo chưa đọc mới trên hội thoại khác của Muse.",
+        details: { isMain: false, sig: r.sig, idx: r.idx },
+      });
+    }
+  }
+
+  if (!baseline.switcherUnread && current.switcherUnread) {
+    emit("unread:switcher", {
+      kind: "unread_indicator",
+      severity: "suspect",
+      reason: "Phát hiện chỉ báo chưa đọc mới trên nút chuyển hội thoại Muse.",
+      details: { switcherUnread: true },
+    });
+  }
+
+  // M2: Check ALL baseline side rows (up to MAX_SIDEBAR_ROWS=30), not just top 5
+  if (baseline.rows.length >= 2 && current.rows.length > 0 && current.rows.length < baseline.rows.length) {
+    const curSigs = new Set(current.rows.map((r) => r.sig));
+    for (const br of baseSideRows) {
+      if (!opts.isIdle && br.isCurrent) continue;
+      if (!curSigs.has(br.sig)) {
+        emit(`thread_deleted:${br.sig}`, {
+          kind: "thread_deleted",
+          severity: "suspect",
+          reason: "Phát hiện một hội thoại trên sidebar Muse vừa biến mất.",
+          details: { sig: br.sig, prevCount: baseline.rows.length, curCount: current.rows.length },
+        });
+      }
+    }
+  }
+
+  return events;
 }
 
 function guessExtFromMime(mime: string): string {
@@ -973,24 +1488,63 @@ export class ChromeCdpMuseTransport implements MuseTransport {
   private readonly explicitStageDir?: string;
   private stageDir: string | null = null;
   private readonly onForeignActivity?: (info: MuseChromeForeignActivityEvent) => void;
+  private readonly onWatchStatus?: (ev: {
+    status: "initializing" | "watching" | "coverage_lost" | "off";
+    reason?: string | null;
+    lastEventAt?: number;
+  }) => void;
   private readonly settleQuietMs: number;
   private readonly mcpPostToolCooldownMs: number;
   private readonly bgTaskPostCooldownMs: number;
   private readonly bgTaskMaxWaitMs: number;
   private readonly promotionGraceMs: number;
+  private readonly postDispatchAckTimeoutMs: number;
+  private readonly idleReconnectBackoffMs: number[];
+  private readonly idleHealthCheckMs: number;
   private readonly clientFactory: (cdpUrl: string) => CdpClient;
   private client: CdpClient | null = null;
+  private idleWatchWanted = false;
+  private closed = false;
+  private turnRunning = false;
+  private idleWatchActive = false;
+  private idleWatchGen = 0;
+  private idleOwnerGen = 0;
+  private idleOpTail: Promise<void> = Promise.resolve();
+  private idleBridgeToken = "";
+  private idleUnsubBinding: (() => void) | null = null;
+  private idleUnsubNav: (() => void) | null = null;
+  private idleHealthTimer: NodeJS.Timeout | null = null;
+  private idleReconnectTimer: NodeJS.Timeout | null = null;
+  private idleBackoffIdx = 0;
+  private idleConsecutiveHealthFailures = 0;
+  private lastWatchHeartbeatEmitAt = 0;
+  private idleBaseline: {
+    rows: SidebarRowSummary[];
+    switcherUnread: boolean;
+    mainUserIds: Set<string>;
+    mainUserIdOrder: string[];
+    path: string;
+  } | null = null;
+  private idleSeenKeys = new Set<string>();
 
   constructor(opts: ChromeCdpMuseTransportOptions) {
     this.cdpUrl = validateMuseCdpUrl(opts.cdpUrl);
     this.accountId = opts.accountId;
     this.explicitStageDir = opts.stageDir;
     this.onForeignActivity = opts.onForeignActivity;
+    this.onWatchStatus = opts.onWatchStatus;
     this.settleQuietMs = opts.settleQuietMs ?? DEFAULT_SETTLE_QUIET_MS;
     this.mcpPostToolCooldownMs = opts.mcpPostToolCooldownMs ?? DEFAULT_MCP_COOLDOWN_MS;
     this.bgTaskPostCooldownMs = opts.bgTaskPostCooldownMs ?? DEFAULT_BG_TASK_COOLDOWN_MS;
     this.bgTaskMaxWaitMs = opts.bgTaskMaxWaitMs ?? DEFAULT_BG_TASK_MAX_WAIT_MS;
     this.promotionGraceMs = opts.promotionGraceMs ?? DEFAULT_PROMOTION_GRACE_MS;
+    this.postDispatchAckTimeoutMs =
+      opts.postDispatchAckTimeoutMs ?? DEFAULT_POST_DISPATCH_ACK_TIMEOUT_MS;
+    this.idleReconnectBackoffMs =
+      opts.idleReconnectBackoffMs && opts.idleReconnectBackoffMs.length > 0
+        ? opts.idleReconnectBackoffMs
+        : IDLE_RECONNECT_BACKOFF_MS;
+    this.idleHealthCheckMs = opts.idleHealthCheckMs ?? IDLE_HEALTH_CHECK_MS;
     this.clientFactory = opts.clientFactory ?? ((url) => new CdpClient({ cdpUrl: url }));
   }
 
@@ -1013,21 +1567,491 @@ export class ChromeCdpMuseTransport implements MuseTransport {
     return dir;
   }
 
-  private async ensureClient(): Promise<CdpClient> {
+  private emitWatchStatusSafe(ev: {
+    status: "initializing" | "watching" | "coverage_lost" | "off";
+    reason?: string | null;
+    lastEventAt?: number;
+  }): void {
+    try {
+      this.onWatchStatus?.(ev);
+    } catch (err) {
+      console.warn("[muse-chrome] onWatchStatus callback failed:", sanitizeIdleWatchReason(err));
+    }
+  }
+
+  private async ensureClient(opts?: { attachOnly?: boolean }): Promise<CdpClient> {
     if (!this.client) {
       this.client = this.clientFactory(this.cdpUrl);
     }
+    if (this.client.isConnected() && opts?.attachOnly) {
+      // R2-M4: Verify the existing connected tab is still on an allowed Muse origin
+      const rawUrl = await this.client
+        .evaluate<unknown>("location.href")
+        .catch(() => null);
+      const curHref =
+        typeof rawUrl === "string"
+          ? rawUrl
+          : rawUrl && typeof rawUrl === "object" && typeof (rawUrl as { url?: unknown }).url === "string"
+            ? ((rawUrl as { url: string }).url)
+            : "";
+      if (curHref && !isAllowedMuseUrl(curHref) && !isAuthCheckpointUrl(curHref)) {
+        const stale = this.client;
+        this.client = this.clientFactory(this.cdpUrl);
+        await stale.close().catch(() => {});
+      }
+    }
     if (!this.client.isConnected()) {
-      await this.client.connectToMusePage({ museOrigin: MUSE_ORIGIN });
+      await this.client.connectToMusePage({
+        museOrigin: MUSE_ORIGIN,
+        attachOnly: opts?.attachOnly,
+      });
     }
     return this.client;
   }
 
+  private runIdleOp<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.idleOpTail.then(fn, fn);
+    this.idleOpTail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  private clearIdleTimers(): void {
+    if (this.idleHealthTimer) {
+      clearInterval(this.idleHealthTimer);
+      this.idleHealthTimer = null;
+    }
+    if (this.idleReconnectTimer) {
+      clearTimeout(this.idleReconnectTimer);
+      this.idleReconnectTimer = null;
+    }
+  }
+
+  private async teardownIdleObserver(client: CdpClient | null, ownerGen?: number): Promise<void> {
+    if (ownerGen !== undefined && ownerGen !== this.idleOwnerGen) {
+      return;
+    }
+    this.idleWatchActive = false;
+    this.idleConsecutiveHealthFailures = 0;
+    this.idleUnsubBinding?.();
+    this.idleUnsubBinding = null;
+    this.idleUnsubNav?.();
+    this.idleUnsubNav = null;
+    if (this.idleHealthTimer) {
+      clearInterval(this.idleHealthTimer);
+      this.idleHealthTimer = null;
+    }
+    if (client && client.isConnected()) {
+      await client
+        .evaluate(
+          "if (typeof window.__kstudio_idle_watch_cleanup === 'function') window.__kstudio_idle_watch_cleanup();",
+        )
+        .catch(() => {});
+      await client.send("Runtime.removeBinding", { name: IDLE_BINDING_NAME }).catch(() => {});
+    }
+  }
+
+  private scheduleIdleReconnect(reason: string): void {
+    if (this.closed || !this.idleWatchWanted || this.turnRunning) return;
+    if (this.idleReconnectTimer) return;
+    const safeReason = sanitizeIdleWatchReason(reason);
+    const delay =
+      this.idleReconnectBackoffMs[
+        Math.min(this.idleBackoffIdx, this.idleReconnectBackoffMs.length - 1)
+      ]!;
+    this.idleBackoffIdx = Math.min(this.idleBackoffIdx + 1, this.idleReconnectBackoffMs.length);
+    // R2-H4: Arm reconnect timer BEFORE invoking external callback so a throw can never kill recovery
+    this.idleReconnectTimer = setTimeout(() => {
+      this.idleReconnectTimer = null;
+      if (this.closed || !this.idleWatchWanted || this.turnRunning) return;
+      void this.runIdleOp(() => this.installIdleWatchInternal());
+    }, delay);
+    this.idleReconnectTimer.unref?.();
+    this.emitWatchStatusSafe({ status: "coverage_lost", reason: safeReason });
+  }
+
+  private handleIdleSnapshot(snap: IdleDomSnapshot): void {
+    if (!this.idleWatchActive || this.turnRunning) return;
+    this.idleConsecutiveHealthFailures = 0;
+    if (snap.hasLogin || isAuthCheckpointUrl(snap.url)) {
+      const gen = ++this.idleWatchGen;
+      const owner = this.idleOwnerGen;
+      void gen;
+      void this.runIdleOp(async () => {
+        await this.teardownIdleObserver(this.client, owner);
+        this.scheduleIdleReconnect("Chrome GUI yêu cầu đăng nhập/checkpoint Muse.");
+      });
+      return;
+    }
+    const now = Date.now();
+    if (!this.idleBaseline) {
+      this.idleBaseline = {
+        rows: snap.sidebarRows,
+        switcherUnread: snap.switcherUnread,
+        mainUserIds: new Set(snap.mainUserIds),
+        mainUserIdOrder: [...snap.mainUserIds],
+        path: snap.path,
+      };
+      this.lastWatchHeartbeatEmitAt = now;
+      this.emitWatchStatusSafe({ status: "watching", lastEventAt: now });
+      return;
+    }
+    if (now - this.lastWatchHeartbeatEmitAt >= WATCH_HEARTBEAT_EMIT_INTERVAL_MS) {
+      this.lastWatchHeartbeatEmitAt = now;
+      this.emitWatchStatusSafe({ status: "watching", lastEventAt: now });
+    }
+    // R2-M3: Update baseline path on SPA route transitions; re-seed Main Chat ids when returning to "/"
+    if (this.idleBaseline.path !== snap.path) {
+      this.idleBaseline.path = snap.path;
+      if (snap.path === "/") {
+        this.idleBaseline.mainUserIds = new Set(snap.mainUserIds);
+        this.idleBaseline.mainUserIdOrder = [...snap.mainUserIds];
+      }
+    }
+    if (snap.path === "/" && this.idleBaseline.path === "/") {
+      // H9: Only treat IDs appended AFTER the last known baseline ID as new messages.
+      // Older history prepended above the baseline is absorbed silently.
+      let idsToCheck = snap.mainUserIds;
+      const lastBaseId =
+        this.idleBaseline.mainUserIdOrder.length > 0
+          ? this.idleBaseline.mainUserIdOrder[this.idleBaseline.mainUserIdOrder.length - 1]
+          : undefined;
+      if (lastBaseId) {
+        const lastBaseIdx = snap.mainUserIds.lastIndexOf(lastBaseId);
+        if (lastBaseIdx >= 0) {
+          for (let i = 0; i <= lastBaseIdx; i++) {
+            this.idleBaseline.mainUserIds.add(snap.mainUserIds[i]!);
+          }
+          idsToCheck = snap.mainUserIds.slice(lastBaseIdx + 1);
+        }
+      }
+      for (const uid of idsToCheck) {
+        if (!this.idleBaseline.mainUserIds.has(uid)) {
+          const key = `foreign_main_chat:${uid}`;
+          if (!this.idleSeenKeys.has(key)) {
+            addBoundedSeenKey(this.idleSeenKeys, key);
+            this.onForeignActivity?.({
+              kind: "foreign_main_chat",
+              severity: "critical",
+              messageId: uid,
+              reason: "Phát hiện tin nhắn người dùng lạ trên Main Chat Muse khi K Studio đang rảnh.",
+            });
+          }
+        }
+      }
+    }
+    const events = detectSidebarIntrusion(
+      { rows: this.idleBaseline.rows, switcherUnread: this.idleBaseline.switcherUnread },
+      { rows: snap.sidebarRows, switcherUnread: snap.switcherUnread },
+      { isCreatingNewThread: false, isIdle: true, seenEventKeys: this.idleSeenKeys },
+    );
+    for (const ev of events) {
+      this.onForeignActivity?.(ev);
+    }
+    // M2: Rolling baseline for cleared unreads & H9 delayed sidebar hydration
+    if (
+      this.idleBaseline.rows.length <= 1 &&
+      snap.sidebarRows.length > this.idleBaseline.rows.length + 1 &&
+      !snap.sidebarRows.some((r) => !r.isMain && r.hasUnread)
+    ) {
+      this.idleBaseline.rows = snap.sidebarRows;
+      return;
+    }
+    const curUnreadBySig = new Map<string, boolean>();
+    for (const r of snap.sidebarRows) {
+      curUnreadBySig.set(r.sig, Boolean(curUnreadBySig.get(r.sig)) || r.hasUnread);
+    }
+    this.idleBaseline.rows = this.idleBaseline.rows.map((br) => {
+      const curUnread = curUnreadBySig.get(br.sig);
+      if (br.hasUnread && curUnread === false) {
+        this.idleSeenKeys.delete(br.isMain ? "unread:main" : `unread:side:${br.sig}`);
+        return { ...br, hasUnread: false };
+      }
+      if (!br.hasUnread && curUnread === true) {
+        return { ...br, hasUnread: true };
+      }
+      return br;
+    });
+    if (this.idleBaseline.switcherUnread && !snap.switcherUnread) {
+      this.idleBaseline.switcherUnread = false;
+      this.idleSeenKeys.delete("unread:switcher");
+    } else if (!this.idleBaseline.switcherUnread && snap.switcherUnread) {
+      this.idleBaseline.switcherUnread = true;
+    }
+  }
+
+  private async installIdleWatchInternal(): Promise<void> {
+    if (!this.idleWatchWanted || this.turnRunning || this.idleWatchActive) return;
+    const gen = ++this.idleWatchGen;
+    this.idleOwnerGen = gen;
+    let client: CdpClient | null = null;
+    try {
+      client = await this.ensureClient({ attachOnly: true });
+      if (!this.idleWatchWanted || this.turnRunning || gen !== this.idleWatchGen) return;
+      await client.send("Runtime.addBinding", { name: IDLE_BINDING_NAME });
+      if (!this.idleWatchWanted || this.turnRunning || gen !== this.idleWatchGen) {
+        if (gen === this.idleOwnerGen) {
+          await client.send("Runtime.removeBinding", { name: IDLE_BINDING_NAME }).catch(() => {});
+        }
+        return;
+      }
+      const token = crypto.randomBytes(12).toString("hex");
+      this.idleBridgeToken = token;
+      this.idleSeenKeys.clear();
+      this.idleUnsubBinding?.();
+      this.idleUnsubBinding = client.onEvent("Runtime.bindingCalled", (params) => {
+        if (gen !== this.idleOwnerGen) return;
+        if (params.name !== IDLE_BINDING_NAME || typeof params.payload !== "string") return;
+        let valid: IdleDomSnapshot | null = null;
+        try {
+          const parsed = JSON.parse(params.payload);
+          valid = parseAndValidateIdleSnapshot(parsed, this.idleBridgeToken);
+        } catch {
+          return;
+        }
+        if (!valid) return;
+        try {
+          this.handleIdleSnapshot(valid);
+        } catch (err) {
+          console.warn("[muse-chrome] idle snapshot handler error:", sanitizeIdleWatchReason(err));
+        }
+      });
+      this.idleUnsubNav?.();
+      this.idleUnsubNav = client.onEvent("Page.frameNavigated", (params) => {
+        if (gen !== this.idleOwnerGen || !this.idleWatchWanted || this.turnRunning) return;
+        const frame = params.frame as { parentId?: string; url?: string } | undefined;
+        if (frame?.parentId) return;
+        const nextUrl = typeof frame?.url === "string" ? frame.url : "";
+        if (!isAllowedMuseUrl(nextUrl) || isAuthCheckpointUrl(nextUrl)) {
+          void this.runIdleOp(async () => {
+            if (gen !== this.idleOwnerGen) return;
+            await this.teardownIdleObserver(client, gen);
+            this.scheduleIdleReconnect("Chrome GUI yêu cầu đăng nhập/checkpoint Muse.");
+          });
+          return;
+        }
+        // Top-frame reload/navigation wipes injected JS observer -> trigger immediate verify/reinstall
+        void this.runIdleOp(async () => {
+          if (gen !== this.idleOwnerGen || !this.idleWatchActive || this.turnRunning) return;
+          const raw = await client
+            ?.evaluate<unknown>(
+              "window.__kstudio_idle_watch_snapshot ? window.__kstudio_idle_watch_snapshot() : null",
+            )
+            .catch(() => null);
+          if (gen !== this.idleOwnerGen) return;
+          if (!raw) {
+            await this.teardownIdleObserver(client, gen);
+            this.scheduleIdleReconnect("Chrome DOM observer bị mất sau khi tải lại trang.");
+          }
+        });
+      });
+      const rawInit = await client.evaluate<unknown>(
+        buildIdleWatchInstallScript(IDLE_BINDING_NAME, token),
+      );
+      if (!this.idleWatchWanted || this.turnRunning || gen !== this.idleWatchGen) {
+        await this.teardownIdleObserver(client, gen);
+        return;
+      }
+      const initSnap = parseAndValidateIdleSnapshot(rawInit, token);
+      if (!initSnap) {
+        await this.teardownIdleObserver(client, gen);
+        this.scheduleIdleReconnect("Không đọc được trạng thái ban đầu của Chrome GUI.");
+        return;
+      }
+      if (initSnap.hasLogin || isAuthCheckpointUrl(initSnap.url)) {
+        await this.teardownIdleObserver(client, gen);
+        this.scheduleIdleReconnect("Chrome GUI yêu cầu đăng nhập/checkpoint Muse.");
+        return;
+      }
+      this.idleBaseline = {
+        rows: initSnap.sidebarRows,
+        switcherUnread: initSnap.switcherUnread,
+        mainUserIds: new Set(initSnap.mainUserIds),
+        mainUserIdOrder: [...initSnap.mainUserIds],
+        path: initSnap.path,
+      };
+      this.idleWatchActive = true;
+      this.idleBackoffIdx = 0;
+      this.idleConsecutiveHealthFailures = 0;
+      const now = Date.now();
+      this.lastWatchHeartbeatEmitAt = now;
+      this.emitWatchStatusSafe({ status: "watching", lastEventAt: now });
+      if (this.idleHealthTimer) clearInterval(this.idleHealthTimer);
+      this.idleHealthTimer = setInterval(() => {
+        if (!this.idleWatchWanted || this.turnRunning || !this.idleWatchActive || gen !== this.idleOwnerGen) return;
+        if (!this.client || !this.client.isConnected()) {
+          void this.runIdleOp(async () => {
+            if (gen !== this.idleOwnerGen) return;
+            await this.teardownIdleObserver(this.client, gen);
+            this.scheduleIdleReconnect("Chrome CDP mất kết nối.");
+          });
+          return;
+        }
+        void this.client
+          .evaluate<unknown>(
+            "window.__kstudio_idle_watch_snapshot ? window.__kstudio_idle_watch_snapshot() : null",
+          )
+          .then((raw) => {
+            if (!this.idleWatchActive || this.turnRunning || gen !== this.idleOwnerGen) return;
+            if (raw === null || raw === undefined) {
+              void this.runIdleOp(async () => {
+                if (gen !== this.idleOwnerGen) return;
+                await this.teardownIdleObserver(this.client, gen);
+                this.scheduleIdleReconnect("Chrome DOM observer bị mất sau khi tải lại trang.");
+              });
+              return;
+            }
+            const valid = parseAndValidateIdleSnapshot(raw, this.idleBridgeToken);
+            if (!valid) {
+              this.idleConsecutiveHealthFailures += 1;
+              if (this.idleConsecutiveHealthFailures >= MAX_IDLE_HEALTH_FAILURES) {
+                void this.runIdleOp(async () => {
+                  if (gen !== this.idleOwnerGen) return;
+                  await this.teardownIdleObserver(this.client, gen);
+                  this.scheduleIdleReconnect("Không đọc được trạng thái hợp lệ từ Chrome DOM observer.");
+                });
+              }
+              return;
+            }
+            this.handleIdleSnapshot(valid);
+          })
+          .catch(() => {
+            if (!this.idleWatchActive || this.turnRunning || gen !== this.idleOwnerGen) return;
+            this.idleConsecutiveHealthFailures += 1;
+            if (
+              !this.client ||
+              !this.client.isConnected() ||
+              this.idleConsecutiveHealthFailures >= MAX_IDLE_HEALTH_FAILURES
+            ) {
+              void this.runIdleOp(async () => {
+                if (gen !== this.idleOwnerGen) return;
+                await this.teardownIdleObserver(this.client, gen);
+                this.scheduleIdleReconnect("Chrome CDP mất kết nối.");
+              });
+            }
+          });
+      }, this.idleHealthCheckMs);
+      this.idleHealthTimer.unref?.();
+    } catch (err) {
+      if (gen !== this.idleWatchGen || !this.idleWatchWanted || this.turnRunning) return;
+      await this.teardownIdleObserver(client ?? this.client, gen);
+      this.scheduleIdleReconnect(sanitizeIdleWatchReason(err));
+    }
+  }
+
+  async startIdleWatch(): Promise<void> {
+    this.idleWatchWanted = true;
+    await this.runIdleOp(async () => {
+      if (!this.idleWatchWanted || this.turnRunning || this.idleWatchActive) return;
+      await this.installIdleWatchInternal();
+    });
+  }
+
+  async stopIdleWatch(): Promise<void> {
+    this.idleWatchWanted = false;
+    this.idleWatchGen += 1;
+    this.clearIdleTimers();
+    await this.runIdleOp(async () => {
+      await this.teardownIdleObserver(this.client);
+    });
+    this.emitWatchStatusSafe({ status: "off" });
+  }
+
+  async verifyAndResetIdleBaseline(): Promise<{
+    ok: boolean;
+    status: "watching" | "coverage_lost" | "off";
+    reason?: string;
+  }> {
+    return this.runIdleOp(async () => {
+      this.idleSeenKeys.clear();
+      if (!this.idleWatchWanted) {
+        this.idleBaseline = null;
+        return { ok: false, status: "off" };
+      }
+      if (!this.idleWatchActive || !this.client?.isConnected()) {
+        this.idleBaseline = null;
+        await this.installIdleWatchInternal();
+      }
+      if (!this.idleWatchActive || !this.client?.isConnected()) {
+        const reason = "Chrome CDP chưa sẵn sàng hoặc chưa có tab Muse.";
+        this.scheduleIdleReconnect(reason);
+        return { ok: false, status: "coverage_lost", reason };
+      }
+      try {
+        const raw = await this.client.evaluate<unknown>(
+          "window.__kstudio_idle_watch_snapshot ? window.__kstudio_idle_watch_snapshot() : null",
+        );
+        const valid = parseAndValidateIdleSnapshot(raw, this.idleBridgeToken);
+        if (!valid) {
+          const reason = "Không đọc được trạng thái hợp lệ từ Chrome DOM observer.";
+          await this.teardownIdleObserver(this.client, this.idleOwnerGen);
+          this.scheduleIdleReconnect(reason);
+          return { ok: false, status: "coverage_lost", reason };
+        }
+        if (valid.hasLogin || isAuthCheckpointUrl(valid.url)) {
+          const reason = "Chrome GUI yêu cầu đăng nhập/checkpoint Muse.";
+          await this.teardownIdleObserver(this.client, this.idleOwnerGen);
+          this.scheduleIdleReconnect(reason);
+          return { ok: false, status: "coverage_lost", reason };
+        }
+        this.idleBaseline = {
+          rows: valid.sidebarRows,
+          switcherUnread: valid.switcherUnread,
+          mainUserIds: new Set(valid.mainUserIds),
+          mainUserIdOrder: [...valid.mainUserIds],
+          path: valid.path,
+        };
+        this.idleConsecutiveHealthFailures = 0;
+        const now = Date.now();
+        this.lastWatchHeartbeatEmitAt = now;
+        this.emitWatchStatusSafe({ status: "watching", lastEventAt: now });
+        return { ok: true, status: "watching" };
+      } catch (err) {
+        const reason = sanitizeIdleWatchReason(err);
+        await this.teardownIdleObserver(this.client, this.idleOwnerGen);
+        this.scheduleIdleReconnect(reason);
+        return { ok: false, status: "coverage_lost", reason };
+      }
+    });
+  }
+
+  async resetIdleBaseline(): Promise<void> {
+    await this.verifyAndResetIdleBaseline();
+  }
+
+  private async pauseIdleWatchForTurn(): Promise<void> {
+    this.turnRunning = true;
+    this.idleWatchGen += 1;
+    this.clearIdleTimers();
+    await this.runIdleOp(async () => {
+      await this.teardownIdleObserver(this.client);
+    });
+  }
+
+  private resumeIdleWatchAfterTurn(): void {
+    this.turnRunning = false;
+    if (this.closed || !this.idleWatchWanted) return;
+    this.idleBaseline = null;
+    this.idleSeenKeys.clear();
+    void this.runIdleOp(() => this.installIdleWatchInternal());
+  }
+
   async reload(): Promise<void> {
-    const old = this.client;
-    this.client = null;
-    if (old) {
-      await old.close().catch(() => {});
+    this.idleWatchGen += 1;
+    this.clearIdleTimers();
+    await this.runIdleOp(async () => {
+      await this.teardownIdleObserver(this.client);
+      const old = this.client;
+      this.client = null;
+      if (old) {
+        await old.close().catch(() => {});
+      }
+    });
+    // R2-M1: Never resurrect idle watch if stopIdleWatch() or close() ran during reload
+    if (!this.closed && this.idleWatchWanted && !this.turnRunning) {
+      void this.runIdleOp(() => this.installIdleWatchInternal());
     }
   }
 
@@ -1309,14 +2333,15 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       expectedPromptRaw?: string;
       expectedAttachmentNames?: string[];
     },
-  ): Promise<void> {
+  ): Promise<boolean> {
     const expectedPath = opts?.expectedThreadId ? `/thread/${opts.expectedThreadId}` : "/thread/new";
     const expectedPromptRaw = opts?.expectedPromptRaw ?? "";
     const expectedAttachmentNames = opts?.expectedAttachmentNames ?? [];
     try {
-      await client.evaluate(`(() => {
+      const res = await client.evaluate<boolean>(`(() => {
         if (location.origin !== "https://muse.ai" && location.origin !== "https://www.muse.ai") return false;
         if (location.pathname !== ${JSON.stringify(expectedPath)}) return false;
+        let clearedText = false;
         const ta = document.querySelector(${JSON.stringify(MUSE_DOM_SELECTORS.textarea)});
         if (ta && "value" in ta) {
           const curRaw = String(ta.value || "");
@@ -1329,6 +2354,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
             if (setter) setter.call(ta, "");
             else ta.value = "";
             ta.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" }));
+            clearedText = true;
           }
         }
         const expectedFiles = ${JSON.stringify(expectedAttachmentNames)};
@@ -1345,10 +2371,12 @@ export class ChromeCdpMuseTransport implements MuseTransport {
             }
           }
         }
-        return true;
+        return clearedText;
       })()`);
+      return res === true;
     } catch {
       console.warn("[muse-chrome] clearUnsentDraft failed");
+      return false;
     }
   }
 
@@ -1397,6 +2425,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       getResolvedThreadId?: () => string | null;
       isAlreadyAcked?: () => boolean;
       onBeforeClickSend?: () => void;
+      onDispatchAttempt?: () => void;
     },
   ): Promise<void> {
     signal.throwIfAborted();
@@ -1567,6 +2596,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
 
     let dispatchStarted = false;
     const markDispatch = () => {
+      opts?.onDispatchAttempt?.();
       if (!dispatchStarted) {
         dispatchStarted = true;
         opts?.onBeforeClickSend?.();
@@ -1654,18 +2684,19 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       return validateSendAcceptance(raw);
     };
 
-    const waitForAckAfterStop = async (): Promise<void> => {
+    const waitForAckAfterStop = async (): Promise<boolean> => {
       const deadline = Date.now() + 1_500;
       while (Date.now() < deadline) {
         signal.throwIfAborted();
-        if (opts?.isAlreadyAcked?.()) return;
+        if (opts?.isAlreadyAcked?.()) return true;
         const check = await readSendAcceptance();
-        if (check.status === "accepted") return;
+        if (check.status === "accepted") return true;
         if (check.status === "navigated") {
           throw new Error("Tab Chrome GUI đã chuyển trang trong khi gửi tin nhắn.");
         }
         await new Promise((r) => setTimeout(r, 150));
       }
+      return false;
     };
 
     const handleStatus = async (acc: SendAcceptance, afterDispatch: boolean): Promise<boolean> => {
@@ -1679,9 +2710,13 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       if (acc.status === "busy_stop") {
         if (opts?.isAlreadyAcked?.()) return true;
         if (afterDispatch) {
-          // N1: Stop appeared after dispatch before textarea cleared -> do NOT retry or fail!
-          await waitForAckAfterStop();
-          return true;
+          // N1: Stop appeared after dispatch before textarea cleared -> wait briefly; if Stop vanished
+          // and draft is still pending unchanged, let retry/fail logic run instead of hanging forever.
+          const confirmed = await waitForAckAfterStop();
+          if (confirmed) return true;
+          const afterWait = await readSendAcceptance();
+          if (afterWait.status === "accepted" || afterWait.status === "busy_stop") return true;
+          return false;
         }
         throw new Error("Muse đang ở trạng thái Stop trước khi gửi; dừng để tránh xung đột.");
       }
@@ -2104,6 +3139,8 @@ export class ChromeCdpMuseTransport implements MuseTransport {
     cb: MuseTurnTransportCallbacks,
   ): Promise<{ threadId: string | null; text: string }> {
     req.signal.throwIfAborted();
+    await this.pauseIdleWatchForTurn();
+    try {
     const client = await this.ensureClient();
     await this.navigateToTargetThread(client, req.threadId, req.signal);
 
@@ -2114,13 +3151,23 @@ export class ChromeCdpMuseTransport implements MuseTransport {
     let preExistingIds = new Set<string>();
     const expectedPromptRaw = req.prompt.replace(/\r\n/g, "\n");
     const expectedPromptFullNorm = req.prompt.replace(/\s+/g, " ").trim();
+    const expectedPromptHash = hashNormalizedPrompt(expectedPromptFullNorm);
     const expectedPromptNorm = expectedPromptFullNorm.slice(0, 120);
     const expectedAttachmentNames = (req.attachments ?? []).map((a) => a.filename);
     let sentUserMsgId: string | null = null;
+    let confirmedUserAck = false;
+    let confirmedMsgId: string | null = null;
+    let confirmedOnThreadId: string | null = null;
     let lastKnownSentUserDomIndex: number | null = null;
     let sendInitiated = false;
+    let dispatchState: "idle" | "dispatched" | "acked" | "delivery_unknown" = "idle";
+    let dispatchAt = 0;
+    let watchdogTriggered = false;
+    let watchdogTimer: NodeJS.Timeout | null = null;
     let sentAckKey = "";
     const reportedForeignIds = new Set<string>();
+    let baselineSidebar: { rows: SidebarRowSummary[]; switcherUnread: boolean } | null = null;
+    const seenSidebarKeys = new Set<string>();
     let emittedText = "";
     let finalText = "";
     const seenMediaSrcs = new Set<string>();
@@ -2169,6 +3216,131 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       settleError = err;
       turnAbort.abort(err);
       rejectDone?.(err);
+    };
+
+    const isActiveNewAssistant = (a: DomAssistantItem): boolean =>
+      a.busy ||
+      a.streaming ||
+      a.markdown.trim().length > 0 ||
+      a.imageSrcs.length > 0 ||
+      a.bgTaskState === "working";
+    const maxPreAckWallMs =
+      this.postDispatchAckTimeoutMs >= 5_000
+        ? Math.max(this.postDispatchAckTimeoutMs * 4, 48_000)
+        : Math.max(this.postDispatchAckTimeoutMs * 4, 1_500);
+
+    const runWatchdogReconcile = async () => {
+      if (watchdogTriggered || done || dispatchState !== "dispatched") return;
+      watchdogTriggered = true;
+      // H7: Freeze admission immediately while reconciling latest DOM state
+      dispatchState = "delivery_unknown";
+      try {
+        const rawFresh = await client
+          .evaluate<unknown>(
+            "window.__kstudio_muse_snapshot ? window.__kstudio_muse_snapshot() : null",
+          )
+          .catch(() => null);
+        if (done) return;
+        const fresh = parseAndValidateDomSnapshot(rawFresh, bridgeToken, false);
+        if (fresh) {
+          const freshUsers = fresh.userItems.filter((u) => !preExistingIds.has(u.id));
+          const freshAssistants = fresh.assistantItems.filter((a) => !preExistingIds.has(a.id));
+          const hasConfirmedNow = freshUsers.some((u) =>
+            matchesConfirmedPrompt(u, expectedPromptFullNorm, expectedPromptHash),
+          );
+          if (
+            fresh.hasStop ||
+            freshAssistants.some(isActiveNewAssistant) ||
+            hasConfirmedNow
+          ) {
+            dispatchState = "dispatched";
+            watchdogTriggered = false;
+            dispatchAt = Date.now();
+            evaluateSnapshot(fresh, false);
+            return;
+          }
+        }
+        const cleared = await this.clearUnsentDraft(client, {
+          expectedThreadId: req.threadId ?? null,
+          expectedPromptRaw,
+          expectedAttachmentNames,
+        });
+        if (done) return;
+        // R2-H2: Final post-cleanup reconcile before reporting safe-to-retry
+        const rawAfter = await client
+          .evaluate<unknown>(
+            "window.__kstudio_muse_snapshot ? window.__kstudio_muse_snapshot() : null",
+          )
+          .catch(() => null);
+        if (done) return;
+        const afterSnap = parseAndValidateDomSnapshot(rawAfter, bridgeToken, false);
+        const afterUsers = afterSnap
+          ? afterSnap.userItems.filter((u) => !preExistingIds.has(u.id))
+          : [];
+        const afterAssistants = afterSnap
+          ? afterSnap.assistantItems.filter((a) => !preExistingIds.has(a.id))
+          : [];
+        const afterConfirmed = afterUsers.some((u) =>
+          matchesConfirmedPrompt(u, expectedPromptFullNorm, expectedPromptHash),
+        );
+        if (
+          afterSnap &&
+          (afterSnap.hasStop || afterAssistants.some(isActiveNewAssistant) || afterConfirmed)
+        ) {
+          dispatchState = "dispatched";
+          watchdogTriggered = false;
+          dispatchAt = Date.now();
+          evaluateSnapshot(afterSnap, false);
+          return;
+        }
+        if (cleared && afterUsers.length === 0) {
+          finishErr(
+            new Error(
+              "Muse không phản hồi sau khi bấm gửi (có thể kết nối Noise WS đang gián đoạn / 502). Draft chưa gửi đã được dọn sạch — bạn có thể gửi lại.",
+            ),
+          );
+        } else {
+          finishErr(
+            new Error(
+              "Trạng thái gửi tin nhắn sang Muse không xác định (hết thời gian chờ xác nhận). Hãy kiểm tra thread trên Muse trước khi gửi lại để tránh gửi trùng.",
+            ),
+          );
+        }
+      } catch {
+        if (!done) {
+          finishErr(
+            new Error(
+              "Trạng thái gửi tin nhắn sang Muse không xác định (hết thời gian chờ xác nhận). Hãy kiểm tra thread trên Muse trước khi gửi lại để tránh gửi trùng.",
+            ),
+          );
+        }
+      }
+    };
+
+    const startWatchdogTimer = () => {
+      if (watchdogTimer) return;
+      const tickMs = Math.min(250, Math.max(40, Math.floor(this.postDispatchAckTimeoutMs / 4)));
+      watchdogTimer = setInterval(() => {
+        if (done || !sendInitiated || watchdogTriggered || dispatchState !== "dispatched") return;
+        if (confirmedUserAck && resolvedThreadId !== null) return;
+        const nowTick = Date.now();
+        const wallElapsed = dispatchAt > 0 ? nowTick - dispatchAt : 0;
+        const wallExpired = wallElapsed >= maxPreAckWallMs;
+        if (!wallExpired) {
+          if (latestSnap?.hasStop) return;
+          const hasActiveAssistant = Boolean(
+            latestSnap?.assistantItems.some(
+              (a) => !preExistingIds.has(a.id) && isActiveNewAssistant(a),
+            ),
+          );
+          if (hasActiveAssistant) return;
+        }
+        const refAt = Math.max(dispatchAt, stopDisappearedAt);
+        if (wallExpired || (refAt > 0 && nowTick - refAt >= this.postDispatchAckTimeoutMs)) {
+          void runWatchdogReconcile();
+        }
+      }, tickMs);
+      watchdogTimer.unref?.();
     };
 
     const pumpMediaQueue = () => {
@@ -2227,28 +3399,100 @@ export class ChromeCdpMuseTransport implements MuseTransport {
 
       const userItems = Array.isArray(snap.userItems) ? snap.userItems : [];
       const assistantItems = Array.isArray(snap.assistantItems) ? snap.assistantItems : [];
-      // Absorb late-hydrated history while still before first send dispatch (H5)
+      // Absorb late-hydrated history & sidebar baseline while still before first send dispatch (H5)
       if (!sendInitiated) {
         for (const u of userItems) preExistingIds.add(u.id);
         for (const a of assistantItems) preExistingIds.add(a.id);
+        if (snap.sidebarRows && snap.sidebarRows.length > 0) {
+          baselineSidebar = {
+            rows: snap.sidebarRows,
+            switcherUnread: Boolean(snap.switcherUnread),
+          };
+        }
         return;
+      }
+
+      if (baselineSidebar && snap.sidebarRows && snap.sidebarRows.length > 0) {
+        const sidebarEvents = detectSidebarIntrusion(
+          baselineSidebar,
+          { rows: snap.sidebarRows, switcherUnread: Boolean(snap.switcherUnread) },
+          {
+            isCreatingNewThread: !req.threadId,
+            pendingNewThreadExpired:
+              dispatchAt > 0 && Date.now() - dispatchAt > PENDING_NEW_THREAD_GRACE_MS,
+            isIdle: false,
+            seenEventKeys: seenSidebarKeys,
+          },
+        );
+        for (const sev of sidebarEvents) {
+          this.onForeignActivity?.(sev);
+        }
       }
 
       const newUsers = userItems.filter((u) => !preExistingIds.has(u.id));
       if (newUsers.length > 0) {
         if (!sentUserMsgId) {
-          const matched = newUsers.find((u) => matchesExpectedPrompt(u.textPreview, expectedPromptNorm));
-          if (matched) {
-            sentUserMsgId = matched.id;
-          } else if (newUsers.length === 1 && newUsers[0]!.busy && (newUsers[0]!.textPreview ?? "").trim() === "") {
-            // Single optimistic busy bubble while text is not yet hydrated
-            sentUserMsgId = newUsers[0]!.id;
+          // R2-C1: Only set confirmedUserAck when BOTH strict full-content match AND resolvedThreadId exist in the SAME snapshot
+          const strictMatch = newUsers.find((u) =>
+            matchesConfirmedPrompt(u, expectedPromptFullNorm, expectedPromptHash),
+          );
+          if (strictMatch) {
+            sentUserMsgId = strictMatch.id;
+            if (resolvedThreadId !== null) {
+              confirmedUserAck = true;
+              confirmedMsgId = strictMatch.id;
+              confirmedOnThreadId = resolvedThreadId;
+            }
+          } else {
+            const matched = newUsers.find((u) =>
+              matchesExpectedPrompt(u.textPreview, expectedPromptNorm),
+            );
+            if (matched) {
+              sentUserMsgId = matched.id;
+            } else if (
+              newUsers.length === 1 &&
+              newUsers[0]!.busy &&
+              (newUsers[0]!.textPreview ?? "").trim() === ""
+            ) {
+              // Single optimistic busy bubble while text is not yet hydrated (NOT confirmed for MCP admission)
+              sentUserMsgId = newUsers[0]!.id;
+            }
           }
         } else if (newUsers.length === 1 && newUsers[0]!.id !== sentUserMsgId) {
           // Muse SPA replaces the temporary optimistic data-message-id in-place with the server UUID.
           const candidate = newUsers[0]!;
-          if (matchesExpectedPrompt(candidate.textPreview, expectedPromptNorm)) {
+          if (
+            resolvedThreadId !== null &&
+            matchesConfirmedPrompt(candidate, expectedPromptFullNorm, expectedPromptHash)
+          ) {
             sentUserMsgId = candidate.id;
+            confirmedUserAck = true;
+            confirmedMsgId = candidate.id;
+            confirmedOnThreadId = resolvedThreadId;
+          } else if (matchesExpectedPrompt(candidate.textPreview, expectedPromptNorm)) {
+            sentUserMsgId = candidate.id;
+            confirmedUserAck = false;
+            confirmedMsgId = null;
+            confirmedOnThreadId = null;
+          }
+        } else if (
+          !confirmedUserAck ||
+          confirmedMsgId !== sentUserMsgId ||
+          confirmedOnThreadId !== resolvedThreadId
+        ) {
+          const selfBubble = newUsers.find((u) => u.id === sentUserMsgId);
+          if (
+            resolvedThreadId !== null &&
+            selfBubble &&
+            matchesConfirmedPrompt(selfBubble, expectedPromptFullNorm, expectedPromptHash)
+          ) {
+            confirmedUserAck = true;
+            confirmedMsgId = selfBubble.id;
+            confirmedOnThreadId = resolvedThreadId;
+          } else if (confirmedOnThreadId !== null && confirmedOnThreadId !== resolvedThreadId) {
+            confirmedUserAck = false;
+            confirmedMsgId = null;
+            confirmedOnThreadId = null;
           }
         }
         for (const u of newUsers) {
@@ -2256,20 +3500,33 @@ export class ChromeCdpMuseTransport implements MuseTransport {
             reportedForeignIds.add(u.id);
             this.onForeignActivity?.({
               kind: "foreign_message",
+              severity: "critical",
               threadId: resolvedThreadId,
               messageId: u.id,
+              reason: "Phát hiện tin nhắn người dùng lạ chèn vào cùng thread Muse đang chạy.",
             });
           }
         }
       }
-      if (sentUserMsgId && resolvedThreadId) {
-        const ackKey = `${resolvedThreadId}:${sentUserMsgId}`;
-        if (ackKey !== sentAckKey) {
+      if (sentUserMsgId) {
+        const identityConfirmed =
+          confirmedUserAck &&
+          resolvedThreadId !== null &&
+          confirmedMsgId === sentUserMsgId &&
+          confirmedOnThreadId === resolvedThreadId;
+        const canConfirmNow = identityConfirmed && dispatchState === "dispatched";
+        const ackConfirmed = identityConfirmed && (canConfirmNow || dispatchState === "acked");
+        if (canConfirmNow) {
+          dispatchState = "acked";
+        }
+        const ackKey = resolvedThreadId ? `${resolvedThreadId}:${sentUserMsgId}:${ackConfirmed ? "c" : "u"}` : "";
+        if (resolvedThreadId && ackKey !== sentAckKey) {
           sentAckKey = ackKey;
           cb.onUserMessageAck?.({
             threadId: resolvedThreadId,
             messageId: sentUserMsgId,
             vmId: "chrome-cdp",
+            confirmed: Boolean(ackConfirmed),
           });
         }
       }
@@ -2279,6 +3536,24 @@ export class ChromeCdpMuseTransport implements MuseTransport {
         stopDisappearedAt = 0;
       } else if (sawStop && stopDisappearedAt === 0) {
         stopDisappearedAt = now;
+      }
+
+      // H7/H8/R2-H3: Watchdog also fires from snapshot ticks if threshold or wall ceiling elapsed
+      const wallElapsedSnap = dispatchAt > 0 ? now - dispatchAt : 0;
+      const wallExpiredSnap = wallElapsedSnap >= maxPreAckWallMs;
+      if (
+        sendInitiated &&
+        dispatchState === "dispatched" &&
+        !(confirmedUserAck && resolvedThreadId !== null) &&
+        !watchdogTriggered &&
+        (wallExpiredSnap ||
+          (!snap.hasStop &&
+            !assistantItems.some((a) => !preExistingIds.has(a.id) && isActiveNewAssistant(a)) &&
+            Math.max(dispatchAt, stopDisappearedAt) > 0 &&
+            now - Math.max(dispatchAt, stopDisappearedAt) >= this.postDispatchAckTimeoutMs))
+      ) {
+        void runWatchdogReconcile();
+        return;
       }
 
       // Strict pre-ACK gate (H5): do not emit deltas, fetch media, track bg tasks, or settle before user message ACK
@@ -2403,7 +3678,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
         resolvedThreadId !== null &&
         (hasCurrentAssistant ||
           sawTerminalBgTaskAfterCooldown ||
-          (sawStop && sentUserMsgId !== null && stopDisappearedAt > 0 && now - stopDisappearedAt >= this.promotionGraceMs)) &&
+          (sawStop && confirmedUserAck && stopDisappearedAt > 0 && now - stopDisappearedAt >= this.promotionGraceMs)) &&
         !snap.hasStop &&
         !anyBusy &&
         !anyStreaming &&
@@ -2444,16 +3719,28 @@ export class ChromeCdpMuseTransport implements MuseTransport {
           ...initialSnap.userItems.map((u) => u.id),
           ...initialSnap.assistantItems.map((a) => a.id),
         ]);
+        if (initialSnap.sidebarRows && initialSnap.sidebarRows.length > 0) {
+          baselineSidebar = {
+            rows: initialSnap.sidebarRows,
+            switcherUnread: Boolean(initialSnap.switcherUnread),
+          };
+        }
       }
 
       unsubBinding = client.onEvent("Runtime.bindingCalled", (params) => {
         if (params.name !== DOM_BINDING_NAME || typeof params.payload !== "string") return;
+        let valid: MuseDomSnapshot | null = null;
         try {
           const parsed = JSON.parse(params.payload);
-          const valid = parseAndValidateDomSnapshot(parsed, bridgeToken, true);
-          if (valid) evaluateSnapshot(valid, true);
+          valid = parseAndValidateDomSnapshot(parsed, bridgeToken, true);
         } catch {
-          // ignore malformed payload
+          return;
+        }
+        if (!valid) return;
+        try {
+          evaluateSnapshot(valid, true);
+        } catch (err) {
+          console.warn("[muse-chrome] turn snapshot handler error:", sanitizeIdleWatchReason(err));
         }
       });
 
@@ -2498,9 +3785,21 @@ export class ChromeCdpMuseTransport implements MuseTransport {
         expectedPromptRaw,
         expectedAttachmentNames,
         getResolvedThreadId: () => resolvedThreadId,
-        isAlreadyAcked: () => Boolean(sentUserMsgId || sawStop || done),
+        isAlreadyAcked: () =>
+          Boolean(
+            (confirmedUserAck && resolvedThreadId !== null) ||
+              dispatchState === "delivery_unknown" ||
+              latestSnap?.hasStop ||
+              done,
+          ),
+        onDispatchAttempt: () => {
+          dispatchAt = Date.now();
+        },
         onBeforeClickSend: () => {
           sendInitiated = true;
+          dispatchState = "dispatched";
+          dispatchAt = Date.now();
+          startWatchdogTimer();
           cb.onSendStarted?.({ threadId: resolvedThreadId, vmId: "chrome-cdp" });
         },
       });
@@ -2534,6 +3833,10 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       return { threadId: resolvedThreadId, text: finalText };
     } finally {
       if (heartbeat) clearInterval(heartbeat);
+      if (watchdogTimer) {
+        clearInterval(watchdogTimer);
+        watchdogTimer = null;
+      }
       unsubBinding?.();
       unsubNav?.();
       req.signal.removeEventListener("abort", onAbort);
@@ -2557,9 +3860,14 @@ export class ChromeCdpMuseTransport implements MuseTransport {
         .catch(() => {});
       await client.send("Runtime.removeBinding", { name: DOM_BINDING_NAME }).catch(() => {});
     }
+    } finally {
+      this.resumeIdleWatchAfterTurn();
+    }
   }
 
   async close(): Promise<void> {
+    this.closed = true;
+    await this.stopIdleWatch().catch(() => {});
     const old = this.client;
     this.client = null;
     if (old) {

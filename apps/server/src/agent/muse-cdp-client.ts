@@ -142,7 +142,10 @@ export class CdpClient {
     return this.targetId;
   }
 
-  async connectToMusePage(opts?: { museOrigin?: string }): Promise<CdpPageConnectionInfo> {
+  async connectToMusePage(opts?: {
+    museOrigin?: string;
+    attachOnly?: boolean;
+  }): Promise<CdpPageConnectionInfo> {
     if (this.connectPromise) {
       return this.connectPromise;
     }
@@ -157,10 +160,11 @@ export class CdpClient {
   }
 
   private async connectToMusePageInternal(
-    opts: { museOrigin?: string } | undefined,
+    opts: { museOrigin?: string; attachOnly?: boolean } | undefined,
     gen: number,
   ): Promise<CdpPageConnectionInfo> {
     const museOrigin = (opts?.museOrigin ?? "https://muse.ai").replace(/\/+$/, "");
+    const attachOnly = Boolean(opts?.attachOnly);
     if (!isAllowedMuseUrl(`${museOrigin}/`)) {
       throw new Error(`Invalid Muse origin: ${museOrigin}`);
     }
@@ -175,6 +179,9 @@ export class CdpClient {
       await this.close();
       if (this.connectGen !== gen) {
         throw new Error("CDP connection superseded.");
+      }
+      if (attachOnly) {
+        throw new Error("Chưa có tab Muse nào đang mở trên Chrome GUI.");
       }
     }
 
@@ -193,12 +200,16 @@ export class CdpClient {
       throw new Error("CDP connection aborted.");
     }
     const pageTargets = targets.filter((t) => t.type === "page" && t.webSocketDebuggerUrl);
-    const target =
+    const museTarget =
       pageTargets.find((t) => isAllowedMuseUrl(t.url)) ??
-      pageTargets.find((t) => isCheckpointUrl(t.url)) ??
-      pageTargets[0];
+      pageTargets.find((t) => isCheckpointUrl(t.url));
+    const target = attachOnly ? museTarget : (museTarget ?? pageTargets[0]);
     if (!target || !target.webSocketDebuggerUrl) {
-      throw new Error("Không tìm thấy tab trình duyệt nào trên CDP endpoint.");
+      throw new Error(
+        attachOnly
+          ? "Chưa có tab Muse nào đang mở trên Chrome GUI."
+          : "Không tìm thấy tab trình duyệt nào trên CDP endpoint.",
+      );
     }
 
     const safeWsUrl = rewriteWsToLoopback(target.webSocketDebuggerUrl, this.cdpUrl);
@@ -220,6 +231,10 @@ export class CdpClient {
     let currentUrl = target.url ?? "";
     let currentTitle = target.title ?? "";
     if (!isAllowedMuseUrl(currentUrl) && !isCheckpointUrl(currentUrl)) {
+      if (attachOnly) {
+        await this.close();
+        throw new Error("Chưa có tab Muse nào đang mở trên Chrome GUI.");
+      }
       await this.send("Page.navigate", { url: `${museOrigin}/` });
       const deadline = Date.now() + 15_000;
       while (Date.now() < deadline) {

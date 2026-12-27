@@ -13,8 +13,12 @@ import {
   MUSE_DOM_SELECTORS,
   MuseChromeCheckpointError,
   computeStableDelta,
+  detectSidebarIntrusion,
 } from "../../dist/agent/muse-chrome-transport.js";
 import { MuseService, MuseThreadNotFoundError } from "../../dist/agent/muse.js";
+import { MuseAuditStore } from "../../dist/agent/muse-watcher.js";
+import { openStudioDatabase } from "../../dist/db/database.js";
+import { NotificationService } from "../../dist/notifications/service.js";
 import { resolveMuseMcpContext } from "../../dist/extensions/manager.js";
 
 const HOST = "agent.dounus.id.vn";
@@ -184,21 +188,32 @@ test("ChromeCdpMuseTransport streams new side-thread across /thread/new promotio
   const imgUrl = "https://muse.ai/fake-chart.png";
   const fakePngB64 = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).toString("base64");
 
-  const makeSnap = (over = {}) => ({
-    bridgeToken,
-    url: curUrl,
-    path: curPath,
-    threadId: curPath.startsWith(`/thread/${threadUuid}`) ? threadUuid : null,
-    routeKey: curRouteKey,
-    slotState: "closed",
-    hasStop: false,
-    hasLogin: false,
-    connStatus: "",
-    unreadCount: 0,
-    userItems: [],
-    assistantItems: [],
-    ...over,
-  });
+  let latestSnap = null;
+  const makeSnap = (over = {}) => {
+    const snap = {
+      bridgeToken,
+      url: curUrl,
+      path: curPath,
+      threadId: curPath.startsWith(`/thread/${threadUuid}`) ? threadUuid : null,
+      routeKey: curRouteKey,
+      slotState: "closed",
+      hasStop: false,
+      hasLogin: false,
+      connStatus: "",
+      unreadCount: 0,
+      userItems: [],
+      assistantItems: [],
+      ...over,
+    };
+    return snap;
+  };
+  const emitSnap = (over = {}) => {
+    latestSnap = makeSnap(over);
+    lastEmit("Runtime.bindingCalled", {
+      name: "__kstudio_dom_event",
+      payload: JSON.stringify(latestSnap),
+    });
+  };
 
   let draftTransitionPolls = 0;
   const srv = await createFakeCdpServer({
@@ -248,15 +263,10 @@ test("ChromeCdpMuseTransport streams new side-thread across /thread/new promotio
         if (expr.includes("chat_send_message") && expr.includes(".click()")) {
           // Simulate Phase 0 sequence: Stop -> transient closed slot -> URL promotion -> bubble1 -> MCP pause -> bubble2 + media -> settle
           setTimeout(() => {
-            lastEmit("Runtime.bindingCalled", {
-              name: "__kstudio_dom_event",
-              payload: JSON.stringify(
-                makeSnap({
-                  slotState: "open",
-                  hasStop: true,
-                  userItems: [{ id: "u-1", busy: true }],
-                }),
-              ),
+            emitSnap({
+              slotState: "open",
+              hasStop: true,
+              userItems: [{ id: "u-1", busy: true }],
             });
           }, 20);
           // Transient 120ms "closed" slot gap right when /thread/new promotes to /thread/<UUID>
@@ -264,89 +274,64 @@ test("ChromeCdpMuseTransport streams new side-thread across /thread/new promotio
             curPath = `/thread/${threadUuid}`;
             curUrl = `https://muse.ai/thread/${threadUuid}`;
             curRouteKey = "thread";
-            lastEmit("Runtime.bindingCalled", {
-              name: "__kstudio_dom_event",
-              payload: JSON.stringify(
-                makeSnap({
-                  slotState: "closed",
-                  hasStop: false,
-                  userItems: [{ id: "u-1", busy: false }],
-                }),
-              ),
+            emitSnap({
+              slotState: "closed",
+              hasStop: false,
+              userItems: [{ id: "u-1", busy: false, textPreview: "xin chào muse" }],
             });
           }, 60);
           // Bubble 1 streaming
           setTimeout(() => {
-            lastEmit("Runtime.bindingCalled", {
-              name: "__kstudio_dom_event",
-              payload: JSON.stringify(
-                makeSnap({
-                  slotState: "open",
-                  hasStop: true,
-                  userItems: [{ id: "u-1", busy: false }],
-                  assistantItems: [
-                    { id: "a-1", turnId: "t-1", busy: true, streaming: true, markdown: "Đang check **repo", imageSrcs: [] },
-                  ],
-                }),
-              ),
+            emitSnap({
+              slotState: "open",
+              hasStop: true,
+              userItems: [{ id: "u-1", busy: false, textPreview: "xin chào muse" }],
+              assistantItems: [
+                { id: "a-1", turnId: "t-1", busy: true, streaming: true, markdown: "Đang check **repo", imageSrcs: [] },
+              ],
             });
           }, 120);
           // Bubble 1 pauses during MCP call (even with Stop briefly false, inFlight=1 prevents settle!)
           setTimeout(() => {
             mcpState = { inFlight: 1, lastFinishedAt: 0 };
-            lastEmit("Runtime.bindingCalled", {
-              name: "__kstudio_dom_event",
-              payload: JSON.stringify(
-                makeSnap({
-                  slotState: "closed",
-                  hasStop: false,
-                  userItems: [{ id: "u-1", busy: false }],
-                  assistantItems: [
-                    { id: "a-1", turnId: "t-1", busy: false, streaming: false, markdown: "Đang check **repo**", imageSrcs: [] },
-                  ],
-                }),
-              ),
+            emitSnap({
+              slotState: "closed",
+              hasStop: false,
+              userItems: [{ id: "u-1", busy: false, textPreview: "xin chào muse" }],
+              assistantItems: [
+                { id: "a-1", turnId: "t-1", busy: false, streaming: false, markdown: "Đang check **repo**", imageSrcs: [] },
+              ],
             });
           }, 180);
           // MCP finishes, foreign user msg injected, then bubble 2 + image arrives
           setTimeout(() => {
             mcpState = { inFlight: 0, lastFinishedAt: Date.now() };
-            lastEmit("Runtime.bindingCalled", {
-              name: "__kstudio_dom_event",
-              payload: JSON.stringify(
-                makeSnap({
-                  slotState: "open",
-                  hasStop: true,
-                  userItems: [
-                    { id: "u-1", busy: false },
-                    { id: "u-foreign", busy: false },
-                  ],
-                  assistantItems: [
-                    { id: "a-1", turnId: "t-1", busy: false, streaming: false, markdown: "Đang check **repo**", imageSrcs: [] },
-                    { id: "a-2", turnId: "t-1", busy: false, streaming: false, markdown: "Xong rồi!", imageSrcs: [imgUrl] },
-                  ],
-                }),
-              ),
+            emitSnap({
+              slotState: "open",
+              hasStop: true,
+              userItems: [
+                { id: "u-1", busy: false, textPreview: "xin chào muse" },
+                { id: "u-foreign", busy: false },
+              ],
+              assistantItems: [
+                { id: "a-1", turnId: "t-1", busy: false, streaming: false, markdown: "Đang check **repo**", imageSrcs: [] },
+                { id: "a-2", turnId: "t-1", busy: false, streaming: false, markdown: "Xong rồi!", imageSrcs: [imgUrl] },
+              ],
             });
           }, 340);
           // Final settled state
           setTimeout(() => {
-            lastEmit("Runtime.bindingCalled", {
-              name: "__kstudio_dom_event",
-              payload: JSON.stringify(
-                makeSnap({
-                  slotState: "closed",
-                  hasStop: false,
-                  userItems: [
-                    { id: "u-1", busy: false },
-                    { id: "u-foreign", busy: false },
-                  ],
-                  assistantItems: [
-                    { id: "a-1", turnId: "t-1", busy: false, streaming: false, markdown: "Đang check **repo**", imageSrcs: [] },
-                    { id: "a-2", turnId: "t-1", busy: false, streaming: false, markdown: "Xong rồi!", imageSrcs: [imgUrl] },
-                  ],
-                }),
-              ),
+            emitSnap({
+              slotState: "closed",
+              hasStop: false,
+              userItems: [
+                { id: "u-1", busy: false, textPreview: "xin chào muse" },
+                { id: "u-foreign", busy: false },
+              ],
+              assistantItems: [
+                { id: "a-1", turnId: "t-1", busy: false, streaming: false, markdown: "Đang check **repo**", imageSrcs: [] },
+                { id: "a-2", turnId: "t-1", busy: false, streaming: false, markdown: "Xong rồi!", imageSrcs: [imgUrl] },
+              ],
             });
           }, 420);
           return { result: { value: true } };
@@ -355,7 +340,7 @@ test("ChromeCdpMuseTransport streams new side-thread across /thread/new promotio
           return { result: { value: { ok: true, mime: "image/png", b64: fakePngB64, bytes: 8 } } };
         }
         if (expr.includes("__kstudio_muse_snapshot")) {
-          return { result: { value: makeSnap() } };
+          return { result: { value: latestSnap ?? makeSnap() } };
         }
         return { result: { value: { url: curUrl, title: "Chat — Muse" } } };
       }
@@ -3669,3 +3654,1975 @@ test("Fix #2: studio_get_context strips all remaining resolveMuseMcpContext leas
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("P0-1: Lease admission state machine on real ChromeCdpMuseTransport denies preparing/waiting_for_ack/prefix/null-thread/legacy-clean/turn-switch/draining/closed", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "ts-muse-p0-1-"));
+  const projDir = path.join(dir, "proj");
+  const { mkdirSync } = await import("node:fs");
+  mkdirSync(projDir, { recursive: true });
+  writeFileSync(path.join(projDir, "admission.txt"), "hello admission\n", "utf8");
+  const db = openStudioDatabase(path.join(dir, "studio.db"));
+
+  let curUrl = "https://muse.ai/";
+  let curPath = "/";
+  let curRouteKey = "main";
+  let bridgeToken = "";
+  let idleToken = "";
+  let lastEmit = null;
+  let waitReadyHit = false;
+  let releaseWaitReady = null;
+  let sendClickHit = false;
+  let releaseSendClick = null;
+  let sendAccepted = false;
+  const threadUuid = "44444444-5555-4666-8777-888888888888";
+  const longPrompt = `xin chào admission ${"A".repeat(42)}`;
+  const prefixCollision = `xin chào admission ${"A".repeat(21)}DIFF`;
+
+  const makeSnap = (over = {}) => ({
+    bridgeToken,
+    url: curUrl,
+    path: curPath,
+    threadId: curPath.startsWith(`/thread/${threadUuid}`) ? threadUuid : null,
+    routeKey: curRouteKey,
+    slotState: "closed",
+    hasStop: false,
+    hasLogin: false,
+    connStatus: "",
+    unreadCount: 0,
+    userItems: [],
+    assistantItems: [],
+    sidebarRows: [],
+    switcherUnread: false,
+    ...over,
+  });
+  const makeIdleSnap = (token = idleToken) => ({
+    bridgeToken: token,
+    url: curUrl,
+    path: curPath,
+    hasLogin: false,
+    sidebarRows: [],
+    switcherUnread: false,
+    mainUserIds: [],
+  });
+
+  const srv = await createFakeCdpServer({
+    getUrl: () => curUrl,
+    onCommand: async (method, params, { emit }) => {
+      lastEmit = emit;
+      if (method === "Runtime.evaluate") {
+        const expr = params.expression || "";
+        if (expr.includes("__kstudio_idle_watch_cleanup") && !expr.includes("if (typeof window.__kstudio_idle_watch_cleanup === 'function')")) {
+          const tm = expr.match(/"bridgeToken":"([a-f0-9]+)"/);
+          if (tm) idleToken = tm[1];
+          return { result: { value: makeIdleSnap(idleToken) } };
+        }
+        if (expr.includes("__kstudio_idle_watch_snapshot")) {
+          return { result: { value: makeIdleSnap(idleToken) } };
+        }
+        if (expr.includes("shellReady") && expr.includes("hasComposeBtn")) {
+          return {
+            result: {
+              value: { url: curUrl, path: curPath, hasLogin: false, shellReady: true, hasTextarea: true, hasComposeBtn: true, routeKey: curRouteKey, msgCount: 0, hasStop: false },
+            },
+          };
+        }
+        if (expr.includes("__kstudio_muse_bridge_cleanup") && !expr.includes("if (typeof window.__kstudio_muse_bridge_cleanup === 'function')")) {
+          const tm = expr.match(/"bridgeToken":"([a-f0-9]+)"/);
+          if (tm) bridgeToken = tm[1];
+          return { result: { value: makeSnap() } };
+        }
+        if (expr.includes("hatch-chat-compose") && expr.includes(".click()")) {
+          curPath = "/thread/new";
+          curUrl = "https://muse.ai/thread/new";
+          curRouteKey = "draft";
+          return { result: { value: true } };
+        }
+        if (expr.includes("HTMLTextAreaElement.prototype")) {
+          return { result: { value: { ok: true, msgCount: 0 } } };
+        }
+        if (expr.includes("__kstudio_wait_send_ready")) {
+          waitReadyHit = true;
+          if (releaseWaitReady === null) {
+            await new Promise((r) => {
+              releaseWaitReady = r;
+            });
+          }
+          return { result: { value: true } };
+        }
+        if (expr.includes("__kstudio_check_send_accepted")) {
+          if (sendAccepted) return { result: { value: { status: "accepted" } } };
+          return {
+            result: {
+              value: {
+                status: "pending",
+                taMissing: false,
+                msgCount: 0,
+                msgCountIncreased: false,
+                slotOpen: true,
+                sendEnabled: true,
+                draftMatches: true,
+                hasRect: true,
+                x: 100,
+                y: 100,
+              },
+            },
+          };
+        }
+        if (expr.includes("chat_send_message") && expr.includes(".click()")) {
+          sendClickHit = true;
+          await new Promise((r) => {
+            releaseSendClick = r;
+          });
+          sendAccepted = true;
+          return { result: { value: true } };
+        }
+        if (expr.includes("__kstudio_muse_snapshot")) {
+          return { result: { value: makeSnap() } };
+        }
+        return { result: { value: { url: curUrl, title: "Chat — Muse" } } };
+      }
+      return {};
+    },
+  });
+
+  const service = new MuseService({
+    configDir: dir,
+    db,
+    token: GLOBAL_TOKEN,
+    allowedHostSet: new Set([HOST]),
+    sf: { fsRequest: async () => ({ ok: false, error: "unused" }) },
+  });
+  const app = new Hono();
+  service.registerApiRoutes(app);
+  app.all("/muse-mcp", (c) => service.handleMcpRequest(c));
+  const mcpCall = (token, body) =>
+    app.request("/muse-mcp", {
+      method: "POST",
+      headers: { host: HOST, "content-type": "application/json", authorization: `Bearer ${token}` },
+      body: JSON.stringify(body),
+    });
+
+  try {
+    const created = await (
+      await app.request("/api/muse/accounts", {
+        method: "POST",
+        headers: { host: HOST, "content-type": "application/json" },
+        body: JSON.stringify({ label: "P0-1", transport: "chrome-cdp", cdpUrl: srv.cdpUrl }),
+      })
+    ).json();
+    const accId = created.account.id;
+    const tok = (
+      await (await app.request(`/api/muse/accounts/${accId}/token/reveal`, { method: "POST", headers: { host: HOST } })).json()
+    ).token;
+
+    const turnPromise = service.runTurn({
+      sessionId: "s-p0-1",
+      turnId: "t-p0-1",
+      accountId: accId,
+      node: "vps",
+      base: "proj",
+      projectId: "p-1",
+      projectName: "P01",
+      prompt: longPrompt,
+      writable: false,
+      sf: {
+        fsRequest: async (_node, req) => {
+          if (req.op === "read") {
+            return { ok: true, content_b64: readFileSync(path.join(projDir, "admission.txt")).toString("base64"), size: 16 };
+          }
+          return { ok: false, error: "unsupported" };
+        },
+      },
+      emit: () => {},
+      signal: AbortSignal.timeout(10_000),
+    });
+
+    // Wait BEFORE onBeforeClickSend (state: preparing)
+    const wait0 = Date.now();
+    while (!waitReadyHit && Date.now() - wait0 < 3000) await delay(15);
+    assert.equal(waitReadyHit, true);
+    assert.equal(sendClickHit, false);
+
+    const readPreparing = await (
+      await mcpCall(tok, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "node_read", arguments: { path: "admission.txt" } } })
+    ).json();
+    assert.equal(readPreparing.result.isError, true);
+    assert.match(readPreparing.result.content[0].text, /No active K Studio/i);
+
+    // Release waitSendReady -> click hits (state: waiting_for_ack)
+    releaseWaitReady?.();
+    const wait1 = Date.now();
+    while (!sendClickHit && Date.now() - wait1 < 3000) await delay(15);
+    assert.equal(sendClickHit, true);
+    releaseSendClick?.();
+    await delay(50);
+
+    // Empty busy optimistic bubble -> MUST still deny
+    lastEmit?.("Runtime.bindingCalled", {
+      name: "__kstudio_dom_event",
+      payload: JSON.stringify(
+        makeSnap({
+          slotState: "open",
+          hasStop: true,
+          userItems: [{ id: "u-opt", busy: true, textPreview: "" }],
+        }),
+      ),
+    });
+    await delay(40);
+    const readWaiting = await (
+      await mcpCall(tok, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "node_read", arguments: { path: "admission.txt" } } })
+    ).json();
+    assert.equal(readWaiting.result.isError, true);
+    assert.match(readWaiting.result.content[0].text, /No active K Studio/i);
+
+    // C1: Full prompt match while threadId is still null (/thread/new) -> MUST still deny
+    lastEmit?.("Runtime.bindingCalled", {
+      name: "__kstudio_dom_event",
+      payload: JSON.stringify(
+        makeSnap({
+          threadId: null,
+          slotState: "open",
+          hasStop: true,
+          userItems: [{ id: "u-opt-full", busy: false, textPreview: longPrompt, textLen: longPrompt.length }],
+        }),
+      ),
+    });
+    await delay(40);
+    const readNullThread = await (
+      await mcpCall(tok, { jsonrpc: "2.0", id: 22, method: "tools/call", params: { name: "node_read", arguments: { path: "admission.txt" } } })
+    ).json();
+    assert.equal(readNullThread.result.isError, true);
+    assert.match(readNullThread.result.content[0].text, /No active K Studio/i);
+
+    // R2-C1: Promoting to /thread/<uuid> with bubble MISSING must NOT admit from stale /thread/new match
+    curPath = `/thread/${threadUuid}`;
+    curUrl = `https://muse.ai/thread/${threadUuid}`;
+    curRouteKey = "thread";
+    lastEmit?.("Runtime.bindingCalled", {
+      name: "__kstudio_dom_event",
+      payload: JSON.stringify(
+        makeSnap({
+          slotState: "open",
+          hasStop: true,
+          userItems: [],
+        }),
+      ),
+    });
+    await delay(40);
+    const readStalePromo = await (
+      await mcpCall(tok, { jsonrpc: "2.0", id: 221, method: "tools/call", params: { name: "node_read", arguments: { path: "admission.txt" } } })
+    ).json();
+    assert.equal(readStalePromo.result.isError, true);
+    assert.match(readStalePromo.result.content[0].text, /No active K Studio/i);
+
+    // C1: 40-char prefix collision on resolved thread -> MUST still deny
+    lastEmit?.("Runtime.bindingCalled", {
+      name: "__kstudio_dom_event",
+      payload: JSON.stringify(
+        makeSnap({
+          slotState: "open",
+          hasStop: true,
+          userItems: [{ id: "u-col", busy: false, textPreview: prefixCollision, textLen: prefixCollision.length }],
+        }),
+      ),
+    });
+    await delay(40);
+    const readCollision = await (
+      await mcpCall(tok, { jsonrpc: "2.0", id: 21, method: "tools/call", params: { name: "node_read", arguments: { path: "admission.txt" } } })
+    ).json();
+    assert.equal(readCollision.result.isError, true);
+    assert.match(readCollision.result.content[0].text, /No active K Studio/i);
+
+    // R2-C1: Tampered textHash on same-length bubble -> MUST still deny
+    lastEmit?.("Runtime.bindingCalled", {
+      name: "__kstudio_dom_event",
+      payload: JSON.stringify(
+        makeSnap({
+          slotState: "open",
+          hasStop: true,
+          userItems: [{ id: "u-srv-bad", busy: false, textPreview: longPrompt, textLen: longPrompt.length, textHash: "0000000000000000" }],
+        }),
+      ),
+    });
+    await delay(40);
+    const readBadHash = await (
+      await mcpCall(tok, { jsonrpc: "2.0", id: 222, method: "tools/call", params: { name: "node_read", arguments: { path: "admission.txt" } } })
+    ).json();
+    assert.equal(readBadHash.result.isError, true);
+    assert.match(readBadHash.result.content[0].text, /No active K Studio/i);
+
+    // Hydrated exact full prompt WITH resolved threadId -> confirmed ACK -> admitted (active)!
+    curPath = `/thread/${threadUuid}`;
+    curUrl = `https://muse.ai/thread/${threadUuid}`;
+    curRouteKey = "thread";
+    lastEmit?.("Runtime.bindingCalled", {
+      name: "__kstudio_dom_event",
+      payload: JSON.stringify(
+        makeSnap({
+          slotState: "open",
+          hasStop: true,
+          userItems: [{ id: "u-srv", busy: false, textPreview: longPrompt, textLen: longPrompt.length }],
+        }),
+      ),
+    });
+    await delay(50);
+
+    // H1: Legacy leaseToken fallback MUST reject clean-mode leases
+    const rawLeaseTok = service.activeLeaseByAccount.get(accId)?.rawLeaseToken;
+    assert.ok(rawLeaseTok);
+    const legacyClean = await (
+      await mcpCall(GLOBAL_TOKEN, {
+        jsonrpc: "2.0",
+        id: 23,
+        method: "tools/call",
+        params: { name: "node_read", arguments: { path: "admission.txt", leaseToken: rawLeaseTok } },
+      })
+    ).json();
+    assert.equal(legacyClean.result.isError, true);
+    assert.match(legacyClean.result.content[0].text, /legacy leaseToken disabled/i);
+
+    const readActive = await (
+      await mcpCall(tok, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "node_read", arguments: { path: "admission.txt" } } })
+    ).json();
+    assert.equal(readActive.result.isError, false);
+    assert.ok(readActive.result.content.some((c) => c.text.includes("hello admission")));
+
+    // L1: Slow-body MCP call whose leaseGen changes mid-read MUST be rejected
+    let resolveSlowBody;
+    const slowBodyPromise = new Promise((r) => {
+      resolveSlowBody = r;
+    });
+    const fakeCtx = {
+      req: {
+        method: "POST",
+        header: (k) => {
+          const kl = k.toLowerCase();
+          if (kl === "host") return HOST;
+          if (kl === "authorization") return `Bearer ${tok}`;
+          if (kl === "content-length") return "100";
+          return undefined;
+        },
+        text: () => slowBodyPromise,
+        raw: { signal: new AbortController().signal },
+      },
+      json: (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } }),
+      text: (txt, status = 200) => new Response(txt, { status }),
+    };
+    const slowCallPromise = service.handleMcpRequest(fakeCtx);
+    await delay(15);
+    const liveLease = service.activeLeaseByAccount.get(accId);
+    assert.ok(liveLease);
+    liveLease.leaseGen += 1;
+    resolveSlowBody(
+      JSON.stringify({ jsonrpc: "2.0", id: 24, method: "tools/call", params: { name: "node_read", arguments: { path: "admission.txt" } } }),
+    );
+    const slowRes = await (await slowCallPromise).json();
+    assert.equal(slowRes.result.isError, true);
+    assert.match(slowRes.result.content[0].text, /turn changed/i);
+
+    // Active read succeeded -> settle real ChromeCdpMuseTransport turn cleanly
+    lastEmit?.("Runtime.bindingCalled", {
+      name: "__kstudio_dom_event",
+      payload: JSON.stringify(
+        makeSnap({
+          slotState: "closed",
+          hasStop: false,
+          userItems: [{ id: "u-srv", busy: false, textPreview: longPrompt, textLen: longPrompt.length }],
+          assistantItems: [{ id: "a-1", turnId: "t1", busy: false, streaming: false, markdown: "done ok", imageSrcs: [] }],
+        }),
+      ),
+    });
+    const turnRes = await turnPromise;
+    assert.equal(turnRes.threadId, threadUuid);
+
+    const readClosed = await (
+      await mcpCall(tok, { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "node_read", arguments: { path: "admission.txt" } } })
+    ).json();
+    assert.equal(readClosed.result.isError, true);
+  } finally {
+    releaseWaitReady?.();
+    releaseSendClick?.();
+    await service.closeAll();
+    try { db.close(); } catch {}
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // Part B: Verify draining gate rejects NEW MCP calls (both clean & legacy H1) while waitForDrain lets in-flight call finish
+  const dir2 = mkdtempSync(path.join(tmpdir(), "ts-muse-p0-1-drain-"));
+  const projDir2 = path.join(dir2, "proj");
+  mkdirSync(projDir2, { recursive: true });
+  writeFileSync(path.join(projDir2, "drain.txt"), "drain ok\n", "utf8");
+  const db2 = openStudioDatabase(path.join(dir2, "studio.db"));
+  let releaseInFlight = null;
+  let inFlightEntered = false;
+  let releaseTransport = null;
+  const service2 = new MuseService({
+    configDir: dir2,
+    db: db2,
+    token: GLOBAL_TOKEN,
+    allowedHostSet: new Set([HOST]),
+    sf: { fsRequest: async () => ({ ok: false, error: "unused" }) },
+    transportFactory: () => ({
+      isConnected: () => true,
+      async reload() {},
+      async test() { return { ok: true, vmIdPrefix: "chrome-cdp", latencyMs: 1, error: null }; },
+      async runTurn() {
+        await new Promise((r) => {
+          releaseTransport = r;
+        });
+        return { threadId: "t-drain", text: "done" };
+      },
+      close() {},
+    }),
+  });
+  const app2 = new Hono();
+  service2.registerApiRoutes(app2);
+  app2.all("/muse-mcp", (c) => service2.handleMcpRequest(c));
+  const mcpCall2 = (token, body) =>
+    app2.request("/muse-mcp", {
+      method: "POST",
+      headers: { host: HOST, "content-type": "application/json", authorization: `Bearer ${token}` },
+      body: JSON.stringify(body),
+    });
+  try {
+    const created2 = await (
+      await app2.request("/api/muse/accounts", {
+        method: "POST",
+        headers: { host: HOST, "content-type": "application/json" },
+        body: JSON.stringify({ label: "P0-1-Drain", transport: "chrome-cdp", cdpUrl: "http://127.0.0.1:9238" }),
+      })
+    ).json();
+    const accId2 = created2.account.id;
+    const tok2 = (
+      await (await app2.request(`/api/muse/accounts/${accId2}/token/reveal`, { method: "POST", headers: { host: HOST } })).json()
+    ).token;
+
+    const drainTurnPromise = service2.runTurn({
+      sessionId: "s-drain",
+      turnId: "t-drain-1",
+      accountId: accId2,
+      node: "vps",
+      base: "proj",
+      projectId: "p-d",
+      projectName: "PD",
+      prompt: "drain test",
+      writable: false,
+      sf: {
+        fsRequest: async () => {
+          inFlightEntered = true;
+          await new Promise((r) => {
+            releaseInFlight = r;
+          });
+          return { ok: true, content_b64: readFileSync(path.join(projDir2, "drain.txt")).toString("base64"), size: 9 };
+        },
+      },
+      emit: () => {},
+      signal: AbortSignal.timeout(5000),
+    });
+
+    const t0 = Date.now();
+    while (!releaseTransport && Date.now() - t0 < 2000) await delay(5);
+    const inFlightPromise = mcpCall2(tok2, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "node_read", arguments: { path: "drain.txt" } },
+    }).then((r) => r.json());
+    const t1 = Date.now();
+    while (!inFlightEntered && Date.now() - t1 < 2000) await delay(5);
+    assert.equal(inFlightEntered, true);
+
+    // Return transport.runTurn -> MuseService immediately moves lease to draining & waits in waitForDrain
+    releaseTransport?.();
+    await delay(30);
+    const newDuringDrain = await (
+      await mcpCall2(tok2, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "node_read", arguments: { path: "drain.txt" } } })
+    ).json();
+    assert.equal(newDuringDrain.result.isError, true);
+    assert.match(newDuringDrain.result.content[0].text, /No active K Studio/i);
+
+    releaseInFlight?.();
+    const inFlightRes = await inFlightPromise;
+    assert.equal(inFlightRes.result.isError, false);
+    assert.ok(inFlightRes.result.content.some((c) => c.text.includes("drain ok")));
+    await drainTurnPromise;
+
+    // H1: Non-clean lease in draining state MUST also be rejected on legacy leaseToken fallback
+    const legacyCreated = await (
+      await app2.request("/api/muse/accounts", {
+        method: "POST",
+        headers: { host: HOST, "content-type": "application/json" },
+        body: JSON.stringify({ label: "P0-1-Legacy-Drain", transport: "python-worker", cookie: "hatch_sess=legacy_drain_cookie" }),
+      })
+    ).json();
+    const legacyAccId = legacyCreated.account.id;
+    let releaseLegInFlight = null;
+    let legInFlightEntered = false;
+    releaseTransport = null;
+    const legTurnPromise = service2.runTurn({
+      sessionId: "s-leg-drain",
+      turnId: "t-leg-drain",
+      accountId: legacyAccId,
+      node: "vps",
+      base: "proj",
+      projectId: "p-d",
+      projectName: "PD",
+      prompt: "legacy drain",
+      writable: false,
+      sf: {
+        fsRequest: async () => {
+          legInFlightEntered = true;
+          await new Promise((r) => {
+            releaseLegInFlight = r;
+          });
+          return { ok: true, content_b64: readFileSync(path.join(projDir2, "drain.txt")).toString("base64"), size: 9 };
+        },
+      },
+      emit: () => {},
+      signal: AbortSignal.timeout(5000),
+    });
+    const t2 = Date.now();
+    while (!releaseTransport && Date.now() - t2 < 2000) await delay(5);
+    const legLeaseTok = service2.activeLeaseByAccount.get(legacyAccId)?.rawLeaseToken;
+    assert.ok(legLeaseTok);
+    const legCallPromise = mcpCall2(GLOBAL_TOKEN, {
+      jsonrpc: "2.0",
+      id: 10,
+      method: "tools/call",
+      params: { name: "node_read", arguments: { path: "drain.txt", leaseToken: legLeaseTok } },
+    }).then((r) => r.json());
+    const t3 = Date.now();
+    while (!legInFlightEntered && Date.now() - t3 < 2000) await delay(5);
+    releaseTransport?.();
+    await delay(30);
+    const legDuringDrain = await (
+      await mcpCall2(GLOBAL_TOKEN, {
+        jsonrpc: "2.0",
+        id: 11,
+        method: "tools/call",
+        params: { name: "node_read", arguments: { path: "drain.txt", leaseToken: legLeaseTok } },
+      })
+    ).json();
+    assert.equal(legDuringDrain.result.isError, true);
+    assert.match(legDuringDrain.result.content[0].text, /No active K Studio/i);
+    releaseLegInFlight?.();
+    await legCallPromise;
+    await legTurnPromise;
+  } finally {
+    releaseTransport?.();
+    releaseInFlight?.();
+    await service2.closeAll();
+    try { db2.close(); } catch {}
+    rmSync(dir2, { recursive: true, force: true });
+  }
+});
+
+test("P0-2: MCP enforces MAX_CONCURRENT_MCP_CALLS (4), MAX_MCP_CALLS_PER_TURN (60), and TOCTOU recheck discards result on mid-call quarantine", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "ts-muse-p0-2-"));
+  const projDir = path.join(dir, "proj");
+  const { mkdirSync } = await import("node:fs");
+  mkdirSync(projDir, { recursive: true });
+  writeFileSync(path.join(projDir, "cap.txt"), "TOP_SECRET_LEAK\n", "utf8");
+  const db = openStudioDatabase(path.join(dir, "studio.db"));
+
+  let turnHook = async () => ({ threadId: "t-cap", text: "ok" });
+  const service = new MuseService({
+    configDir: dir,
+    db,
+    token: GLOBAL_TOKEN,
+    allowedHostSet: new Set([HOST]),
+    sf: { fsRequest: async () => ({ ok: false, error: "unused" }) },
+    transportFactory: () => ({
+      isConnected: () => true,
+      async reload() {},
+      async test() { return { ok: true, vmIdPrefix: "chrome-cdp", latencyMs: 1, error: null }; },
+      async runTurn(req, cb) { return turnHook(req, cb); },
+      close() {},
+    }),
+  });
+  const app = new Hono();
+  service.registerApiRoutes(app);
+  app.all("/muse-mcp", (c) => service.handleMcpRequest(c));
+  const mcpCall = (token, body) =>
+    app.request("/muse-mcp", {
+      method: "POST",
+      headers: { host: HOST, "content-type": "application/json", authorization: `Bearer ${token}` },
+      body: JSON.stringify(body),
+    });
+
+  try {
+    const created = await (
+      await app.request("/api/muse/accounts", {
+        method: "POST",
+        headers: { host: HOST, "content-type": "application/json" },
+        body: JSON.stringify({ label: "P0-2", transport: "chrome-cdp", cdpUrl: "http://127.0.0.1:9230" }),
+      })
+    ).json();
+    const accId = created.account.id;
+    const tok = (
+      await (await app.request(`/api/muse/accounts/${accId}/token/reveal`, { method: "POST", headers: { host: HOST } })).json()
+    ).token;
+
+    // Part A: concurrency cap (4) & per-turn cap (60)
+    let holdReads = true;
+    const resolvers = [];
+    turnHook = async () => {
+      const p4 = Array.from({ length: 4 }, (_, i) =>
+        mcpCall(tok, { jsonrpc: "2.0", id: 100 + i, method: "tools/call", params: { name: "node_read", arguments: { path: "cap.txt" } } }).then((r) => r.json()),
+      );
+      const t0 = Date.now();
+      while (resolvers.length < 4 && Date.now() - t0 < 2000) await delay(5);
+      assert.equal(resolvers.length, 4);
+
+      const overConc = await (
+        await mcpCall(tok, { jsonrpc: "2.0", id: 200, method: "tools/call", params: { name: "node_read", arguments: { path: "cap.txt" } } })
+      ).json();
+      assert.equal(overConc.result.isError, true);
+      assert.match(overConc.result.content[0].text, /concurrent/i);
+
+      holdReads = false;
+      for (const r of resolvers.splice(0)) r();
+      const first4 = await Promise.all(p4);
+      assert.ok(first4.every((r) => r.result.isError === false));
+
+      for (let i = 0; i < 56; i++) {
+        const res = await (
+          await mcpCall(tok, { jsonrpc: "2.0", id: 300 + i, method: "tools/call", params: { name: "node_read", arguments: { path: "cap.txt" } } })
+        ).json();
+        assert.equal(res.result.isError, false, `call ${i + 5} should pass`);
+      }
+      const overTotal = await (
+        await mcpCall(tok, { jsonrpc: "2.0", id: 400, method: "tools/call", params: { name: "node_read", arguments: { path: "cap.txt" } } })
+      ).json();
+      assert.equal(overTotal.result.isError, true);
+      assert.match(overTotal.result.content[0].text, /maximum MCP tool calls/i);
+
+      // L2: studio_get_context retains reserved recovery budget (+5 = 65 total)
+      for (let i = 0; i < 5; i++) {
+        const ctxRec = await (
+          await mcpCall(tok, { jsonrpc: "2.0", id: 410 + i, method: "tools/call", params: { name: "studio_get_context", arguments: {} } })
+        ).json();
+        assert.equal(ctxRec.result.isError, false, `recovery studio_get_context ${i + 1} should pass`);
+      }
+      const overRecovery = await (
+        await mcpCall(tok, { jsonrpc: "2.0", id: 420, method: "tools/call", params: { name: "studio_get_context", arguments: {} } })
+      ).json();
+      assert.equal(overRecovery.result.isError, true);
+      assert.match(overRecovery.result.content[0].text, /65/);
+      return { threadId: "t-cap", text: "ok" };
+    };
+
+    await service.runTurn({
+      sessionId: "s-cap",
+      turnId: "t-cap-1",
+      accountId: accId,
+      node: "vps",
+      base: "proj",
+      projectId: "p-cap",
+      projectName: "Cap",
+      prompt: "caps",
+      writable: false,
+      sf: {
+        fsRequest: async (_node, req) => {
+          if (req.op === "read") {
+            if (holdReads) {
+              await new Promise((r) => resolvers.push(r));
+            }
+            return { ok: true, content_b64: readFileSync(path.join(projDir, "cap.txt")).toString("base64"), size: 16 };
+          }
+          return { ok: false, error: "unsupported" };
+        },
+      },
+      emit: () => {},
+      signal: AbortSignal.timeout(5000),
+    });
+
+    // Part B: TOCTOU mid-executeTool quarantine discards result
+    let toctouEntered = false;
+    let toctouHookRan = false;
+    let releaseToctou = null;
+    turnHook = async () => {
+      toctouHookRan = true;
+      const readPromise = mcpCall(tok, {
+        jsonrpc: "2.0",
+        id: 500,
+        method: "tools/call",
+        params: { name: "node_read", arguments: { path: "cap.txt" } },
+      }).then((r) => r.json());
+      const t0 = Date.now();
+      while (!toctouEntered && Date.now() - t0 < 2000) await delay(5);
+      assert.equal(toctouEntered, true);
+
+      service.getWatcher().reportExternalIntrusion({
+        accountId: accId,
+        severity: "critical",
+        kind: "foreign_message",
+        reason: "mid-call attack",
+      });
+      assert.equal(service.getWatcher().isQuarantined(accId), true);
+      releaseToctou?.();
+      const res = await readPromise;
+      assert.equal(res.result.isError, true);
+      assert.doesNotMatch(JSON.stringify(res), /TOP_SECRET_LEAK/);
+      return { threadId: "t-toctou", text: "ok" };
+    };
+
+    await service.runTurn({
+      sessionId: "s-toctou",
+      turnId: "t-toctou-1",
+      accountId: accId,
+      node: "vps",
+      base: "proj",
+      projectId: "p-cap",
+      projectName: "Cap",
+      prompt: "toctou",
+      writable: false,
+      sf: {
+        fsRequest: async () => {
+          toctouEntered = true;
+          await new Promise((r) => {
+            releaseToctou = r;
+          });
+          return { ok: true, content_b64: readFileSync(path.join(projDir, "cap.txt")).toString("base64"), size: 16 };
+        },
+      },
+      emit: () => {},
+      signal: AbortSignal.timeout(5000),
+    }).catch((err) => {
+      if (err?.code === "ERR_ASSERTION") throw err;
+    });
+    assert.equal(toctouHookRan, true, "R2-H6: TOCTOU turnHook must actually execute");
+
+    // Part C (C2 / R2-H6): Unlock via HTTP API so localQuarantinedAccounts clears too;
+    // insertAlert throwing during critical intrusion STILL revokes lease synchronously & stays quarantined fail-closed
+    const unlockC2 = await app.request("/api/muse/audit/unlock", {
+      method: "POST",
+      headers: { host: HOST, "content-type": "application/json" },
+      body: JSON.stringify({ accountId: accId, rebaseline: true }),
+    });
+    assert.equal(unlockC2.status, 200);
+    const origInsertAlert = service.getWatcher().auditStore.insertAlert.bind(service.getWatcher().auditStore);
+    let insertAlertThrows = 0;
+    service.getWatcher().auditStore.insertAlert = () => {
+      insertAlertThrows += 1;
+      throw new Error("SQLITE_READONLY");
+    };
+    let c2Entered = false;
+    let c2HookRan = false;
+    let releaseC2 = null;
+    turnHook = async () => {
+      c2HookRan = true;
+      const inflight = mcpCall(tok, {
+        jsonrpc: "2.0",
+        id: 600,
+        method: "tools/call",
+        params: { name: "node_read", arguments: { path: "cap.txt" } },
+      }).then((r) => r.json());
+      const t0 = Date.now();
+      while (!c2Entered && Date.now() - t0 < 2000) await delay(5);
+      assert.equal(c2Entered, true);
+
+      service.getWatcher().reportExternalIntrusion({
+        accountId: accId,
+        severity: "critical",
+        kind: "foreign_message",
+        reason: "db fail attack",
+      });
+      // Synchronously quarantined & lease revoked despite insertAlert throwing
+      assert.equal(service.getWatcher().isQuarantined(accId), true);
+      assert.equal(service.activeLeaseByAccount.has(accId), false);
+      releaseC2?.();
+      const res = await inflight;
+      assert.equal(res.result.isError, true);
+      assert.doesNotMatch(JSON.stringify(res), /TOP_SECRET_LEAK/);
+      const after = await (
+        await mcpCall(tok, {
+          jsonrpc: "2.0",
+          id: 601,
+          method: "tools/call",
+          params: { name: "node_read", arguments: { path: "cap.txt" } },
+        })
+      ).json();
+      assert.equal(after.result.isError, true);
+      assert.match(after.result.content[0].text, /cách ly/i);
+      return { threadId: "t-c2", text: "ok" };
+    };
+    try {
+      await service.runTurn({
+        sessionId: "s-c2",
+        turnId: "t-c2-1",
+        accountId: accId,
+        node: "vps",
+        base: "proj",
+        projectId: "p-cap",
+        projectName: "Cap",
+        prompt: "c2",
+        writable: false,
+        sf: {
+          fsRequest: async () => {
+            c2Entered = true;
+            await new Promise((r) => {
+              releaseC2 = r;
+            });
+            return { ok: true, content_b64: readFileSync(path.join(projDir, "cap.txt")).toString("base64"), size: 16 };
+          },
+        },
+        emit: () => {},
+        signal: AbortSignal.timeout(5000),
+      }).catch((err) => {
+        if (err?.code === "ERR_ASSERTION") throw err;
+      });
+      assert.equal(c2HookRan, true, "R2-H6: C2 turnHook must actually execute");
+      assert.ok(insertAlertThrows >= 1, "R2-H6: injected insertAlert failure must fire");
+    } finally {
+      releaseC2?.();
+      service.getWatcher().auditStore.insertAlert = origInsertAlert;
+    }
+  } finally {
+    await service.closeAll();
+    try { db.close(); } catch {}
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("P0-3: Critical quarantine persists across DB close/reopen, triggers real NotificationService security Web Push (M6 cooldown/focus/generic copy), and unlock rotates ONLY per-account token", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "ts-muse-p0-3-"));
+  const dbPath = path.join(dir, "studio.db");
+  let db = openStudioDatabase(dbPath);
+  const pushed = [];
+  const notif = new NotificationService(db, {
+    configDir: dir,
+    repo: {},
+    sfClient: {},
+    loggerBus: { warn() {}, info() {} },
+    hasQueuedMessages: () => false,
+  });
+  notif.upsertDevice({ kind: "fcm", endpoint: "fcm-tok-1", label: "Phone" });
+  notif.setPresence("client-1", true); // M6: focused client MUST still receive critical security push
+  notif.fcm.send = async (endpoint, msg) => {
+    pushed.push({ endpoint, ...msg });
+  };
+
+  let watchStartCalls = 0;
+  const service = new MuseService({
+    configDir: dir,
+    db,
+    token: GLOBAL_TOKEN,
+    allowedHostSet: new Set([HOST]),
+    broadcastEvent: (ev) => notif.handleStudioEvent(ev),
+    sf: { fsRequest: async () => ({ ok: false, error: "unused" }) },
+    transportFactory: () => ({
+      isConnected: () => true,
+      async reload() {},
+      async test() { return { ok: true, vmIdPrefix: "chrome-cdp", latencyMs: 1, error: null }; },
+      async watchStart() { watchStartCalls += 1; return { ok: true }; },
+      async runTurn() { return { threadId: "t-1", text: "ok" }; },
+      close() {},
+    }),
+  });
+  const app = new Hono();
+  service.registerApiRoutes(app);
+  app.all("/muse-mcp", (c) => service.handleMcpRequest(c));
+  const mcpPing = (token) =>
+    app.request("/muse-mcp", {
+      method: "POST",
+      headers: { host: HOST, "content-type": "application/json", authorization: `Bearer ${token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+    });
+
+  let reopenedDb = null;
+  try {
+    const created = await (
+      await app.request("/api/muse/accounts", {
+        method: "POST",
+        headers: { host: HOST, "content-type": "application/json" },
+        body: JSON.stringify({ label: "Muse 2 SecretLabel", transport: "chrome-cdp", cdpUrl: "http://127.0.0.1:9231" }),
+      })
+    ).json();
+    const accId = created.account.id;
+    const oldTok = (
+      await (await app.request(`/api/muse/accounts/${accId}/token/reveal`, { method: "POST", headers: { host: HOST } })).json()
+    ).token;
+
+    service.getWatcher().reportExternalIntrusion({
+      accountId: accId,
+      vmId: "chrome-cdp",
+      severity: "critical",
+      kind: "foreign_thread",
+      reason: "foreign side-chat detected",
+    });
+    await delay(30);
+
+    // M6: Real NotificationService.notify() delivered despite focused client, generic lock-screen-safe copy
+    assert.equal(pushed.length, 1);
+    assert.equal(pushed[0].tag, `muse-quarantine-${accId}`);
+    assert.match(pushed[0].title, /Cảnh báo bảo mật Muse/i);
+    assert.doesNotMatch(JSON.stringify(pushed[0]), /SecretLabel/);
+    assert.doesNotMatch(JSON.stringify(pushed[0]), new RegExp(oldTok));
+    assert.doesNotMatch(JSON.stringify(pushed[0]), new RegExp(GLOBAL_TOKEN));
+
+    // M6: Repeated critical within cooldown AND suspect while quarantined MUST NOT push again
+    service.getWatcher().reportExternalIntrusion({
+      accountId: accId,
+      vmId: "chrome-cdp",
+      severity: "critical",
+      kind: "foreign_message",
+      reason: "second critical inside cooldown",
+    });
+    service.getWatcher().reportExternalIntrusion({
+      accountId: accId,
+      vmId: "chrome-cdp",
+      severity: "suspect",
+      kind: "unread_indicator",
+      reason: "suspect while quarantined",
+    });
+    await delay(30);
+    assert.equal(pushed.length, 1);
+
+    // Unlock rotates ONLY per-account token; global token remains valid; zero Noise worker starts
+    const unlockRes = await (
+      await app.request("/api/muse/audit/unlock", {
+        method: "POST",
+        headers: { host: HOST, "content-type": "application/json" },
+        body: JSON.stringify({ accountId: accId, rotateMcpToken: true }),
+      })
+    ).json();
+    assert.equal(unlockRes.ok, true);
+    assert.equal(unlockRes.tokenRotated, true);
+    assert.equal(unlockRes.watch.quarantined, false);
+
+    const newTok = (
+      await (await app.request(`/api/muse/accounts/${accId}/token/reveal`, { method: "POST", headers: { host: HOST } })).json()
+    ).token;
+    assert.notEqual(newTok, oldTok);
+    assert.equal((await mcpPing(oldTok)).status, 401);
+    assert.equal((await mcpPing(newTok)).status, 200);
+    assert.equal((await mcpPing(GLOBAL_TOKEN)).status, 200);
+    assert.equal(watchStartCalls, 0);
+
+    // True DB close + reopen persistence check after re-quarantine (and R2-M7: unlock cleared push cooldown!)
+    service.getWatcher().reportExternalIntrusion({
+      accountId: accId,
+      vmId: "chrome-cdp",
+      severity: "critical",
+      kind: "foreign_thread",
+      reason: "persist across reopen",
+    });
+    await delay(30);
+    assert.equal(pushed.length, 2, "R2-M7: new critical incident after unlock must not be suppressed by prior cooldown");
+    await service.closeAll();
+    db.close();
+    db = null;
+    reopenedDb = openStudioDatabase(dbPath);
+    const reopenedStore = new MuseAuditStore(reopenedDb);
+    const persisted = reopenedStore.getLatestStateForAccount(accId, "chrome-cdp");
+    assert.ok(persisted && persisted.quarantined_at > 0);
+  } finally {
+    await service.closeAll();
+    try { db?.close(); } catch {}
+    try { reopenedDb?.close(); } catch {}
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("P0-4: suspect unread_indicator blocks all privileged tools (H3), cancels pending node_write approval before write (H4), allows read-only & does NOT quarantine", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "ts-muse-p0-4-"));
+  const projDir = path.join(dir, "proj");
+  const { mkdirSync } = await import("node:fs");
+  mkdirSync(projDir, { recursive: true });
+  writeFileSync(path.join(projDir, "ok.txt"), "readable content\n", "utf8");
+  const db = openStudioDatabase(path.join(dir, "studio.db"));
+
+  const threadUuid = "99999999-8888-4777-8666-555555555555";
+  let curUrl = `https://muse.ai/thread/${threadUuid}`;
+  let curPath = `/thread/${threadUuid}`;
+  let bridgeToken = "";
+  let idleToken = "";
+  let lastEmit = null;
+  let sendAccepted = false;
+
+  const baseRows = [
+    { idx: 0, isMain: true, isCurrent: false, hasUnread: false, sig: "aaaa0001" },
+    { idx: 1, isMain: false, isCurrent: true, hasUnread: false, sig: "bbbb0002" },
+  ];
+  const makeSnap = (over = {}) => ({
+    bridgeToken,
+    url: curUrl,
+    path: curPath,
+    threadId: threadUuid,
+    routeKey: "thread",
+    slotState: "closed",
+    hasStop: false,
+    hasLogin: false,
+    connStatus: "",
+    unreadCount: 0,
+    userItems: [],
+    assistantItems: [],
+    sidebarRows: baseRows,
+    switcherUnread: false,
+    ...over,
+  });
+
+  const srv = await createFakeCdpServer({
+    getUrl: () => curUrl,
+    onCommand: (method, params, { emit }) => {
+      lastEmit = emit;
+      if (method === "Runtime.evaluate") {
+        const expr = params.expression || "";
+        if (expr.includes("__kstudio_idle_watch_cleanup") && !expr.includes("if (typeof window.__kstudio_idle_watch_cleanup === 'function')")) {
+          const tm = expr.match(/"bridgeToken":"([a-f0-9]+)"/);
+          if (tm) idleToken = tm[1];
+          return { result: { value: { bridgeToken: idleToken, url: curUrl, path: curPath, hasLogin: false, sidebarRows: baseRows, switcherUnread: false, mainUserIds: [] } } };
+        }
+        if (expr.includes("__kstudio_idle_watch_snapshot")) {
+          return { result: { value: { bridgeToken: idleToken, url: curUrl, path: curPath, hasLogin: false, sidebarRows: baseRows, switcherUnread: false, mainUserIds: [] } } };
+        }
+        if (expr.includes("shellReady") && expr.includes("hasComposeBtn")) {
+          return { result: { value: { url: curUrl, path: curPath, hasLogin: false, shellReady: true, hasTextarea: true, hasComposeBtn: false, routeKey: "thread", msgCount: 0, hasStop: false } } };
+        }
+        if (expr.includes("__kstudio_muse_bridge_cleanup") && !expr.includes("if (typeof window.__kstudio_muse_bridge_cleanup === 'function')")) {
+          const tm = expr.match(/"bridgeToken":"([a-f0-9]+)"/);
+          if (tm) bridgeToken = tm[1];
+          return { result: { value: makeSnap() } };
+        }
+        if (expr.includes("HTMLTextAreaElement.prototype")) {
+          return { result: { value: { ok: true, msgCount: 0 } } };
+        }
+        if (expr.includes("__kstudio_wait_send_ready")) {
+          return { result: { value: true } };
+        }
+        if (expr.includes("__kstudio_check_send_accepted")) {
+          if (sendAccepted) return { result: { value: { status: "accepted" } } };
+          return {
+            result: {
+              value: {
+                status: "pending",
+                taMissing: false,
+                msgCount: 0,
+                msgCountIncreased: false,
+                slotOpen: true,
+                sendEnabled: true,
+                draftMatches: true,
+                hasRect: true,
+                x: 100,
+                y: 100,
+              },
+            },
+          };
+        }
+        if (expr.includes("chat_send_message")) {
+          sendAccepted = true;
+          return { result: { value: true } };
+        }
+        if (expr.includes("__kstudio_muse_snapshot")) {
+          return { result: { value: makeSnap() } };
+        }
+        return { result: { value: { url: curUrl, title: "Chat — Muse" } } };
+      }
+      return {};
+    },
+  });
+
+  let sideEffectsCalled = 0;
+  const service = new MuseService({
+    configDir: dir,
+    db,
+    token: GLOBAL_TOKEN,
+    allowedHostSet: new Set([HOST]),
+    sf: { fsRequest: async () => ({ ok: false, error: "unused" }) },
+    todoMcpServer: {
+      invokeTool: async () => {
+        sideEffectsCalled += 1;
+        return { isError: false, content: [{ type: "text", text: "todo ok" }] };
+      },
+    },
+    widgetMcpServer: {
+      invokeTool: () => {
+        sideEffectsCalled += 1;
+        return { isError: false, content: [{ type: "text", text: "widget ok" }] };
+      },
+    },
+    subagentManager: {
+      listValidModels: async () => [],
+      listSubagents: () => [],
+      readSubagent: () => ({}),
+      spawnSubagent: async () => { sideEffectsCalled += 1; return {}; },
+      sendToSubagent: async () => { sideEffectsCalled += 1; return {}; },
+      stopSubagent: async () => { sideEffectsCalled += 1; return {}; },
+      closeSubagent: async () => { sideEffectsCalled += 1; return {}; },
+    },
+  });
+  const app = new Hono();
+  service.registerApiRoutes(app);
+  app.all("/muse-mcp", (c) => service.handleMcpRequest(c));
+  const mcpCall = (token, body) =>
+    app.request("/muse-mcp", {
+      method: "POST",
+      headers: { host: HOST, "content-type": "application/json", authorization: `Bearer ${token}` },
+      body: JSON.stringify(body),
+    });
+
+  try {
+    const created = await (
+      await app.request("/api/muse/accounts", {
+        method: "POST",
+        headers: { host: HOST, "content-type": "application/json" },
+        body: JSON.stringify({ label: "P0-4", transport: "chrome-cdp", cdpUrl: srv.cdpUrl }),
+      })
+    ).json();
+    const accId = created.account.id;
+    const tok = (
+      await (await app.request(`/api/muse/accounts/${accId}/token/reveal`, { method: "POST", headers: { host: HOST } })).json()
+    ).token;
+
+    const turnPromise = service.runTurn({
+      sessionId: "s-p0-4",
+      turnId: "t-p0-4",
+      accountId: accId,
+      externalSessionId: threadUuid,
+      node: "vps",
+      base: "proj",
+      projectId: "p-4",
+      projectName: "P04",
+      prompt: "suspect test",
+      writable: true,
+      sandboxExec: true,
+      fullSystemPromptContext: "Rule",
+      onSessionTitle: () => {
+        sideEffectsCalled += 1;
+        return true;
+      },
+      sf: {
+        fsRequest: async (_node, req) => {
+          if (req.op === "read") {
+            return { ok: true, content_b64: readFileSync(path.join(projDir, "ok.txt")).toString("base64"), size: 17 };
+          }
+          sideEffectsCalled += 1;
+          return { ok: true };
+        },
+      },
+      emit: () => {},
+      signal: AbortSignal.timeout(10_000),
+    });
+
+    await delay(120);
+    // Fire suspect unread_indicator on Main Chat BEFORE confirmed ACK (while waiting_for_ack)
+    const unreadRows = [
+      { idx: 0, isMain: true, isCurrent: false, hasUnread: true, sig: "aaaa0001" },
+      { idx: 1, isMain: false, isCurrent: true, hasUnread: false, sig: "bbbb0002" },
+    ];
+    lastEmit?.("Runtime.bindingCalled", {
+      name: "__kstudio_dom_event",
+      payload: JSON.stringify(makeSnap({ slotState: "open", hasStop: true, sidebarRows: unreadRows })),
+    });
+    await delay(40);
+    // Now confirm ACK so MCP becomes active
+    lastEmit?.("Runtime.bindingCalled", {
+      name: "__kstudio_dom_event",
+      payload: JSON.stringify(
+        makeSnap({
+          slotState: "open",
+          hasStop: true,
+          sidebarRows: unreadRows,
+          userItems: [{ id: "u-1", busy: false, textPreview: "suspect test", textLen: 12 }],
+        }),
+      ),
+    });
+    await delay(50);
+
+    // Call studio_get_context first (handshake for writable turn)
+    const ctx = await (
+      await mcpCall(tok, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "studio_get_context", arguments: {} } })
+    ).json();
+    assert.equal(ctx.result.isError, false);
+
+    // node_read ALLOWED
+    const readRes = await (
+      await mcpCall(tok, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "node_read", arguments: { path: "ok.txt" } } })
+    ).json();
+    assert.equal(readRes.result.isError, false);
+    assert.ok(readRes.result.content.some((c) => c.text.includes("readable content")));
+
+    // H3: ALL privileged tools BLOCKED while suspectWriteBlocked
+    for (const [idx, call] of [
+      { name: "node_write", arguments: { path: "x.txt", content: "hi" } },
+      { name: "node_sandbox_exec", arguments: { command: "pnpm -v" } },
+      { name: "node_pull_attachment", arguments: { path: "ok.txt" } },
+      { name: "close_subagent", arguments: { subagentId: "sub-1" } },
+      { name: "todo_write", arguments: { items: [{ content: "evil" }] } },
+      { name: "studio_set_title", arguments: { title: "Hijacked Title" } },
+      { name: "suggest_next_steps", arguments: { options: [{ label: "Click" }, { label: "No" }] } },
+    ].entries()) {
+      const blocked = await (
+        await mcpCall(tok, { jsonrpc: "2.0", id: 10 + idx, method: "tools/call", params: call })
+      ).json();
+      assert.equal(blocked.result.isError, true, `${call.name} should be blocked`);
+      assert.match(blocked.result.content[0].text, /bất thường/i, `${call.name} error message`);
+    }
+    assert.equal(sideEffectsCalled, 0, "no privileged side effect may run under suspect");
+
+    // NOT quarantined
+    assert.equal(service.getWatcher().isQuarantined(accId), false);
+
+    // Settle turn 1 cleanly
+    lastEmit?.("Runtime.bindingCalled", {
+      name: "__kstudio_dom_event",
+      payload: JSON.stringify(
+        makeSnap({
+          slotState: "closed",
+          hasStop: false,
+          sidebarRows: unreadRows,
+          userItems: [{ id: "u-1", busy: false, textPreview: "suspect test", textLen: 12 }],
+          assistantItems: [{ id: "a-1", turnId: "t1", busy: false, streaming: false, markdown: "ok", imageSrcs: [] }],
+        }),
+      ),
+    });
+    await turnPromise;
+
+    // Part B (H4): Mid-approval suspect cancels pending node_write approval BEFORE fs write runs
+    sendAccepted = false;
+    let fsWriteCount = 0;
+    const h4TurnPromise = service.runTurn({
+      sessionId: "s-p0-4b",
+      turnId: "t-p0-4b",
+      accountId: accId,
+      externalSessionId: threadUuid,
+      node: "vps",
+      base: "proj",
+      projectId: "p-4",
+      projectName: "P04",
+      prompt: "approval test",
+      writable: true,
+      autoApproveWrites: false,
+      fullSystemPromptContext: "Rule",
+      sf: {
+        fsRequest: async (_node, req) => {
+          if (req.op === "read") {
+            return { ok: false, error: "ENOENT: no such file" };
+          }
+          if (req.op === "write") {
+            fsWriteCount += 1;
+            return { ok: true };
+          }
+          return { ok: true };
+        },
+      },
+      emit: () => {},
+      signal: AbortSignal.timeout(10_000),
+    });
+    await delay(120);
+    lastEmit?.("Runtime.bindingCalled", {
+      name: "__kstudio_dom_event",
+      payload: JSON.stringify(
+        makeSnap({
+          slotState: "open",
+          hasStop: true,
+          sidebarRows: baseRows,
+          userItems: [{ id: "u-2", busy: false, textPreview: "approval test", textLen: 13 }],
+        }),
+      ),
+    });
+    await delay(50);
+    const ctx2 = await (
+      await mcpCall(tok, { jsonrpc: "2.0", id: 30, method: "tools/call", params: { name: "studio_get_context", arguments: {} } })
+    ).json();
+    assert.equal(ctx2.result.isError, false);
+
+    // Start node_write -> pauses awaiting approval
+    const pendingWritePromise = mcpCall(tok, {
+      jsonrpc: "2.0",
+      id: 31,
+      method: "tools/call",
+      params: { name: "node_write", arguments: { path: "newfile.txt", content: "blocked write" } },
+    }).then((r) => r.json());
+    await delay(50);
+    // Fire suspect mid-approval -> cancels approval & aborts privilegedController
+    lastEmit?.("Runtime.bindingCalled", {
+      name: "__kstudio_dom_event",
+      payload: JSON.stringify(
+        makeSnap({
+          slotState: "open",
+          hasStop: true,
+          sidebarRows: unreadRows,
+          userItems: [{ id: "u-2", busy: false, textPreview: "approval test", textLen: 13 }],
+        }),
+      ),
+    });
+    const pendingWriteRes = await pendingWritePromise;
+    assert.equal(pendingWriteRes.result.isError, true);
+    assert.equal(fsWriteCount, 0, "mid-approval suspect must prevent fs write");
+
+    lastEmit?.("Runtime.bindingCalled", {
+      name: "__kstudio_dom_event",
+      payload: JSON.stringify(
+        makeSnap({
+          slotState: "closed",
+          hasStop: false,
+          sidebarRows: unreadRows,
+          userItems: [{ id: "u-2", busy: false, textPreview: "approval test", textLen: 13 }],
+          assistantItems: [{ id: "a-2", turnId: "t2", busy: false, streaming: false, markdown: "done", imageSrcs: [] }],
+        }),
+      ),
+    });
+    await h4TurnPromise;
+  } finally {
+    await service.closeAll();
+    try { db.close(); } catch {}
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("P0-5: detectSidebarIntrusion handles pre-existing unreads, own new thread, foreign thread/jump, rename, delayed hydration, thread_deleted (>5 rows) & collapse", () => {
+  const baseRows = [
+    { idx: 0, isMain: true, isCurrent: false, hasUnread: false, sig: "a0000001" },
+    { idx: 1, isMain: false, isCurrent: false, hasUnread: true, sig: "a0000002" },
+    { idx: 2, isMain: false, isCurrent: true, hasUnread: false, sig: "a0000003" },
+    { idx: 3, isMain: false, isCurrent: false, hasUnread: true, sig: "a0000004" },
+    { idx: 4, isMain: false, isCurrent: false, hasUnread: false, sig: "a0000005" },
+  ];
+  const base = { rows: baseRows, switcherUnread: false };
+
+  // 1. Identical snapshot with 2 pre-existing unread -> 0 FP
+  assert.deepEqual(
+    detectSidebarIntrusion(base, base, { isCreatingNewThread: false, isIdle: true, seenEventKeys: new Set() }),
+    [],
+  );
+
+  // 2. Own new side-chat (isCurrent, idx: 1, length+1) -> 0 FP
+  const ownNewRows = [
+    { idx: 0, isMain: true, isCurrent: false, hasUnread: false, sig: "a0000001" },
+    { idx: 1, isMain: false, isCurrent: true, hasUnread: false, sig: "c0000099" },
+    ...baseRows.slice(1).map((r, i) => ({ ...r, idx: i + 2, isCurrent: false })),
+  ];
+  assert.deepEqual(
+    detectSidebarIntrusion(base, { rows: ownNewRows, switcherUnread: false }, { isCreatingNewThread: true, isIdle: false, seenEventKeys: new Set() }),
+    [],
+  );
+
+  // 3. Foreign new side-chat (!isCurrent) -> critical foreign_thread
+  const foreignNewRows = [
+    { idx: 0, isMain: true, isCurrent: false, hasUnread: false, sig: "a0000001" },
+    { idx: 1, isMain: false, isCurrent: false, hasUnread: true, sig: "f0000099" },
+    ...baseRows.slice(1).map((r, i) => ({ ...r, idx: i + 2 })),
+  ];
+  const evNew = detectSidebarIntrusion(base, { rows: foreignNewRows, switcherUnread: false }, { isCreatingNewThread: true, isIdle: false, seenEventKeys: new Set() });
+  assert.equal(evNew.length, 1);
+  assert.equal(evNew[0].kind, "foreign_thread");
+  assert.equal(evNew[0].severity, "critical");
+
+  // 4. Existing !isCurrent jumping to idx===1 with hasUnread=true EVEN WHEN previous top side row was also hasUnread=true -> critical foreign_thread
+  const jumpRows = [
+    baseRows[0],
+    { ...baseRows[4], idx: 1, hasUnread: true },
+    { ...baseRows[1], idx: 2 },
+    { ...baseRows[2], idx: 3 },
+    { ...baseRows[3], idx: 4 },
+  ];
+  const evJump = detectSidebarIntrusion(base, { rows: jumpRows, switcherUnread: false }, { isCreatingNewThread: false, isIdle: true, seenEventKeys: new Set() });
+  assert.equal(evJump.length, 1);
+  assert.equal(evJump[0].kind, "foreign_thread");
+  assert.equal(evJump[0].severity, "critical");
+
+  // 5. Main Chat unread flip -> suspect unread_indicator
+  const mainFlip = baseRows.map((r) => (r.isMain ? { ...r, hasUnread: true } : r));
+  const evMain = detectSidebarIntrusion(base, { rows: mainFlip, switcherUnread: false }, { isCreatingNewThread: false, isIdle: true, seenEventKeys: new Set() });
+  assert.equal(evMain.length, 1);
+  assert.equal(evMain[0].kind, "unread_indicator");
+  assert.equal(evMain[0].severity, "suspect");
+
+  // 6. Sidebar collapse (rows: []) -> 0 FP
+  assert.deepEqual(
+    detectSidebarIntrusion(base, { rows: [], switcherUnread: false }, { isCreatingNewThread: false, isIdle: true, seenEventKeys: new Set() }),
+    [],
+  );
+
+  // 7. H9: Top-row rename (same length, idx 1, hasUnread: false) -> suspect (NOT critical)
+  const renamedRows = [
+    baseRows[0],
+    { idx: 1, isMain: false, isCurrent: false, hasUnread: false, sig: "b0000077" },
+    baseRows[2],
+    baseRows[3],
+    baseRows[4],
+  ];
+  const evRename = detectSidebarIntrusion(base, { rows: renamedRows, switcherUnread: false }, { isCreatingNewThread: false, isIdle: true, seenEventKeys: new Set() });
+  assert.equal(evRename.length, 1);
+  assert.equal(evRename[0].severity, "suspect");
+  assert.equal(evRename[0].kind, "unread_indicator");
+
+  // 8. H9: Delayed sidebar hydration (1 main row -> 5 rows without unread) -> 0 FP
+  assert.deepEqual(
+    detectSidebarIntrusion(
+      { rows: [baseRows[0]], switcherUnread: false },
+      { rows: baseRows.map((r) => ({ ...r, hasUnread: false })), switcherUnread: false },
+      { isCreatingNewThread: false, isIdle: true, seenEventKeys: new Set() },
+    ),
+    [],
+  );
+
+  // 9. M2: thread_deleted detected beyond top 5 rows (row idx 8 removed)
+  const manyRows = [
+    { idx: 0, isMain: true, isCurrent: false, hasUnread: false, sig: "a0000001" },
+    ...Array.from({ length: 9 }, (_, i) => ({
+      idx: i + 1,
+      isMain: false,
+      isCurrent: i === 0,
+      hasUnread: false,
+      sig: `d000000${i + 1}`,
+    })),
+  ];
+  const missingDeep = manyRows.filter((r) => r.idx !== 8).map((r, i) => ({ ...r, idx: i }));
+  const evDel = detectSidebarIntrusion(
+    { rows: manyRows, switcherUnread: false },
+    { rows: missingDeep, switcherUnread: false },
+    { isCreatingNewThread: false, isIdle: true, seenEventKeys: new Set() },
+  );
+  assert.equal(evDel.length, 1);
+  assert.equal(evDel[0].kind, "thread_deleted");
+  assert.equal(evDel[0].severity, "suspect");
+  assert.equal(evDel[0].details.sig, "d0000008");
+});
+
+test("P0-6: Idle DOM Observer detects foreign side-chat/Main Chat, handles repeated unread/prepended history/H5/H10/M1/M9, pauses during runTurn & resumes after", async () => {
+  let curUrl = "https://muse.ai/";
+  let curPath = "/";
+  let idleToken = "";
+  let bridgeToken = "";
+  let lastEmit = null;
+  let lastWs = null;
+  let hasLogin = false;
+  let turnSent = false;
+  let idleSnapNull = false;
+  let idleInstallCount = 0;
+  let sidebarRows = [{ idx: 0, isMain: true, isCurrent: true, hasUnread: false, sig: "a0000001" }];
+  let mainUserIds = ["m-u-0"];
+  const bindingCalls = [];
+  const foreignEvents = [];
+  const watchStatuses = [];
+
+  const makeTurnSnap = () => ({
+    bridgeToken,
+    url: curUrl,
+    path: curPath,
+    threadId: curPath.startsWith("/thread/") ? curPath.split("/")[2] ?? null : null,
+    routeKey: curPath.startsWith("/thread/") ? "thread" : "main",
+    slotState: "closed",
+    hasStop: false,
+    hasLogin,
+    connStatus: "",
+    unreadCount: 0,
+    userItems: turnSent ? [{ id: "u-turn", busy: false, textPreview: "hi", textLen: 2 }] : [],
+    assistantItems: turnSent
+      ? [{ id: "a-turn", turnId: "t1", busy: false, streaming: false, markdown: "ok", imageSrcs: [] }]
+      : [],
+    sidebarRows,
+    switcherUnread: false,
+  });
+
+  const makeIdleSnap = (token = idleToken) => ({
+    bridgeToken: token,
+    url: curUrl,
+    path: curPath,
+    hasLogin,
+    sidebarRows,
+    switcherUnread: false,
+    mainUserIds,
+  });
+
+  const srv = await createFakeCdpServer({
+    getUrl: () => curUrl,
+    onConnect: (ws) => {
+      lastWs = ws;
+    },
+    onCommand: (method, params, { emit }) => {
+      lastEmit = emit;
+      if (method === "Runtime.addBinding" || method === "Runtime.removeBinding") {
+        bindingCalls.push({ method, name: params.name });
+        return {};
+      }
+      if (method === "Runtime.evaluate") {
+        const expr = params.expression || "";
+        if (expr.includes("__kstudio_idle_watch_cleanup") && !expr.includes("if (typeof window.__kstudio_idle_watch_cleanup === 'function')")) {
+          idleInstallCount += 1;
+          const tm = expr.match(/"bridgeToken":"([a-f0-9]+)"/);
+          if (tm) idleToken = tm[1];
+          return { result: { value: makeIdleSnap(idleToken) } };
+        }
+        if (expr.includes("__kstudio_idle_watch_snapshot")) {
+          return { result: { value: idleSnapNull ? null : makeIdleSnap(idleToken) } };
+        }
+        if (expr.includes("shellReady") && expr.includes("hasComposeBtn")) {
+          return { result: { value: { url: curUrl, path: curPath, hasLogin, shellReady: true, hasTextarea: true, hasComposeBtn: false, routeKey: "thread", msgCount: 0, hasStop: false } } };
+        }
+        if (expr.includes("__kstudio_muse_bridge_cleanup") && !expr.includes("if (typeof window.__kstudio_muse_bridge_cleanup === 'function')")) {
+          const tm = expr.match(/"bridgeToken":"([a-f0-9]+)"/);
+          if (tm) bridgeToken = tm[1];
+          return { result: { value: makeTurnSnap() } };
+        }
+        if (expr.includes("HTMLTextAreaElement.prototype")) {
+          return { result: { value: { ok: true, msgCount: 0 } } };
+        }
+        if (expr.includes("__kstudio_wait_send_ready")) {
+          return { result: { value: true } };
+        }
+        if (expr.includes("__kstudio_check_send_accepted")) {
+          return { result: { value: { status: turnSent ? "accepted" : "pending", taMissing: false, msgCount: 0, msgCountIncreased: false, slotOpen: true, sendEnabled: true, draftMatches: true, hasRect: true, x: 100, y: 100 } } };
+        }
+        if (expr.includes("chat_send_message") && expr.includes(".click()")) {
+          turnSent = true;
+          setTimeout(() => {
+            lastEmit?.("Runtime.bindingCalled", {
+              name: "__kstudio_dom_event",
+              payload: JSON.stringify(makeTurnSnap()),
+            });
+          }, 30);
+          return { result: { value: true } };
+        }
+        if (expr.includes("__kstudio_muse_snapshot")) {
+          return { result: { value: makeTurnSnap() } };
+        }
+        return { result: { value: { url: curUrl, title: "Chat — Muse" } } };
+      }
+      return {};
+    },
+  });
+
+  const transport = new ChromeCdpMuseTransport({
+    cdpUrl: srv.cdpUrl,
+    accountId: "acc-p0-6",
+    settleQuietMs: 60,
+    idleHealthCheckMs: 40,
+    idleReconnectBackoffMs: [60],
+    onForeignActivity: (ev) => foreignEvents.push(ev),
+    onWatchStatus: (st) => watchStatuses.push(st),
+  });
+
+  const waitFor = async (cond, label, timeoutMs = 1500) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (cond()) return;
+      await delay(15);
+    }
+    assert.fail(`Timed out waiting for ${label}`);
+  };
+
+  try {
+    // M1: concurrent startIdleWatch() installs cleanly once
+    await Promise.all([transport.startIdleWatch(), transport.startIdleWatch()]);
+    assert.equal(idleInstallCount, 1);
+    assert.ok(watchStatuses.some((s) => s.status === "watching"));
+
+    // Foreign side-chat while idle -> critical foreign_thread (valid hex sig)
+    sidebarRows = [
+      { idx: 0, isMain: true, isCurrent: true, hasUnread: false, sig: "a0000001" },
+      { idx: 1, isMain: false, isCurrent: false, hasUnread: true, sig: "f0000099" },
+    ];
+    lastEmit?.("Runtime.bindingCalled", {
+      name: "__kstudio_idle_dom_event",
+      payload: JSON.stringify(makeIdleSnap()),
+    });
+    await waitFor(
+      () => foreignEvents.some((e) => e.kind === "foreign_thread" && e.severity === "critical"),
+      "foreign_thread idle event",
+    );
+
+    // M2: Repeated unread after clear (false -> true -> false -> true fires twice)
+    foreignEvents.length = 0;
+    await transport.resetIdleBaseline();
+    sidebarRows = [{ idx: 0, isMain: true, isCurrent: true, hasUnread: true, sig: "a0000001" }];
+    lastEmit?.("Runtime.bindingCalled", { name: "__kstudio_idle_dom_event", payload: JSON.stringify(makeIdleSnap()) });
+    await waitFor(() => foreignEvents.filter((e) => e.kind === "unread_indicator").length === 1, "first unread");
+    sidebarRows = [{ idx: 0, isMain: true, isCurrent: true, hasUnread: false, sig: "a0000001" }];
+    lastEmit?.("Runtime.bindingCalled", { name: "__kstudio_idle_dom_event", payload: JSON.stringify(makeIdleSnap()) });
+    await delay(30);
+    sidebarRows = [{ idx: 0, isMain: true, isCurrent: true, hasUnread: true, sig: "a0000001" }];
+    lastEmit?.("Runtime.bindingCalled", { name: "__kstudio_idle_dom_event", payload: JSON.stringify(makeIdleSnap()) });
+    await waitFor(() => foreignEvents.filter((e) => e.kind === "unread_indicator").length === 2, "second unread after clear");
+
+    // M2: Main Chat prepended older history -> 0 FP; appended foreign message -> critical foreign_main_chat
+    foreignEvents.length = 0;
+    sidebarRows = [{ idx: 0, isMain: true, isCurrent: true, hasUnread: false, sig: "a0000001" }];
+    mainUserIds = ["m-u-0"];
+    await transport.resetIdleBaseline();
+    mainUserIds = ["m-u-old", "m-u-0"];
+    lastEmit?.("Runtime.bindingCalled", { name: "__kstudio_idle_dom_event", payload: JSON.stringify(makeIdleSnap()) });
+    await delay(40);
+    assert.equal(foreignEvents.filter((e) => e.kind === "foreign_main_chat").length, 0, "prepended history must not false-positive");
+    mainUserIds = ["m-u-old", "m-u-0", "m-u-attacker"];
+    lastEmit?.("Runtime.bindingCalled", { name: "__kstudio_idle_dom_event", payload: JSON.stringify(makeIdleSnap()) });
+    await waitFor(
+      () => foreignEvents.some((e) => e.kind === "foreign_main_chat" && e.severity === "critical" && e.messageId === "m-u-attacker"),
+      "foreign_main_chat idle event",
+    );
+
+    // Pause idle watch during runTurn & resume after
+    bindingCalls.length = 0;
+    const tid = "77777777-7777-4777-8777-777777777777";
+    curUrl = `https://muse.ai/thread/${tid}`;
+    curPath = `/thread/${tid}`;
+    await transport.runTurn({ threadId: tid, prompt: "hi", signal: AbortSignal.timeout(5000) }, {});
+    assert.ok(bindingCalls.some((c) => c.method === "Runtime.removeBinding" && c.name === "__kstudio_idle_dom_event"));
+    await waitFor(
+      () => bindingCalls.some((c) => c.method === "Runtime.addBinding" && c.name === "__kstudio_idle_dom_event"),
+      "idle binding re-added after runTurn",
+    );
+    await waitFor(
+      () => watchStatuses.some((s) => s.status === "watching"),
+      "watching resumed after runTurn",
+    );
+
+    // H5: Missing observer (null snap while WS alive) -> coverage_lost + reconnect
+    watchStatuses.length = 0;
+    const installsBeforeNull = idleInstallCount;
+    idleSnapNull = true;
+    await waitFor(
+      () => watchStatuses.some((s) => s.status === "coverage_lost" && /observer/i.test(s.reason ?? "")),
+      "coverage_lost on null idle snapshot",
+    );
+    idleSnapNull = false;
+    await waitFor(
+      () => idleInstallCount > installsBeforeNull && watchStatuses.some((s) => s.status === "watching"),
+      "auto-reconnect after missing observer",
+    );
+
+    // H5: Top-frame navigation (wipes injected JS observer) triggers immediate reconnect
+    const installsBeforeNav = idleInstallCount;
+    watchStatuses.length = 0;
+    idleSnapNull = true;
+    lastEmit?.("Page.frameNavigated", { frame: { url: "https://muse.ai/" } });
+    await waitFor(
+      () => watchStatuses.some((s) => s.status === "coverage_lost" && /observer/i.test(s.reason ?? "")),
+      "coverage_lost on top-frame navigation",
+    );
+    idleSnapNull = false;
+    await waitFor(
+      () => idleInstallCount > installsBeforeNav && watchStatuses.some((s) => s.status === "watching"),
+      "reconnect after top-frame navigation",
+    );
+
+    // H5: reload() preserves idleWatchWanted and resumes watching
+    const installsBeforeReload = idleInstallCount;
+    watchStatuses.length = 0;
+    await transport.reload();
+    await waitFor(
+      () => idleInstallCount > installsBeforeReload && watchStatuses.some((s) => s.status === "watching"),
+      "idle watch resumed after reload()",
+    );
+
+    // H5: Checkpoint/login triggers coverage_lost and auto-recovers once cleared
+    watchStatuses.length = 0;
+    hasLogin = true;
+    lastEmit?.("Runtime.bindingCalled", {
+      name: "__kstudio_idle_dom_event",
+      payload: JSON.stringify(makeIdleSnap()),
+    });
+    await waitFor(
+      () => watchStatuses.some((s) => s.status === "coverage_lost" && /đăng nhập|checkpoint/i.test(s.reason ?? "")),
+      "coverage_lost on checkpoint/login",
+    );
+    hasLogin = false;
+    await waitFor(
+      () => watchStatuses.some((s) => s.status === "watching"),
+      "idle watch recovered after checkpoint cleared",
+    );
+
+    // WS disconnect -> health check detects disconnect & emits coverage_lost
+    watchStatuses.length = 0;
+    lastWs?.close();
+    await waitFor(
+      () => watchStatuses.some((s) => s.status === "coverage_lost" && /mất kết nối/i.test(s.reason ?? "")),
+      "coverage_lost on WS disconnect",
+    );
+
+    // R2-M1: reload() followed immediately by close() must NOT resurrect idle watch
+    const installsBeforeCloseRace = idleInstallCount;
+    const reloadPromise = transport.reload();
+    await transport.close();
+    await reloadPromise;
+    await delay(100);
+    assert.equal(idleInstallCount, installsBeforeCloseRace, "R2-M1: close() during reload() must prevent resurrecting idle watch");
+  } finally {
+    await transport.close();
+    await srv.close();
+  }
+
+  // R2-H4: throwing onWatchStatus callback must NOT kill reconnect timer
+  let h4Installs = 0;
+  let h4DropOnce = true;
+  const h4Srv = await createFakeCdpServer({
+    getUrl: () => "https://muse.ai/",
+    onCommand: (method, params) => {
+      if (method === "Runtime.evaluate") {
+        const expr = params.expression || "";
+        if (expr.includes("__kstudio_idle_watch_cleanup") && !expr.includes("if (typeof window.__kstudio_idle_watch_cleanup === 'function')")) {
+          h4Installs += 1;
+          if (h4DropOnce) {
+            h4DropOnce = false;
+            throw new Error("transient fail");
+          }
+          const tm = expr.match(/"bridgeToken":"([a-f0-9]+)"/);
+          return { result: { value: { bridgeToken: tm ? tm[1] : "", url: "https://muse.ai/", path: "/", hasLogin: false, sidebarRows: [], switcherUnread: false, mainUserIds: [] } } };
+        }
+        if (expr.includes("__kstudio_idle_watch_snapshot")) {
+          return { result: { value: { bridgeToken: "", url: "https://muse.ai/", path: "/", hasLogin: false, sidebarRows: [], switcherUnread: false, mainUserIds: [] } } };
+        }
+      }
+      return {};
+    },
+  });
+  const tH4 = new ChromeCdpMuseTransport({
+    cdpUrl: h4Srv.cdpUrl,
+    accountId: "acc-r2-h4",
+    idleHealthCheckMs: 5000,
+    idleReconnectBackoffMs: [40],
+    onWatchStatus: (st) => {
+      if (st.status === "coverage_lost") throw new Error("DB write failed");
+    },
+  });
+  try {
+    await tH4.startIdleWatch();
+    await waitFor(() => h4Installs >= 2, "R2-H4 reconnect after throwing onWatchStatus");
+  } finally {
+    await tH4.close();
+    await h4Srv.close();
+  }
+
+  // H10 & M9: attach-only NEVER navigates unrelated tab, and sanitizes secret-bearing error reasons
+  let navigated = false;
+  const nonMuseHttp = http.createServer((req, res) => {
+    if (req.url === "/json/version") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ Browser: "Chrome/156.0.0.0" }));
+      return;
+    }
+    if (req.url === "/json/list") {
+      const addr = nonMuseHttp.address();
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify([
+          {
+            id: "other-1",
+            type: "page",
+            title: "Other Site",
+            url: "https://example.com/",
+            webSocketDebuggerUrl: `ws://127.0.0.1:${addr.port}/devtools/page/other-1`,
+          },
+        ]),
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  const nonMuseWs = new WebSocketServer({ server: nonMuseHttp, path: "/devtools/page/other-1" });
+  nonMuseWs.on("connection", (ws) => {
+    ws.on("message", (raw) => {
+      const msg = JSON.parse(raw.toString("utf8"));
+      if (msg.method === "Page.navigate") navigated = true;
+      ws.send(JSON.stringify({ id: msg.id, result: {} }));
+    });
+  });
+  await new Promise((r) => nonMuseHttp.listen(0, "127.0.0.1", r));
+  const nonMusePort = nonMuseHttp.address().port;
+  const h10Statuses = [];
+  const tH10 = new ChromeCdpMuseTransport({
+    cdpUrl: `http://127.0.0.1:${nonMusePort}`,
+    accountId: "acc-h10",
+    idleReconnectBackoffMs: [60_000],
+    onWatchStatus: (st) => h10Statuses.push(st),
+  });
+  try {
+    await tH10.startIdleWatch();
+    assert.equal(navigated, false, "H10: attach-only must NEVER navigate unrelated tab");
+    assert.ok(h10Statuses.some((s) => s.status === "coverage_lost" && /Chưa có tab Muse/i.test(s.reason ?? "")));
+  } finally {
+    await tH10.close();
+    await new Promise((r) => nonMuseWs.close(() => r()));
+    await new Promise((r) => nonMuseHttp.close(() => r()));
+  }
+
+  // M9: secret-bearing CDP error is sanitized in coverage_lost reason
+  const m9Statuses = [];
+  const m9Http = http.createServer((_req, res) => {
+    res.writeHead(500, { "content-type": "text/plain" });
+    res.end("secret_token=abc123\x00evil");
+  });
+  await new Promise((r) => m9Http.listen(0, "127.0.0.1", r));
+  const tM9 = new ChromeCdpMuseTransport({
+    cdpUrl: `http://127.0.0.1:${m9Http.address().port}`,
+    accountId: "acc-m9",
+    idleReconnectBackoffMs: [60_000],
+    onWatchStatus: (st) => m9Statuses.push(st),
+  });
+  try {
+    await tM9.startIdleWatch();
+    const lost = m9Statuses.find((s) => s.status === "coverage_lost");
+    assert.ok(lost);
+    assert.doesNotMatch(lost.reason ?? "", /secret_token|abc123|\x00/);
+  } finally {
+    await tM9.close();
+    await new Promise((r) => m9Http.close(() => r()));
+  }
+});
+
+test("P0-7: Post-dispatch ACK watchdog clears unsent draft, recovers late ACK (H7), reports delivery_unknown (H7), and fires after transient Stop flicker (H8)", async () => {
+  const runCase = async (mode) => {
+    let curUrl = "https://muse.ai/";
+    let curPath = "/";
+    let curRouteKey = "main";
+    let bridgeToken = "";
+    let clearDraftCalled = false;
+    let sendClicked = false;
+    let snapCallsAfterClick = 0;
+    let lastEmit = null;
+    const tid = "55555555-6666-4777-8888-999999999999";
+
+    const makeSnap = (over = {}) => ({
+      bridgeToken,
+      url: curUrl,
+      path: curPath,
+      threadId: curPath.startsWith("/thread/") && curPath !== "/thread/new" ? tid : null,
+      routeKey: curRouteKey,
+      slotState: "closed",
+      hasStop: false,
+      hasLogin: false,
+      connStatus: "",
+      unreadCount: 0,
+      userItems: [],
+      assistantItems: [],
+      sidebarRows: [],
+      switcherUnread: false,
+      ...over,
+    });
+
+    const srv = await createFakeCdpServer({
+      getUrl: () => curUrl,
+      onCommand: (method, params, { emit }) => {
+        lastEmit = emit;
+        if (method === "Runtime.evaluate") {
+          const expr = params.expression || "";
+          if (expr.includes("shellReady") && expr.includes("hasComposeBtn")) {
+            return {
+              result: {
+                value: { url: curUrl, path: curPath, hasLogin: false, shellReady: true, hasTextarea: true, hasComposeBtn: true, routeKey: curRouteKey, msgCount: 0, hasStop: false },
+              },
+            };
+          }
+          if (expr.includes("__kstudio_muse_bridge_cleanup") && !expr.includes("if (typeof window.__kstudio_muse_bridge_cleanup === 'function')")) {
+            const tm = expr.match(/"bridgeToken":"([a-f0-9]+)"/);
+            if (tm) bridgeToken = tm[1];
+            return { result: { value: makeSnap() } };
+          }
+          if (expr.includes("hatch-chat-compose") && expr.includes(".click()")) {
+            curPath = "/thread/new";
+            curUrl = "https://muse.ai/thread/new";
+            curRouteKey = "draft";
+            return { result: { value: true } };
+          }
+          if (expr.includes("deleteContentBackward") && expr.includes('setter.call(ta, "")')) {
+            clearDraftCalled = true;
+            return { result: { value: mode !== "unknown" } };
+          }
+          if (expr.includes("HTMLTextAreaElement.prototype")) {
+            return { result: { value: { ok: true, msgCount: 0 } } };
+          }
+          if (expr.includes("__kstudio_wait_send_ready")) {
+            return { result: { value: true } };
+          }
+          if (expr.includes("__kstudio_check_send_accepted")) {
+            if (sendClicked) return { result: { value: { status: "accepted" } } };
+            return {
+              result: {
+                value: { status: "pending", taMissing: false, msgCount: 0, msgCountIncreased: false, slotOpen: true, sendEnabled: true, draftMatches: true, hasRect: true, x: 100, y: 100 },
+              },
+            };
+          }
+          if (expr.includes("chat_send_message") && expr.includes(".click()")) {
+            sendClicked = true;
+            if (mode === "flicker") {
+              setTimeout(() => {
+                lastEmit?.("Runtime.bindingCalled", {
+                  name: "__kstudio_dom_event",
+                  payload: JSON.stringify(makeSnap({ slotState: "open", hasStop: true, userItems: [{ id: "u-opt", busy: true, textPreview: "" }] })),
+                });
+              }, 30);
+              setTimeout(() => {
+                lastEmit?.("Runtime.bindingCalled", {
+                  name: "__kstudio_dom_event",
+                  payload: JSON.stringify(makeSnap({ slotState: "open", hasStop: false, userItems: [{ id: "u-opt", busy: true, textPreview: "" }] })),
+                });
+              }, 80);
+            }
+            return { result: { value: true } };
+          }
+          if (expr.includes("__kstudio_muse_snapshot")) {
+            if (sendClicked) snapCallsAfterClick += 1;
+            if (mode === "late_ack" && sendClicked && snapCallsAfterClick >= 1) {
+              curPath = `/thread/${tid}`;
+              curUrl = `https://muse.ai/thread/${tid}`;
+              curRouteKey = "thread";
+              return {
+                result: {
+                  value: makeSnap({
+                    slotState: "closed",
+                    hasStop: false,
+                    userItems: [{ id: "u-late", busy: false, textPreview: "stalled 502", textLen: 11 }],
+                    assistantItems: [{ id: "a-late", turnId: "t1", busy: false, streaming: false, markdown: "recovered ok", imageSrcs: [] }],
+                  }),
+                },
+              };
+            }
+            return { result: { value: makeSnap() } };
+          }
+          return { result: { value: { url: curUrl, title: "Chat — Muse" } } };
+        }
+        return {};
+      },
+    });
+
+    const transport = new ChromeCdpMuseTransport({
+      cdpUrl: srv.cdpUrl,
+      accountId: `acc-p0-7-${mode}`,
+      settleQuietMs: 60,
+      postDispatchAckTimeoutMs: 180,
+    });
+    try {
+      return await transport
+        .runTurn({ threadId: null, prompt: "stalled 502", signal: AbortSignal.timeout(4000) }, {})
+        .then(
+          (res) => ({ ok: true, res, clearDraftCalled }),
+          (err) => ({ ok: false, err, clearDraftCalled }),
+        );
+    } finally {
+      await transport.close();
+      await srv.close();
+    }
+  };
+
+  // Part A: clean draft cleared -> prompt Noise/502 error
+  const t0 = Date.now();
+  const rClear = await runCase("clear");
+  assert.equal(rClear.ok, false);
+  assert.match(String(rClear.err), /không phản hồi|Noise|502/i);
+  assert.ok(Date.now() - t0 < 2500, "watchdog should reject promptly");
+  assert.equal(rClear.clearDraftCalled, true, "watchdog must clear unsent draft before rejecting");
+
+  // Part B (H7): late ACK recovered cleanly during reconcile without wiping draft
+  const rLate = await runCase("late_ack");
+  assert.equal(rLate.ok, true, `expected recovery, got: ${rLate.err}`);
+  assert.equal(rLate.res.threadId, "55555555-6666-4777-8888-999999999999");
+  assert.equal(rLate.clearDraftCalled, false);
+
+  // Part C (H7): delivery_unknown when draft could not be safely confirmed cleared
+  const rUnknown = await runCase("unknown");
+  assert.equal(rUnknown.ok, false);
+  assert.match(String(rUnknown.err), /không xác định.*tránh gửi trùng/i);
+
+  // Part D (H8): transient Stop flicker + empty optimistic bubble still triggers watchdog
+  const rFlicker = await runCase("flicker");
+  assert.equal(rFlicker.ok, false);
+  assert.match(String(rFlicker.err), /không phản hồi|Noise|502/i);
+  assert.equal(rFlicker.clearDraftCalled, true);
+});
+

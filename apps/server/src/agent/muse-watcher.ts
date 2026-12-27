@@ -261,15 +261,30 @@ export class MuseAuditStore {
     return row ?? null;
   }
 
-  getLatestStateForAccount(accountId: string): AuditStateRow | null {
-    const row = this.db
-      .prepare(
-        `SELECT * FROM muse_audit_state
-         WHERE account_id = ?
-         ORDER BY (CASE WHEN quarantined_at IS NOT NULL THEN 0 ELSE 1 END), updated_at DESC
-         LIMIT 1`,
-      )
-      .get(accountId) as unknown as AuditStateRow | undefined;
+  getLatestStateForAccount(accountId: string, preferredVmId?: string | null): AuditStateRow | null {
+    const cleanPreferred = preferredVmId?.trim();
+    const row = cleanPreferred
+      ? (this.db
+          .prepare(
+            `SELECT * FROM muse_audit_state
+             WHERE account_id = ?
+             ORDER BY (CASE WHEN quarantined_at IS NOT NULL THEN 0 ELSE 1 END),
+                      (CASE WHEN vm_id = ? THEN 0 ELSE 1 END),
+                      updated_at DESC,
+                      vm_id ASC
+             LIMIT 1`,
+          )
+          .get(accountId, cleanPreferred) as unknown as AuditStateRow | undefined)
+      : (this.db
+          .prepare(
+            `SELECT * FROM muse_audit_state
+             WHERE account_id = ?
+             ORDER BY (CASE WHEN quarantined_at IS NOT NULL THEN 0 ELSE 1 END),
+                      updated_at DESC,
+                      vm_id ASC
+             LIMIT 1`,
+          )
+          .get(accountId) as unknown as AuditStateRow | undefined);
     return row ?? null;
   }
 
@@ -989,6 +1004,7 @@ export class MuseIntrusionWatcher {
   private readonly loops = new Map<string, AccountWatchLoop>();
   private readonly globalInFlightNewThreads = new Map<string, number>();
   private readonly watchGenByAccount = new Map<string, number>();
+  private readonly memoryQuarantined = new Set<string>();
   private nextGen = 1;
   private shuttingDown = false;
 
@@ -1020,24 +1036,57 @@ export class MuseIntrusionWatcher {
   }
 
   isQuarantined(accountId: string): boolean {
-    return this.auditStore.isAccountQuarantined(accountId);
+    if (this.memoryQuarantined.has(accountId)) return true;
+    try {
+      return this.auditStore.isAccountQuarantined(accountId);
+    } catch {
+      // Fail-closed if audit DB cannot be read
+      return true;
+    }
   }
 
   getSummary(accountId: string, enabled?: boolean): MuseAuditSummary {
+    const acc = this.store.getAccount(accountId);
+    const isChromeCdp = (acc?.transport ?? "python-worker") === "chrome-cdp";
     const isEnabled =
       enabled !== undefined
         ? enabled
-        : Boolean(this.store.getAccount(accountId)?.intrusionWatchEnabled);
-    const state = this.auditStore.getLatestStateForAccount(accountId);
-    const counts = this.auditStore.countUnackedAlerts(accountId);
+        : isChromeCdp
+          ? Boolean(acc?.cdpUrl?.trim())
+          : Boolean(acc?.intrusionWatchEnabled);
+    let state: AuditStateRow | null = null;
+    let counts = { total: 0, critical: 0 };
+    try {
+      state = this.auditStore.getLatestStateForAccount(
+        accountId,
+        isChromeCdp ? "chrome-cdp" : undefined,
+      );
+      counts = this.auditStore.countUnackedAlerts(accountId);
+    } catch {
+      if (this.memoryQuarantined.has(accountId)) {
+        return {
+          ...makeDefaultOffWatchSummary(isEnabled),
+          status: "quarantined",
+          quarantined: true,
+          quarantineReason: "Phát hiện hoạt động bất thường (chưa lưu được audit DB).",
+        };
+      }
+      return makeDefaultOffWatchSummary(isEnabled);
+    }
+    const memQuarantined = this.memoryQuarantined.has(accountId);
     if (!state) {
       return {
         ...makeDefaultOffWatchSummary(isEnabled),
+        status: memQuarantined ? "quarantined" : makeDefaultOffWatchSummary(isEnabled).status,
+        quarantined: memQuarantined,
+        quarantineReason: memQuarantined
+          ? "Phát hiện hoạt động bất thường (chưa lưu được audit DB)."
+          : null,
         unackedAlertCount: counts.total,
         unackedCriticalCount: counts.critical,
       };
     }
-    const quarantined = state.quarantined_at !== null;
+    const quarantined = memQuarantined || state.quarantined_at !== null;
     const status: MuseWatchStatus = quarantined
       ? "quarantined"
       : !isEnabled
@@ -1112,6 +1161,7 @@ export class MuseIntrusionWatcher {
     if (this.shuttingDown) return;
     let delay = 0;
     for (const acc of this.store.listAccounts()) {
+      if ((acc.transport ?? "python-worker") === "chrome-cdp") continue;
       if (!acc.intrusionWatchEnabled) continue;
       if (!this.store.getAuthConfig(acc.id)?.cookie) continue;
       const prevState = this.auditStore.getLatestStateForAccount(acc.id);
@@ -1137,6 +1187,11 @@ export class MuseIntrusionWatcher {
   syncAccountWatch(accountId: string, initialDelayMs = 0): void {
     if (this.shuttingDown) return;
     const acc = this.store.getAccount(accountId);
+    if (acc && (acc.transport ?? "python-worker") === "chrome-cdp") {
+      this.stopAccount(accountId);
+      this.emitStatus(accountId);
+      return;
+    }
     const auth = this.store.getAuthConfig(accountId);
     if (!acc || !acc.intrusionWatchEnabled || !auth?.cookie) {
       this.stopAccount(accountId);
@@ -1530,34 +1585,68 @@ export class MuseIntrusionWatcher {
     reason: string,
     opts: { sessionId?: string | null; messageId?: string | null; details?: Record<string, unknown> },
   ): MuseAuditAlert {
-    const alert = this.auditStore.insertAlert({
+    const now = Date.now();
+    // C2: Quarantine in memory and revoke leases SYNCHRONOUSLY BEFORE any DB write!
+    this.memoryQuarantined.add(accountId);
+    const sanitizedReason = String(reason || "")
+      .replace(/[\u0000-\u001f\u007f]+/g, " ")
+      .trim()
+      .slice(0, 240);
+    const fallbackAlert: MuseAuditAlert = {
+      id: `mem-${randomUUID()}`,
       accountId,
       vmId,
       severity: "critical",
       kind,
       sessionId: opts.sessionId ?? null,
       messageId: opts.messageId ?? null,
-      details: opts.details,
-    });
-    const now = Date.now();
-    this.auditStore.upsertState(accountId, vmId, {
-      status: "quarantined",
-      quarantinedAt: now,
-      quarantineReason: reason.slice(0, 240),
-      quarantineAlertId: alert.id,
-    });
-    this.loggerBus?.warn("http", `muse.audit.${kind}`, reason, {
+      details: sanitizeAlertDetails(opts.details),
+      createdAt: now,
+      acknowledgedAt: null,
+    };
+    try {
+      this.onCriticalQuarantine(accountId, fallbackAlert);
+    } catch {
+      // ensure persistence & broadcast still run
+    }
+    let alert: MuseAuditAlert = fallbackAlert;
+    try {
+      alert = this.auditStore.insertAlert({
+        accountId,
+        vmId,
+        severity: "critical",
+        kind,
+        sessionId: opts.sessionId ?? null,
+        messageId: opts.messageId ?? null,
+        details: opts.details,
+      });
+      this.auditStore.upsertState(accountId, vmId, {
+        status: "quarantined",
+        quarantinedAt: now,
+        quarantineReason: sanitizedReason,
+        quarantineAlertId: alert.id,
+      });
+    } catch (err) {
+      this.loggerBus?.warn(
+        "http",
+        "muse.audit.persist_failed",
+        `Failed to persist critical audit alert for account "${accountId}" — account remains quarantined in memory.`,
+        {
+          data: {
+            accountId,
+            kind,
+            error: err instanceof Error ? err.message.slice(0, 140) : String(err).slice(0, 140),
+          },
+        },
+      );
+    }
+    this.loggerBus?.warn("http", `muse.audit.${kind}`, sanitizedReason, {
       data: {
         accountId,
         vmIdPrefix: vmId.slice(0, 8),
         sessionId: opts.sessionId ?? undefined,
       },
     });
-    try {
-      this.onCriticalQuarantine(accountId, alert);
-    } catch {
-      // ensure alert broadcast still runs
-    }
     this.emitAlert(accountId, alert, true);
     return alert;
   }
@@ -1579,7 +1668,9 @@ export class MuseIntrusionWatcher {
       details: opts.details,
     });
     const state = this.auditStore.getState(accountId, vmId);
-    const quarantined = state?.quarantined_at !== null && state?.quarantined_at !== undefined;
+    const quarantined =
+      this.memoryQuarantined.has(accountId) ||
+      (state?.quarantined_at !== null && state?.quarantined_at !== undefined);
     this.loggerBus?.warn("http", `muse.audit.${kind}`, reason, {
       data: {
         accountId,
@@ -1589,6 +1680,86 @@ export class MuseIntrusionWatcher {
     });
     this.emitAlert(accountId, alert, quarantined);
     return alert;
+  }
+
+  reportExternalIntrusion(input: {
+    accountId: string;
+    vmId?: string;
+    severity: "critical" | "suspect";
+    kind: MuseAuditAlertKind;
+    reason: string;
+    sessionId?: string | null;
+    messageId?: string | null;
+    details?: Record<string, unknown>;
+  }): MuseAuditAlert {
+    const vmId = input.vmId?.trim() || "chrome-cdp";
+    const opts = {
+      sessionId: input.sessionId ?? null,
+      messageId: input.messageId ?? null,
+      details: input.details,
+    };
+    if (input.severity === "critical") {
+      return this.handleCriticalAlert(input.accountId, vmId, input.kind, input.reason, opts);
+    }
+    return this.handleSuspectAlert(input.accountId, vmId, input.kind, input.reason, opts);
+  }
+
+  updateExternalWatchStatus(
+    accountId: string,
+    status: "initializing" | "watching" | "coverage_lost" | "off",
+    opts?: { vmId?: string; reason?: string | null; lastEventAt?: number },
+  ): void {
+    // M4: Always target consistent VM namespace ("chrome-cdp") — never reuse legacy Python vm_id
+    const vmId = opts?.vmId?.trim() || "chrome-cdp";
+    const quarantined = this.isQuarantined(accountId);
+    let existing: AuditStateRow | null = null;
+    try {
+      existing = this.auditStore.getState(accountId, vmId);
+    } catch {
+      this.emitStatus(accountId);
+      return;
+    }
+    if (quarantined) {
+      if (opts?.lastEventAt !== undefined) {
+        try {
+          this.auditStore.upsertState(accountId, vmId, {
+            lastLiveEventAt: opts.lastEventAt,
+          });
+        } catch {
+          // ignore DB error while quarantined
+        }
+      }
+      this.emitStatus(accountId);
+      return;
+    }
+    const now = Date.now();
+    // M9: Strip control chars & cap length before DB/UI storage
+    const safeReason =
+      status === "coverage_lost"
+        ? (opts?.reason?.replace(/[\u0000-\u001f\u007f]+/g, " ").trim() || "Chrome CDP mất kết nối").slice(0, 200)
+        : null;
+    try {
+      this.auditStore.upsertState(accountId, vmId, {
+        status,
+        coverageLostSince:
+          status === "coverage_lost" ? (existing?.coverage_lost_since ?? now) : null,
+        coverageLostReason: safeReason,
+        lastLiveEventAt:
+          opts?.lastEventAt !== undefined
+            ? opts.lastEventAt
+            : status === "watching"
+              ? now
+              : (existing?.last_live_event_at ?? null),
+        lastError: safeReason,
+      });
+    } catch (err) {
+      this.loggerBus?.warn(
+        "system",
+        "muse.audit.status_persist_failed",
+        `Failed to persist external watch status (${status}) for account "${accountId}": ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    this.emitStatus(accountId);
   }
 
   async captureBaseline(loop: AccountWatchLoop, vmId: string): Promise<boolean> {
@@ -2401,6 +2572,9 @@ export class MuseIntrusionWatcher {
   async runManualCheck(accountId: string): Promise<MuseAuditSummary> {
     const acc = this.store.getAccount(accountId);
     if (!acc) return makeDefaultOffWatchSummary(false);
+    if ((acc.transport ?? "python-worker") === "chrome-cdp") {
+      return this.getSummary(accountId, Boolean(acc.cdpUrl?.trim()));
+    }
     const loop = this.loops.get(accountId);
     if (!loop || loop.stopped) {
       const handle = this.ensureTransportForWatch(accountId);
@@ -2507,6 +2681,9 @@ export class MuseIntrusionWatcher {
       };
     }
     const acc = this.store.getAccount(accountId);
+    if ((acc?.transport ?? "python-worker") === "chrome-cdp") {
+      return { ok: true, status: "disabled" };
+    }
     if (!acc?.intrusionWatchEnabled) return { ok: true, status: "disabled" };
     const state = this.auditStore.getLatestStateForAccount(accountId);
     const vmId = this.loops.get(accountId)?.vmId || state?.vm_id;
@@ -2708,6 +2885,16 @@ export class MuseIntrusionWatcher {
     opts: { rebaseline?: boolean } = {},
   ): Promise<MuseAuditSummary> {
     const acc = this.store.getAccount(accountId);
+    if ((acc?.transport ?? "python-worker") === "chrome-cdp") {
+      const enabled = Boolean(acc?.cdpUrl?.trim());
+      // H6: Start in "initializing" until Chrome observer & baseline are verified!
+      const nextStatus = enabled ? "initializing" : "off";
+      this.auditStore.ackAlerts(accountId, { all: true });
+      this.auditStore.clearQuarantine(accountId, nextStatus);
+      this.memoryQuarantined.delete(accountId);
+      this.emitStatus(accountId);
+      return this.getSummary(accountId, enabled);
+    }
     const enabled = Boolean(acc?.intrusionWatchEnabled);
     const loop = this.loops.get(accountId);
     const nextStatus = !enabled
@@ -2717,6 +2904,7 @@ export class MuseIntrusionWatcher {
         : "watching";
     this.auditStore.ackAlerts(accountId, { all: true });
     this.auditStore.clearQuarantine(accountId, nextStatus);
+    this.memoryQuarantined.delete(accountId);
     if (opts.rebaseline) {
       const vmId = loop?.vmId ?? this.auditStore.getLatestStateForAccount(accountId)?.vm_id ?? null;
       this.auditStore.clearBaseline(accountId, vmId && vmId !== UNKNOWN_VM_ID ? vmId : null);
@@ -2732,6 +2920,7 @@ export class MuseIntrusionWatcher {
   }
 
   purgeAccount(accountId: string): void {
+    this.memoryQuarantined.delete(accountId);
     this.stopAccount(accountId);
     this.auditStore.purgeAccount(accountId);
   }

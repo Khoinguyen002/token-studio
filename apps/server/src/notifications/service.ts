@@ -8,7 +8,7 @@ import type { LoggerBus } from "../logging/bus.js";
 import type { SfClient } from "../nodes/sf-client.js";
 import { FcmClient, FcmUnregisteredError } from "./fcm.js";
 
-export type NotifyKind = "turn" | "node" | "test";
+export type NotifyKind = "turn" | "node" | "test" | "security";
 
 export interface NotifyPayload {
   kind: NotifyKind;
@@ -93,6 +93,8 @@ export class NotificationService {
   private readonly vapidPublicKey: string;
   private readonly presence = new Map<string, number>();
   private readonly ipTouched = new Map<string, number>();
+  private readonly lastSecurityPushByAccount = new Map<string, number>();
+  private readonly securityPushCooldownMs: number;
   private readonly knownIps = new Set<string>();
   private nodeState = new Map<string, { online: boolean; name: string; pending?: boolean }>();
   private nodeTimer: NodeJS.Timeout | null = null;
@@ -107,9 +109,11 @@ export class NotificationService {
       sfClient: SfClient;
       loggerBus: LoggerBus;
       hasQueuedMessages: (sessionId: string) => boolean;
+      securityPushCooldownMs?: number;
     },
   ) {
     this.db = db;
+    this.securityPushCooldownMs = Math.max(0, deps.securityPushCooldownMs ?? 60_000);
     ensureTables(db);
     this.fcm = new FcmClient(path.join(deps.configDir, "fcm-service-account.json"));
     const vapid = this.loadOrCreateVapid();
@@ -294,6 +298,48 @@ export class NotificationService {
 
   // ---------- event hooks ----------
   handleStudioEvent(event: StudioEvent): void {
+    if (event.type === "muse_watch_status") {
+      if (!event.watch.quarantined) {
+        this.lastSecurityPushByAccount.delete(event.accountId);
+      }
+      return;
+    }
+    if (event.type === "muse_audit_alert") {
+      if (event.alert.severity !== "critical") return;
+      const now = Date.now();
+      const lastPushAt = this.lastSecurityPushByAccount.get(event.accountId) ?? 0;
+      if (this.securityPushCooldownMs > 0 && now - lastPushAt < this.securityPushCooldownMs) {
+        return;
+      }
+      if (this.lastSecurityPushByAccount.size > 200) {
+        for (const [k, ts] of this.lastSecurityPushByAccount) {
+          if (now - ts > 600_000) this.lastSecurityPushByAccount.delete(k);
+        }
+      }
+      this.lastSecurityPushByAccount.set(event.accountId, now);
+      const KNOWN_ALERT_KINDS = new Set([
+        "foreign_thread",
+        "foreign_main_chat",
+        "foreign_message",
+        "thread_deleted",
+        "thread_archived",
+        "turn_deleted",
+        "coverage_lost",
+        "queue_overflow",
+      ]);
+      const safeKind = KNOWN_ALERT_KINDS.has(event.alert.kind)
+        ? event.alert.kind
+        : "security_alert";
+      this.fire({
+        kind: "security",
+        title: "Cảnh báo bảo mật Muse — Đã khóa cách ly",
+        body: `Phát hiện hoạt động bất thường (${safeKind}). Quyền MCP đã bị thu hồi — mở K Studio để kiểm tra.`,
+        url: "/",
+        tag: `muse-quarantine-${event.accountId}`,
+        force: true,
+      });
+      return;
+    }
     if (event.type !== "turn_done") return;
     if (event.status === "aborted" || event.aborted) return;
     if (this.deps.hasQueuedMessages(event.sessionId)) return;

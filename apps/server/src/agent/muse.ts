@@ -21,6 +21,7 @@ import {
   type McpServerRuntimeConfig,
   type MuseAccountSummary,
   type MuseAuditAlert,
+  type MuseAuditAlertKind,
   type MuseLeaseSummary,
   type MuseQuotaSnapshot,
   type PermissionMode,
@@ -1280,7 +1281,12 @@ export function sanitizeMuseWidget(raw: unknown, context?: RedactContext): TurnW
 export interface MuseTurnTransportCallbacks {
   onThread?: (threadId: string, vmId?: string | null) => void;
   onSendStarted?: (info: { threadId?: string | null; vmId?: string | null }) => void;
-  onUserMessageAck?: (ack: { threadId: string; messageId: string; vmId?: string | null }) => void;
+  onUserMessageAck?: (ack: {
+    threadId: string;
+    messageId: string;
+    vmId?: string | null;
+    confirmed?: boolean;
+  }) => void;
   onStatus?: (text: string) => void;
   onDelta?: (delta: string) => void;
   onWidget?: (widget: TurnWidget) => void;
@@ -1295,6 +1301,14 @@ export interface MuseTransport {
   test(): Promise<{ ok: boolean; vmIdPrefix?: string | null; latencyMs?: number; error?: string | null }>;
   quota?(): Promise<{ ok: boolean; quota?: MuseQuotaSnapshot | null; error?: string | null }>;
   setWatcherHandlers?(handlers: MuseWatcherHandlers | null): void;
+  startIdleWatch?(): Promise<void>;
+  stopIdleWatch?(): Promise<void>;
+  resetIdleBaseline?(): Promise<void>;
+  verifyAndResetIdleBaseline?(): Promise<{
+    ok: boolean;
+    status: "watching" | "coverage_lost" | "off";
+    reason?: string;
+  }>;
   watchStart?(opts?: { forceReconnect?: boolean; watchGen?: number }): Promise<{
     ok: boolean;
     vmId?: string | null;
@@ -2545,12 +2559,44 @@ interface MuseLease {
   sf: Pick<SfClient, "fsRequest"> & Partial<Pick<SfClient, "exec" | "getNode">>;
   emit: (e: StudioEvent) => void;
   controller: AbortController;
+  privilegedController: AbortController;
   signal: AbortSignal;
   expiresAt: number;
+  admissionState: "preparing" | "waiting_for_ack" | "active" | "draining" | "closed";
+  leaseGen: number;
   inFlightMcpCalls: number;
+  totalMcpCalls: number;
+  suspectWriteBlocked: boolean;
   readFilesByPath: Map<string, ReadRecord>;
   readFilesByRev: Map<string, { path: string; sha256: string }>;
 }
+
+const MAX_CONCURRENT_MCP_CALLS = 4;
+const MAX_MCP_CALLS_PER_TURN = 60;
+const CONTEXT_RECOVERY_BUDGET_EXTRA = 5;
+const SUSPECT_ALLOWED_READONLY_TOOLS = new Set([
+  "studio_get_context",
+  "node_tree",
+  "node_list",
+  "node_glob",
+  "node_grep",
+  "node_read",
+  "node_git_status",
+  "node_git_diff",
+  "node_git_log",
+  "skill_list",
+  "skill_read",
+  "skill_read_file",
+  "search_conversations",
+  "get_conversation",
+  "read_conversation_turn",
+  "todo_list",
+  "list_subagent_models",
+  "list_subagents",
+  "read_subagent",
+  "mcp_get_server_info",
+  "mcp_get_tool_schema",
+]);
 
 interface MuseAccountRuntime {
   accountId: string;
@@ -2898,7 +2944,17 @@ export class MuseService {
   private secretVersion = 1;
   private cachedSecretVersion = 0;
   private cachedSecrets: ExactSecretEntry[] = [];
+  private nextLeaseGen = 1;
+  private readonly localQuarantinedAccounts = new Set<string>();
+  private readonly unlockingAccounts = new Set<string>();
   private shuttingDown = false;
+
+  private isAccountQuarantined(accountId: string): boolean {
+    if (this.localQuarantinedAccounts.has(accountId) || this.unlockingAccounts.has(accountId)) {
+      return true;
+    }
+    return Boolean(this.watcher?.isQuarantined(accountId));
+  }
 
   constructor(opts: MuseServiceOptions = {}) {
     this.sfFallback = opts.sf;
@@ -2948,6 +3004,7 @@ export class MuseService {
           },
           getAccountLabel: (accountId) => this.store.getAccount(accountId)?.label ?? accountId,
           onCriticalQuarantine: (accountId) => {
+            this.localQuarantinedAccounts.add(accountId);
             this.revokeLeases({ accountId });
           },
           ...opts.watcherOptions,
@@ -2957,6 +3014,11 @@ export class MuseService {
 
   startWatchers(): void {
     this.watcher?.startAllEnabled(2_500);
+    for (const acc of this.store.listAccounts()) {
+      if ((acc.transport ?? "python-worker") === "chrome-cdp" && acc.cdpUrl?.trim()) {
+        this.ensureChromeIdleWatch(acc.id);
+      }
+    }
   }
 
   getWatcher(): MuseIntrusionWatcher | null {
@@ -3154,17 +3216,121 @@ export class MuseService {
       : Boolean(auth?.cookie);
   }
 
+  private isWatchEnabledForAccount(acc: MuseAccountRecord | null | undefined): boolean {
+    if (!acc) return false;
+    return (acc.transport ?? "python-worker") === "chrome-cdp"
+      ? Boolean(acc.cdpUrl?.trim())
+      : Boolean(acc.intrusionWatchEnabled);
+  }
+
+  private ensureChromeIdleWatch(accountId: string): void {
+    if (this.shuttingDown || this.transportFactory) return;
+    const acc = this.store.getAccount(accountId);
+    if (!acc || (acc.transport ?? "python-worker") !== "chrome-cdp" || !acc.cdpUrl?.trim()) {
+      return;
+    }
+    const rt = this.getOrCreateRuntime(accountId);
+    if (rt.state !== "ready") return;
+    try {
+      const transport = this.ensureTransport(rt);
+      void transport.startIdleWatch?.().catch(() => {});
+    } catch {
+      // ignore invalid CDP URL at startup
+    }
+  }
+
   private handleChromeForeignActivity(
     accountId: string,
     ev: MuseChromeForeignActivityEvent,
   ): void {
+    const severity: "critical" | "suspect" =
+      ev.severity ?? (ev.kind === "unread_indicator" ? "suspect" : "critical");
+    const mappedKind: MuseAuditAlertKind =
+      ev.kind === "unread_indicator" ? "foreign_thread" : ev.kind;
+    if (severity === "suspect") {
+      for (const activeLease of this.activeLeases.values()) {
+        if (activeLease.accountId === accountId && !activeLease.signal.aborted) {
+          activeLease.suspectWriteBlocked = true;
+          if (!activeLease.privilegedController.signal.aborted) {
+            activeLease.privilegedController.abort(
+              new Error("Phát hiện dấu hiệu bất thường trên tài khoản Muse — tạm chặn thao tác ghi."),
+            );
+          }
+          this.clearApprovals({ turnId: activeLease.turnId });
+        }
+      }
+      this.loggerBus?.warn(
+        "agent",
+        "muse.chrome.foreign_suspect",
+        `Detected suspect Chrome activity (${ev.kind}) on Muse account "${accountId}". Blocking privileged tools for this turn.`,
+        {
+          data: {
+            accountId,
+            kind: ev.kind,
+            threadId: ev.threadId ?? null,
+            messageId: ev.messageId ?? null,
+          },
+        },
+      );
+      try {
+        this.watcher?.reportExternalIntrusion({
+          accountId,
+          vmId: "chrome-cdp",
+          severity: "suspect",
+          kind: mappedKind,
+          reason: ev.reason || "Phát hiện dấu hiệu hoạt động bất thường trên Chrome GUI.",
+          sessionId: ev.threadId ?? null,
+          messageId: ev.messageId ?? null,
+          details: { source: "chrome-cdp", rawKind: ev.kind, ...(ev.details ?? {}) },
+        });
+      } catch (err) {
+        this.loggerBus?.warn(
+          "agent",
+          "muse.audit.persist_failed",
+          `Failed to persist suspect Chrome alert for "${accountId}".`,
+          { data: { accountId, error: err instanceof Error ? err.message.slice(0, 120) : String(err).slice(0, 120) } },
+        );
+      }
+      return;
+    }
+
+    // C2: Lock account in memory and revoke all active leases SYNCHRONOUSLY BEFORE persistence!
+    this.localQuarantinedAccounts.add(accountId);
+    this.revokeLeases({ accountId });
     this.loggerBus?.warn(
       "agent",
       "muse.chrome.foreign_activity",
-      `Detected foreign Chrome activity (${ev.kind}) on Muse account "${accountId}". Revoking active leases.`,
-      { data: { accountId, kind: ev.kind, threadId: ev.threadId ?? null, messageId: ev.messageId ?? null } },
+      `Detected foreign Chrome activity (${ev.kind}) on Muse account "${accountId}". Quarantining account and revoking active leases.`,
+      {
+        data: {
+          accountId,
+          kind: ev.kind,
+          threadId: ev.threadId ?? null,
+          messageId: ev.messageId ?? null,
+        },
+      },
     );
-    this.revokeLeases({ accountId });
+    if (this.watcher) {
+      try {
+        this.watcher.reportExternalIntrusion({
+          accountId,
+          vmId: "chrome-cdp",
+          severity: "critical",
+          kind: mappedKind,
+          reason: ev.reason || `Phát hiện hoạt động lạ (${ev.kind}) trên Chrome GUI Muse.`,
+          sessionId: ev.threadId ?? null,
+          messageId: ev.messageId ?? null,
+          details: { source: "chrome-cdp", rawKind: ev.kind, ...(ev.details ?? {}) },
+        });
+      } catch (err) {
+        this.loggerBus?.warn(
+          "agent",
+          "muse.audit.persist_failed",
+          `Failed to persist critical Chrome alert for "${accountId}" — account remains quarantined in memory.`,
+          { data: { accountId, error: err instanceof Error ? err.message.slice(0, 120) : String(err).slice(0, 120) } },
+        );
+      }
+    }
   }
 
   private ensureTransport(runtime: MuseAccountRuntime): MuseTransport {
@@ -3189,6 +3355,12 @@ export class MuseService {
         cdpUrl: safeCdpUrl,
         accountId: runtime.accountId,
         onForeignActivity: (ev) => this.handleChromeForeignActivity(runtime.accountId, ev),
+        onWatchStatus: (ev) =>
+          this.watcher?.updateExternalWatchStatus(runtime.accountId, ev.status, {
+            vmId: "chrome-cdp",
+            reason: ev.reason,
+            lastEventAt: ev.lastEventAt,
+          }),
       });
       runtime.transport = created;
       return created;
@@ -3202,6 +3374,7 @@ export class MuseService {
     this.watcher?.stopAccount(runtime.accountId);
     const t = runtime.transport;
     if (!t) return;
+    await t.stopIdleWatch?.().catch(() => {});
     if (t === this.defaultTransport) {
       try {
         await t.reload();
@@ -3280,6 +3453,9 @@ export class MuseService {
       } catch (err) {
         if (targetState === "updating" || this.store.hasAccount(accountId)) {
           rt.state = "ready";
+          if ((this.store.getAccount(accountId)?.transport ?? "python-worker") === "chrome-cdp") {
+            this.ensureChromeIdleWatch(accountId);
+          }
         }
         throw err;
       }
@@ -3347,8 +3523,8 @@ export class MuseService {
         quotaError: rt?.quotaError ?? null,
         intrusionWatchEnabled: Boolean(acc.intrusionWatchEnabled),
         watch: this.watcher
-          ? this.watcher.getSummary(acc.id, Boolean(acc.intrusionWatchEnabled))
-          : makeDefaultOffWatchSummary(Boolean(acc.intrusionWatchEnabled)),
+          ? this.watcher.getSummary(acc.id, this.isWatchEnabledForAccount(acc))
+          : makeDefaultOffWatchSummary(this.isWatchEnabledForAccount(acc)),
         createdAt: acc.createdAt,
         updatedAt: acc.updatedAt,
       };
@@ -3811,6 +3987,10 @@ export class MuseService {
           (filter.accountId === undefined || lease.accountId === filter.accountId) &&
           (filter.sessionId === undefined || lease.sessionId === filter.sessionId));
       if (!match) continue;
+      lease.admissionState = "closed";
+      if (!lease.privilegedController.signal.aborted) {
+        lease.privilegedController.abort(new Error("Muse lease đã bị thu hồi."));
+      }
       if (!lease.controller.signal.aborted) {
         lease.controller.abort(new Error("Muse lease đã bị thu hồi."));
       }
@@ -3843,7 +4023,7 @@ export class MuseService {
   }
 
   private assertNotQuarantined(accountId: string, accountLabel?: string): void {
-    if (this.watcher?.isQuarantined(accountId)) {
+    if (this.isAccountQuarantined(accountId)) {
       const label = accountLabel || this.store.getAccount(accountId)?.label || accountId;
       throw new Error(
         `Tài khoản Muse "${label}" đang bị khóa cách ly do phát hiện hoạt động lạ. Vào Settings → Muse để kiểm tra và mở khóa.`,
@@ -3891,6 +4071,7 @@ export class MuseService {
     await Promise.all(
       [...transports].map(async (t) => {
         try {
+          await t.stopIdleWatch?.().catch(() => {});
           await t.close();
         } catch {
           // ignore close error on shutdown
@@ -4054,6 +4235,8 @@ export class MuseService {
         this.bumpSecretVersion();
         if (acc.intrusionWatchEnabled && transport !== "chrome-cdp") {
           this.watcher?.syncAccountWatch(acc.id);
+        } else if (transport === "chrome-cdp" && acc.cdpUrl?.trim()) {
+          this.ensureChromeIdleWatch(acc.id);
         }
         const status = this.buildStatusPayload(c, acc.id);
         const account = status.accounts.find((a) => a.id === acc.id) ?? null;
@@ -4124,6 +4307,9 @@ export class MuseService {
         ) {
           this.watcher?.syncAccountWatch(existing.id);
         }
+        if (nextTransport === "chrome-cdp") {
+          this.ensureChromeIdleWatch(existing.id);
+        }
         const status = this.buildStatusPayload(c, existing.id);
         const account = status.accounts.find((a) => a.id === existing.id) ?? null;
         return jsonNoStore(c, { ok: true, account, status });
@@ -4157,6 +4343,7 @@ export class MuseService {
           this.onOrderChange?.();
         });
         this.watcher?.purgeAccount(existing.id);
+        this.localQuarantinedAccounts.delete(existing.id);
         this.lifecycleHooks.onInvalidateAccountSessions?.(existing.id);
         return jsonNoStore(c, { ok: true, status: this.buildStatusPayload(c) });
       } catch (err) {
@@ -4173,11 +4360,12 @@ export class MuseService {
         }
         const limitRaw = Number(c.req.query("limit") ?? "50");
         const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(200, Math.floor(limitRaw))) : 50;
+        const watchEnabled = this.isWatchEnabledForAccount(targetAcc);
         return jsonNoStore(c, {
           accountId: targetAcc.id,
           watch: this.watcher
-            ? this.watcher.getSummary(targetAcc.id, Boolean(targetAcc.intrusionWatchEnabled))
-            : makeDefaultOffWatchSummary(Boolean(targetAcc.intrusionWatchEnabled)),
+            ? this.watcher.getSummary(targetAcc.id, watchEnabled)
+            : makeDefaultOffWatchSummary(watchEnabled),
           alerts: this.watcher ? this.watcher.listAlerts(targetAcc.id, limit) : [],
         });
       } catch (err) {
@@ -4198,7 +4386,7 @@ export class MuseService {
         }
         const watch = this.watcher
           ? await this.watcher.runManualCheck(targetAcc.id)
-          : makeDefaultOffWatchSummary(Boolean(targetAcc.intrusionWatchEnabled));
+          : makeDefaultOffWatchSummary(this.isWatchEnabledForAccount(targetAcc));
         return jsonNoStore(c, {
           ok: true,
           accountId: targetAcc.id,
@@ -4224,13 +4412,14 @@ export class MuseService {
             ? this.watcher.ackAlerts(targetAcc.id, { all: true })
             : this.watcher.ackAlerts(targetAcc.id, { alertIds: parsed.data.alertIds })
           : 0;
+        const watchEnabled = this.isWatchEnabledForAccount(targetAcc);
         return jsonNoStore(c, {
           ok: true,
           ackedCount,
           accountId: targetAcc.id,
           watch: this.watcher
-            ? this.watcher.getSummary(targetAcc.id, Boolean(targetAcc.intrusionWatchEnabled))
-            : makeDefaultOffWatchSummary(Boolean(targetAcc.intrusionWatchEnabled)),
+            ? this.watcher.getSummary(targetAcc.id, watchEnabled)
+            : makeDefaultOffWatchSummary(watchEnabled),
         });
       } catch (err) {
         return this.routeError(c, err);
@@ -4246,21 +4435,111 @@ export class MuseService {
       try {
         const targetAcc = this.store.resolveAccountForRequest(parsed.data.accountId);
         if (!targetAcc) throw new MuseAccountNotFoundError(parsed.data.accountId);
+        const isChrome = (targetAcc.transport ?? "python-worker") === "chrome-cdp";
+        // H2: Rotate credential based on actual auth mode (cleanMessageMode uses per-account token even on python-worker)
+        const isCleanAccount = isChrome || Boolean(targetAcc.cleanMessageMode);
         let tokenRotated = false;
+        let tokenFingerprint: string | null = null;
         if (parsed.data.rotateMcpToken) {
-          this.rotateToken();
+          if (isCleanAccount) {
+            const newAccountToken = this.store.rotateAccountMcpToken(targetAcc.id);
+            this.bumpSecretVersion();
+            this.revokeLeases({ accountId: targetAcc.id });
+            tokenFingerprint = fingerprintToken(newAccountToken);
+          } else {
+            this.rotateToken();
+            tokenFingerprint = fingerprintToken(this.token);
+          }
           tokenRotated = true;
+        } else if (isCleanAccount) {
+          // L3: Return fingerprint matching the credential actually used by this account
+          const curAccToken = this.store.getAccountMcpToken(targetAcc.id);
+          tokenFingerprint = curAccToken ? fingerprintToken(curAccToken) : null;
+        } else {
+          tokenFingerprint = fingerprintToken(this.token);
         }
-        const watch = this.watcher
-          ? await this.watcher.unlockAccount(targetAcc.id, {
+        // R2-H1: For Chrome accounts, hold admission lock while verifying observer & baseline
+        // BEFORE clearing quarantine; abort unlock if a newer critical alert arrives mid-verify.
+        let watch: ReturnType<typeof makeDefaultOffWatchSummary>;
+        if (isChrome && targetAcc.cdpUrl?.trim() && this.watcher) {
+          this.unlockingAccounts.add(targetAcc.id);
+          try {
+            const getLatestCriticalId = () =>
+              this.watcher
+                ?.listAlerts(targetAcc.id, 50)
+                .find((a) => a.severity === "critical")?.id ?? null;
+            const preCriticalId = getLatestCriticalId();
+            let verifiedStatus: "watching" | "coverage_lost" | "off" = "coverage_lost";
+            let verifiedReason: string | undefined;
+            const rt = this.getOrCreateRuntime(targetAcc.id);
+            if (rt.state === "ready") {
+              try {
+                const transport = this.ensureTransport(rt);
+                if (transport.verifyAndResetIdleBaseline) {
+                  const check = await transport.verifyAndResetIdleBaseline();
+                  verifiedStatus = check.ok
+                    ? check.status
+                    : check.status === "off"
+                      ? "off"
+                      : "coverage_lost";
+                  verifiedReason = check.reason;
+                } else {
+                  await transport.resetIdleBaseline?.();
+                  verifiedStatus = "watching";
+                }
+              } catch {
+                verifiedStatus = "coverage_lost";
+                verifiedReason = "Không thể xác minh lại Chrome DOM observer sau khi mở khóa.";
+              }
+            } else {
+              verifiedReason = "Tài khoản Muse đang bận cập nhật, chưa thể xác minh observer.";
+            }
+            const postCriticalId = getLatestCriticalId();
+            if (postCriticalId !== preCriticalId) {
+              return jsonNoStore(
+                c,
+                {
+                  error:
+                    "Phát hiện cảnh báo bảo mật mới trong khi đang xác minh Chrome observer — giữ nguyên khóa cách ly.",
+                },
+                409,
+              );
+            }
+            watch = await this.watcher.unlockAccount(targetAcc.id, {
               rebaseline: Boolean(parsed.data.rebaseline),
-            })
-          : makeDefaultOffWatchSummary(Boolean(targetAcc.intrusionWatchEnabled));
+            });
+            this.localQuarantinedAccounts.delete(targetAcc.id);
+            if (verifiedStatus === "watching") {
+              this.watcher.updateExternalWatchStatus(targetAcc.id, "watching", {
+                vmId: "chrome-cdp",
+                lastEventAt: Date.now(),
+              });
+            } else {
+              this.watcher.updateExternalWatchStatus(targetAcc.id, verifiedStatus, {
+                vmId: "chrome-cdp",
+                reason: verifiedReason,
+              });
+            }
+            watch = this.watcher.getSummary(
+              targetAcc.id,
+              this.isWatchEnabledForAccount(targetAcc),
+            );
+          } finally {
+            this.unlockingAccounts.delete(targetAcc.id);
+          }
+        } else {
+          watch = this.watcher
+            ? await this.watcher.unlockAccount(targetAcc.id, {
+                rebaseline: Boolean(parsed.data.rebaseline),
+              })
+            : makeDefaultOffWatchSummary(this.isWatchEnabledForAccount(targetAcc));
+          this.localQuarantinedAccounts.delete(targetAcc.id);
+        }
         return jsonNoStore(c, {
           ok: true,
           accountId: targetAcc.id,
           tokenRotated,
-          tokenFingerprint: fingerprintToken(this.token),
+          tokenFingerprint,
           watch,
           status: this.buildStatusPayload(c, targetAcc.id),
         });
@@ -4322,7 +4601,9 @@ export class MuseService {
         if (updated.cookieChanged) {
           this.lifecycleHooks.onInvalidateAccountSessions?.(targetAcc.id);
         }
-        if (updated.account.intrusionWatchEnabled) {
+        if ((updated.account.transport ?? "python-worker") === "chrome-cdp") {
+          this.ensureChromeIdleWatch(targetAcc.id);
+        } else if (updated.account.intrusionWatchEnabled) {
           this.watcher?.syncAccountWatch(targetAcc.id);
         }
         const auth = this.store.getAuthConfig(targetAcc.id);
@@ -4437,8 +4718,10 @@ export class MuseService {
     req: { kind: ApprovalKind; path: string; before?: string; text: string; summary: string },
     reqSignal?: AbortSignal,
   ): Promise<boolean> {
+    if (lease.suspectWriteBlocked) return Promise.resolve(false);
     const combined = AbortSignal.any([
       lease.signal,
+      lease.privilegedController.signal,
       AbortSignal.timeout(APPROVAL_TIMEOUT_MS),
       ...(reqSignal ? [reqSignal] : []),
     ]);
@@ -4714,7 +4997,7 @@ export class MuseService {
     const isCleanMode = Boolean(
       targetAcc.cleanMessageMode ?? (targetAcc.transport === "chrome-cdp"),
     );
-    if (this.watcher?.isQuarantined(targetAcc.id)) {
+    if (this.isAccountQuarantined(targetAcc.id)) {
       throw new Error(
         `Tài khoản Muse "${targetAcc.label}" đang bị khóa cách ly do phát hiện hoạt động lạ. Vào Settings → Muse để kiểm tra và mở khóa.`,
       );
@@ -4823,6 +5106,7 @@ export class MuseService {
       const releaseSlot = await op.runtime.semaphore.acquire(input.signal);
       try {
         const controller = new AbortController();
+        const privilegedController = new AbortController();
         const leaseSignal = AbortSignal.any([
           input.signal,
           controller.signal,
@@ -4907,6 +5191,9 @@ export class MuseService {
               ? "writable_turn"
               : null;
 
+        const requiresAckBeforeAdmission =
+          isCleanMode && transport instanceof ChromeCdpMuseTransport;
+
         const lease: MuseLease = {
           accountId: targetAcc.id,
           accountLabel: targetAcc.label,
@@ -4940,9 +5227,14 @@ export class MuseService {
           sf: input.sf ?? this.sfFallback!,
           emit: input.emit,
           controller,
+          privilegedController,
           signal: leaseSignal,
           expiresAt: Date.now() + LEASE_DURATION_MS,
+          admissionState: requiresAckBeforeAdmission ? "preparing" : "active",
+          leaseGen: this.nextLeaseGen++,
           inFlightMcpCalls: 0,
+          totalMcpCalls: 0,
+          suspectWriteBlocked: false,
           readFilesByPath: new Map(),
           readFilesByRev: new Map(),
         };
@@ -4961,7 +5253,9 @@ export class MuseService {
         try {
           this.assertNotQuarantined(targetAcc.id, targetAcc.label);
           this.activeLeases.set(tokenHash, lease);
-          this.activeLeaseByAccount.set(targetAcc.id, lease);
+          if (!requiresAckBeforeAdmission) {
+            this.activeLeaseByAccount.set(targetAcc.id, lease);
+          }
           this.bumpSecretVersion();
           const storedForTurn = this.getStoredConfig();
           const lazyBuiltins: McpServerRuntimeConfig[] = [];
@@ -5229,6 +5523,9 @@ export class MuseService {
                 releasePendingThreadStart = null;
               },
               onSendStarted: (info) => {
+                if (lease.admissionState === "preparing") {
+                  lease.admissionState = "waiting_for_ack";
+                }
                 input.onSendStarted?.();
                 if (turnIntent) {
                   this.watcher?.touchTurnIntent({
@@ -5239,7 +5536,20 @@ export class MuseService {
                 }
               },
               onUserMessageAck: (ack) => {
-                if (turnIntent) {
+                // C1: Only admit from waiting_for_ack with confirmed full match AND resolved threadId
+                if (
+                  requiresAckBeforeAdmission &&
+                  ack.confirmed === true &&
+                  Boolean(ack.threadId) &&
+                  !leaseSignal.aborted &&
+                  !this.isAccountQuarantined(targetAcc.id) &&
+                  lease.admissionState === "waiting_for_ack"
+                ) {
+                  lease.admissionState = "active";
+                  this.activeLeaseByAccount.set(targetAcc.id, lease);
+                }
+                // M3: Only finalize outbound intent & message ownership on confirmed ACK
+                if (turnIntent && ack.threadId && ack.confirmed !== false) {
                   this.watcher?.onTurnUserMessageAck({
                     intentId: turnIntent.intentId,
                     accountId: targetAcc.id,
@@ -5312,6 +5622,15 @@ export class MuseService {
             },
           );
 
+          // Stop admitting NEW clean-mode MCP requests immediately after transport returns
+          // (before redactor.finish(), media, widgets, and waitForDrain).
+          if (lease.admissionState !== "closed") {
+            lease.admissionState = "draining";
+          }
+          if (this.activeLeaseByAccount.get(targetAcc.id) === lease) {
+            this.activeLeaseByAccount.delete(targetAcc.id);
+          }
+
           if (res.threadId) {
             resolvedThreadId = res.threadId;
             lease.resolvedThreadId = res.threadId;
@@ -5357,10 +5676,6 @@ export class MuseService {
             input.emit({ sessionId: input.sessionId, turnId: input.turnId, type: "turn_widget", widget });
           }
 
-          // Stop admitting NEW clean-mode MCP requests before waiting for in-flight calls to drain (H1)
-          if (this.activeLeaseByAccount.get(targetAcc.id) === lease) {
-            this.activeLeaseByAccount.delete(targetAcc.id);
-          }
           // Wait briefly if any MCP call or approval is still finishing (H9)
           await this.waitForDrain(lease);
           if (lease.cleanMessageMode) {
@@ -5376,10 +5691,14 @@ export class MuseService {
           }
           return { threadId: resolvedThreadId, modeInstructionFingerprint };
         } finally {
+          lease.admissionState = "closed";
           releasePendingThreadStart?.();
           releasePendingThreadStart = null;
           inbound.cleanup();
           // H10: Always abort lease controller on normal completion too
+          if (!lease.privilegedController.signal.aborted) {
+            lease.privilegedController.abort(new Error("Muse turn ended"));
+          }
           if (!lease.controller.signal.aborted) {
             lease.controller.abort(new Error("Muse turn ended"));
           }
@@ -5453,6 +5772,11 @@ export class MuseService {
     if (Number.isFinite(contentLen) && contentLen > MAX_MCP_BODY_BYTES) {
       return c.json(jsonRpcError(null, -32600, "Request too large"), 413);
     }
+
+    const preBodyLeaseGen =
+      boundAccountId && boundCleanMode
+        ? (this.activeLeaseByAccount.get(boundAccountId)?.leaseGen ?? null)
+        : null;
 
     let rawBody: string;
     try {
@@ -5530,7 +5854,7 @@ export class MuseService {
 
       let lease: MuseLease | null = null;
       if (boundAccountId && boundCleanMode) {
-        if (this.watcher?.isQuarantined(boundAccountId)) {
+        if (this.isAccountQuarantined(boundAccountId)) {
           this.revokeLeases({ accountId: boundAccountId });
           return c.json(
             jsonRpcResult(
@@ -5540,16 +5864,23 @@ export class MuseService {
           );
         }
         const candidate = this.activeLeaseByAccount.get(boundAccountId) ?? null;
-        // M5: require candidate lease itself was created in cleanMessageMode
+        // M5: require candidate lease itself was created in cleanMessageMode and admitted (active)
         if (
           !candidate ||
           !candidate.cleanMessageMode ||
+          candidate.admissionState !== "active" ||
           Date.now() > candidate.expiresAt ||
           candidate.signal.aborted
         ) {
           this.loggerBus?.warn("http", "muse.mcp.denied_idle", "Rejected clean-mode Muse MCP tools/call with no active turn for account.");
           return c.json(
             jsonRpcResult(id, mcpToolErr("No active K Studio Muse turn/lease. Start a turn with Muse in K Studio.")),
+          );
+        }
+        if (preBodyLeaseGen === null || candidate.leaseGen !== preBodyLeaseGen) {
+          this.loggerBus?.warn("http", "muse.mcp.denied_turn_changed", "Rejected clean-mode Muse MCP tools/call because the active turn changed while reading request body.");
+          return c.json(
+            jsonRpcResult(id, mcpToolErr("Muse turn changed while MCP request was in flight.")),
           );
         }
         lease = candidate;
@@ -5585,9 +5916,24 @@ export class MuseService {
             jsonRpcResult(id, mcpToolErr("MCP token does not match the active Muse account for this lease.")),
           );
         }
+        if (lease.cleanMessageMode) {
+          this.loggerBus?.warn("http", "muse.mcp.denied_legacy_clean", "Rejected clean-mode Muse turn via legacy leaseToken fallback.");
+          return c.json(
+            jsonRpcResult(
+              id,
+              mcpToolErr("Clean-mode Muse turns must authenticate with the per-account MCP token (legacy leaseToken disabled)."),
+            ),
+          );
+        }
+        if (lease.admissionState !== "active") {
+          this.loggerBus?.warn("http", "muse.mcp.denied_idle", "Rejected Muse MCP tools/call before turn admission was active.");
+          return c.json(
+            jsonRpcResult(id, mcpToolErr("No active K Studio Muse turn/lease. Start a turn with Muse in K Studio.")),
+          );
+        }
       }
 
-      if (this.watcher?.isQuarantined(lease.accountId)) {
+      if (this.isAccountQuarantined(lease.accountId)) {
         this.revokeLeases({ accountId: lease.accountId });
         return c.json(
           jsonRpcResult(
@@ -5632,41 +5978,126 @@ export class MuseService {
         );
       }
 
+      if (lease.suspectWriteBlocked && !SUSPECT_ALLOWED_READONLY_TOOLS.has(toolName)) {
+        this.loggerBus?.warn(
+          "http",
+          "muse.mcp.denied_suspect",
+          `Blocked privileged tool "${toolName}" due to unverified suspect activity on Muse account "${lease.accountId}".`,
+        );
+        return c.json(
+          jsonRpcResult(
+            id,
+            mcpToolErr(
+              "Phát hiện dấu hiệu bất thường chưa xác minh trên tài khoản Muse — đã tạm chặn thao tác này trong turn.",
+            ),
+          ),
+        );
+      }
+
+      if (lease.inFlightMcpCalls >= MAX_CONCURRENT_MCP_CALLS) {
+        this.loggerBus?.warn(
+          "http",
+          "muse.mcp.rate_limited",
+          `Rejected Muse MCP "${toolName}" — exceeded MAX_CONCURRENT_MCP_CALLS (${MAX_CONCURRENT_MCP_CALLS}).`,
+        );
+        return c.json(
+          jsonRpcResult(
+            id,
+            mcpToolErr(
+              `Too many concurrent MCP tool calls (limit: ${MAX_CONCURRENT_MCP_CALLS}). Wait for in-flight calls to finish.`,
+            ),
+          ),
+        );
+      }
+      const maxCallsForTool =
+        toolName === "studio_get_context"
+          ? MAX_MCP_CALLS_PER_TURN + CONTEXT_RECOVERY_BUDGET_EXTRA
+          : MAX_MCP_CALLS_PER_TURN;
+      if (lease.totalMcpCalls >= maxCallsForTool) {
+        this.loggerBus?.warn(
+          "http",
+          "muse.mcp.rate_limited",
+          `Rejected Muse MCP "${toolName}" — exceeded MAX_MCP_CALLS_PER_TURN (${maxCallsForTool}).`,
+        );
+        return c.json(
+          jsonRpcResult(
+            id,
+            mcpToolErr(
+              `Exceeded maximum MCP tool calls for this turn (limit: ${maxCallsForTool}).`,
+            ),
+          ),
+        );
+      }
+
+      const expectedLeaseGen = lease.leaseGen;
+      const isLeaseRevokedNow = () =>
+        this.isAccountQuarantined(lease.accountId) ||
+        lease.signal.aborted ||
+        lease.admissionState === "closed" ||
+        lease.leaseGen !== expectedLeaseGen;
+
       let result: ReturnType<typeof mcpToolOk> | ReturnType<typeof mcpToolErr> = mcpToolErr("Unexpected error");
       try {
         // M10: increment inside try/finally so even emit() throwing cleans up
         lease.inFlightMcpCalls += 1;
-        lease.emit({
-          sessionId: lease.sessionId,
-          turnId: lease.turnId,
-          type: "tool_call",
-          toolCallId,
-          toolName,
-          input: inputForTrace,
-        });
-        result = await this.executeTool(lease, toolName, cleanArgs, c.req.raw?.signal);
-        if (
-          lease.cleanMessageMode &&
-          toolName !== "studio_get_context" &&
-          toolName !== "studio_set_title" &&
-          !lease.contextNudged
-        ) {
-          const curVer = lease.contextBundle.contextVersion;
-          const prevRead = lease.resolvedThreadId
-            ? this.lastReadContextByThread.get(`${lease.accountId}:${lease.resolvedThreadId}`)
-            : undefined;
-          if (lease.contextReadVersion !== curVer && prevRead !== curVer) {
-            lease.contextNudged = true;
-            result = {
-              ...result,
-              content: [
-                {
-                  type: "text",
-                  text: "[K Studio Notice: Active workspace context/mode/rules changed — call studio_get_context to load current rules, mode, skills, and todos.]",
-                },
-                ...result.content,
-              ],
-            } as ReturnType<typeof mcpToolOk>;
+        lease.totalMcpCalls += 1;
+        if (isLeaseRevokedNow()) {
+          result = mcpToolErr("Tài khoản Muse đã bị khóa hoặc turn đã kết thúc.");
+        } else if (lease.suspectWriteBlocked && !SUSPECT_ALLOWED_READONLY_TOOLS.has(toolName)) {
+          result = mcpToolErr(
+            "Phát hiện dấu hiệu bất thường chưa xác minh trên tài khoản Muse — đã tạm chặn thao tác này trong turn.",
+          );
+        } else {
+          lease.emit({
+            sessionId: lease.sessionId,
+            turnId: lease.turnId,
+            type: "tool_call",
+            toolCallId,
+            toolName,
+            input: inputForTrace,
+          });
+          result = await this.executeTool(lease, toolName, cleanArgs, c.req.raw?.signal);
+          if (isLeaseRevokedNow()) {
+            this.loggerBus?.warn(
+              "http",
+              "muse.mcp.discarded_revoked",
+              `Discarded Muse MCP "${toolName}" result after quarantine/revocation.`,
+            );
+            result = mcpToolErr(
+              "Tài khoản Muse đã bị khóa hoặc turn đã kết thúc trong lúc tool đang chạy — kết quả đã bị hủy.",
+            );
+          } else if (lease.suspectWriteBlocked && !SUSPECT_ALLOWED_READONLY_TOOLS.has(toolName)) {
+            this.loggerBus?.warn(
+              "http",
+              "muse.mcp.discarded_suspect",
+              `Discarded privileged Muse MCP "${toolName}" result after suspect activity.`,
+            );
+            result = mcpToolErr(
+              "Phát hiện dấu hiệu bất thường chưa xác minh trên tài khoản Muse — đã tạm chặn thao tác này trong turn.",
+            );
+          } else if (
+            lease.cleanMessageMode &&
+            toolName !== "studio_get_context" &&
+            toolName !== "studio_set_title" &&
+            !lease.contextNudged
+          ) {
+            const curVer = lease.contextBundle.contextVersion;
+            const prevRead = lease.resolvedThreadId
+              ? this.lastReadContextByThread.get(`${lease.accountId}:${lease.resolvedThreadId}`)
+              : undefined;
+            if (lease.contextReadVersion !== curVer && prevRead !== curVer) {
+              lease.contextNudged = true;
+              result = {
+                ...result,
+                content: [
+                  {
+                    type: "text",
+                    text: "[K Studio Notice: Active workspace context/mode/rules changed — call studio_get_context to load current rules, mode, skills, and todos.]",
+                  },
+                  ...result.content,
+                ],
+              } as ReturnType<typeof mcpToolOk>;
+            }
           }
         }
       } catch (err) {
@@ -5832,6 +6263,11 @@ export class MuseService {
         if (!isBuiltinMcpEnabled(stored, "studio_todo")) {
           return errOut("studio_todo is disabled in K Studio Settings.");
         }
+        if (name === "todo_write" && lease.suspectWriteBlocked) {
+          return errOut(
+            "Phát hiện dấu hiệu bất thường chưa xác minh trên tài khoản Muse — đã tạm chặn thao tác này.",
+          );
+        }
         if (combinedSignal.aborted) return errOut("Muse lease aborted.");
         const res = await this.todoMcpServer.invokeTool(
           { sessionId: lease.sessionId, turnId: lease.turnId, turnSeq: lease.turnSeq },
@@ -5851,6 +6287,11 @@ export class MuseService {
         }
         if (!isBuiltinMcpEnabled(stored, "studio_widgets")) {
           return errOut("studio_widgets is disabled in K Studio Settings.");
+        }
+        if (lease.suspectWriteBlocked) {
+          return errOut(
+            "Phát hiện dấu hiệu bất thường chưa xác minh trên tài khoản Muse — đã tạm chặn thao tác này.",
+          );
         }
         if (combinedSignal.aborted) return errOut("Muse lease aborted.");
         const res = this.widgetMcpServer.invokeTool(
@@ -6018,7 +6459,16 @@ export class MuseService {
     rawArgs: Record<string, unknown>,
     reqSignal?: AbortSignal,
   ): Promise<ReturnType<typeof mcpToolOk> | ReturnType<typeof mcpToolErr>> {
-    const combinedSignal = reqSignal ? AbortSignal.any([lease.signal, reqSignal]) : lease.signal;
+    const isPrivilegedTool = !SUSPECT_ALLOWED_READONLY_TOOLS.has(name);
+    const signals = [
+      lease.signal,
+      ...(reqSignal ? [reqSignal] : []),
+      ...(isPrivilegedTool ? [lease.privilegedController.signal] : []),
+    ];
+    const combinedSignal = signals.length === 1 ? signals[0]! : AbortSignal.any(signals);
+    const SUSPECT_BLOCKED_ERR =
+      "Phát hiện dấu hiệu bất thường chưa xác minh trên tài khoản Muse — đã tạm chặn thao tác này.";
+    const isSuspectBlockedNow = () => lease.suspectWriteBlocked && isPrivilegedTool;
     const errOut = (msg: string) => mcpToolErr(this.sanitizeMsg(msg));
 
     switch (name) {
@@ -6356,6 +6806,7 @@ export class MuseService {
         if (isBlockedScopedPath(scoped)) {
           return errOut("Access to sensitive file is blocked.");
         }
+        if (isSuspectBlockedNow()) return errOut(SUSPECT_BLOCKED_ERR);
         const r = await lease.sf.fsRequest(
           lease.nodeId,
           { op: "read", path: scoped.nodePath, allow_binary: true },
@@ -6396,6 +6847,7 @@ export class MuseService {
           );
         }
         if (combinedSignal.aborted) return errOut("Muse lease aborted.");
+        if (isSuspectBlockedNow()) return errOut(SUSPECT_BLOCKED_ERR);
         let dir: string;
         try {
           dir = this.attachmentsDirResolver(lease.sessionId);
@@ -6726,6 +7178,7 @@ export class MuseService {
           if (!approved) return errOut("User denied edit");
         }
         if (lease.signal.aborted) return errOut("Muse lease aborted.");
+        if (isSuspectBlockedNow()) return errOut(SUSPECT_BLOCKED_ERR);
 
         const writeRes = await lease.sf.fsRequest(
           lease.nodeId,
@@ -6891,6 +7344,7 @@ export class MuseService {
           if (!approved) return errOut("User denied edit");
         }
         if (lease.signal.aborted) return errOut("Muse lease aborted.");
+        if (isSuspectBlockedNow()) return errOut(SUSPECT_BLOCKED_ERR);
 
         const writeRes = await lease.sf.fsRequest(
           lease.nodeId,
@@ -6990,6 +7444,7 @@ export class MuseService {
           );
           if (!approved) return errOut("User denied write");
           if (lease.signal.aborted) return errOut("Muse lease aborted.");
+          if (isSuspectBlockedNow()) return errOut(SUSPECT_BLOCKED_ERR);
 
           // Re-verify right before write to prevent TOCTOU overwrite
           const recheck = await lease.sf.fsRequest(lease.nodeId, { op: "read", path: scoped.nodePath }, FS_TIMEOUT_MS, combinedSignal);
@@ -7009,6 +7464,7 @@ export class MuseService {
           }
         }
         if (lease.signal.aborted) return errOut("Muse lease aborted.");
+        if (isSuspectBlockedNow()) return errOut(SUSPECT_BLOCKED_ERR);
 
         const writeRes = await lease.sf.fsRequest(
           lease.nodeId,
@@ -7055,6 +7511,7 @@ export class MuseService {
           if (!approved) return errOut("User denied mkdir");
         }
         if (lease.signal.aborted) return errOut("Muse lease aborted.");
+        if (isSuspectBlockedNow()) return errOut(SUSPECT_BLOCKED_ERR);
         const r = await lease.sf.fsRequest(lease.nodeId, { op: "mkdir", path: scoped.nodePath }, FS_TIMEOUT_MS, combinedSignal);
         if (!r.ok) return errOut(r.error || "mkdir failed.");
         return mcpToolOk({ ok: true, path: scoped.displayPath });
@@ -7115,6 +7572,7 @@ export class MuseService {
           );
           if (!approved) return errOut("User denied delete");
           if (lease.signal.aborted) return errOut("Muse lease aborted.");
+          if (isSuspectBlockedNow()) return errOut(SUSPECT_BLOCKED_ERR);
 
           // Re-verify target right before delete
           if (targetKind === "empty_dir") {
@@ -7132,6 +7590,7 @@ export class MuseService {
           }
         }
         if (lease.signal.aborted) return errOut("Muse lease aborted.");
+        if (isSuspectBlockedNow()) return errOut(SUSPECT_BLOCKED_ERR);
 
         const r = await lease.sf.fsRequest(lease.nodeId, { op: "delete", path: scoped.nodePath }, FS_TIMEOUT_MS, combinedSignal);
         if (!r.ok) return errOut(r.error || "delete failed.");
@@ -7171,6 +7630,7 @@ export class MuseService {
           subCwd: scoped.displayPath,
           timeoutSec,
         });
+        if (isSuspectBlockedNow()) return errOut(SUSPECT_BLOCKED_ERR);
         const execRes = await lease.sf.exec(
           lease.nodeId,
           cmd,
@@ -7238,6 +7698,7 @@ export class MuseService {
         const safeRole = this.sanitizeMsg(parsed.data.role);
         const safePrompt = this.sanitizeMsg(parsed.data.prompt);
         const safeTitle = parsed.data.title ? this.sanitizeMsg(parsed.data.title) : undefined;
+        if (isSuspectBlockedNow()) return errOut(SUSPECT_BLOCKED_ERR);
         try {
           const res = await this.subagentManager.spawnSubagent(
             {
@@ -7268,6 +7729,7 @@ export class MuseService {
         const parsed = SendToSubagentArgs.safeParse(rawArgs);
         if (!parsed.success) return errOut("Invalid args for send_to_subagent");
         if (lease.signal.aborted) return errOut("Muse lease aborted.");
+        if (isSuspectBlockedNow()) return errOut(SUSPECT_BLOCKED_ERR);
         const leasePermissionCeiling: PermissionMode = lease.writable ? "acceptEdits" : "plan";
         const safeMessage = this.sanitizeMsg(parsed.data.message);
         try {
@@ -7330,6 +7792,7 @@ export class MuseService {
         if (!this.subagentManager) return errOut("Subagent orchestration is not available.");
         const parsed = SubagentIdArgs.safeParse(rawArgs);
         if (!parsed.success) return errOut("Invalid args for stop_subagent");
+        if (isSuspectBlockedNow()) return errOut(SUSPECT_BLOCKED_ERR);
         try {
           return mcpToolOk(
             redactObjectDeep(
@@ -7347,6 +7810,7 @@ export class MuseService {
         if (!this.subagentManager) return errOut("Subagent orchestration is not available.");
         const parsed = SubagentIdArgs.safeParse(rawArgs);
         if (!parsed.success) return errOut("Invalid args for close_subagent");
+        if (isSuspectBlockedNow()) return errOut(SUSPECT_BLOCKED_ERR);
         try {
           return mcpToolOk(
             redactObjectDeep(
@@ -7487,6 +7951,7 @@ export class MuseService {
             reason: "title_already_set",
           });
         }
+        if (isSuspectBlockedNow()) return errOut(SUSPECT_BLOCKED_ERR);
         let applied: boolean | void;
         try {
           applied = lease.onSessionTitle(sanitized);
@@ -7559,7 +8024,7 @@ export class MuseService {
             );
           }
         }
-        if (this.watcher?.isQuarantined(lease.accountId)) {
+        if (this.isAccountQuarantined(lease.accountId)) {
           this.revokeLeases({ accountId: lease.accountId });
           return errOut("Tài khoản Muse đang bị khóa cách ly do phát hiện hoạt động lạ.");
         }
@@ -7570,6 +8035,7 @@ export class MuseService {
           return errOut("No external or on-demand MCP servers are active for this Muse turn.");
         }
         if (combinedSignal.aborted) return errOut("Muse lease aborted.");
+        if (isSuspectBlockedNow()) return errOut(SUSPECT_BLOCKED_ERR);
         const res = await this.extMcpProxy.invokeLazyToolByToken(
           lease.extMcpToken,
           name,

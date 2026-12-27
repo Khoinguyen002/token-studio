@@ -522,6 +522,9 @@ export function MuseSettingsCard({
   >({});
   const quotaReqSeqRef = useRef<Record<string, number>>({});
   const accountsGenRef = useRef(0);
+  const statusReqSeqRef = useRef(0);
+  const statusRef = useRef<MuseStatusPayload | null>(null);
+  statusRef.current = status;
 
   const onStatusChangeRef = useRef(onStatusChange);
   onStatusChangeRef.current = onStatusChange;
@@ -546,6 +549,8 @@ export function MuseSettingsCard({
 
   const applyStatusSnapshot = (next: MuseStatusPayload, bumpGen = false) => {
     if (bumpGen) accountsGenRef.current += 1;
+    statusReqSeqRef.current += 1;
+    statusRef.current = next;
     setStatus(next);
     const aliveIds = new Set(next.accounts.map((a) => a.id));
     setQuotaById((prev) => {
@@ -663,9 +668,11 @@ export function MuseSettingsCard({
   };
 
   const loadStatus = async (fetchQuotas = false) => {
+    const seq = ++statusReqSeqRef.current;
     setLoading(true);
     try {
       const next = await api.museStatus();
+      if (statusReqSeqRef.current !== seq) return;
       applyStatusSnapshot(next, false);
       if (fetchQuotas && next.accounts.some((a) => a.authConfigured && a.transport !== "chrome-cdp")) {
         const gen = accountsGenRef.current;
@@ -734,6 +741,73 @@ export function MuseSettingsCard({
     setTestResultsById({});
     setQuotaErrorById({});
     void loadStatus(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active]);
+
+  const auditOpenByIdRef = useRef(auditOpenById);
+  auditOpenByIdRef.current = auditOpenById;
+  useEffect(() => {
+    if (!active) return;
+    const onWatchEvent = (ev: Event) => {
+      const detail = (ev as CustomEvent).detail as
+        | { type: "watch_status"; accountId: string; watch: MuseAccountSummary["watch"] }
+        | { type: "audit_alert"; accountId: string; alert: unknown; quarantined: boolean }
+        | undefined;
+      if (!detail?.accountId) return;
+      if (detail.type === "watch_status") {
+        statusReqSeqRef.current += 1;
+        const curStatus = statusRef.current;
+        const prevAcc = curStatus?.accounts.find((a) => a.id === detail.accountId) ?? null;
+        if (!prevAcc) {
+          void loadStatus(false);
+        } else {
+          const shouldInvalidate =
+            prevAcc.watch?.unackedAlertCount !== detail.watch?.unackedAlertCount ||
+            prevAcc.watch?.quarantined !== detail.watch?.quarantined;
+          const nextStatus: MuseStatusPayload = {
+            ...curStatus!,
+            accounts: curStatus!.accounts.map((a) =>
+              a.id === detail.accountId
+                ? {
+                    ...a,
+                    intrusionWatchEnabled:
+                      a.transport === "chrome-cdp"
+                        ? a.intrusionWatchEnabled
+                        : Boolean(detail.watch?.enabled),
+                    watch: detail.watch,
+                  }
+                : a,
+            ),
+          };
+          statusRef.current = nextStatus;
+          setStatus(nextStatus);
+          if (shouldInvalidate) {
+            setAuditById((prev) => {
+              if (!(detail.accountId in prev)) return prev;
+              const next = { ...prev };
+              delete next[detail.accountId];
+              return next;
+            });
+            if (auditOpenByIdRef.current[detail.accountId]) {
+              void loadAccountAudit(detail.accountId);
+            }
+          }
+        }
+      } else if (detail.type === "audit_alert") {
+        setAuditById((prev) => {
+          if (!(detail.accountId in prev)) return prev;
+          const next = { ...prev };
+          delete next[detail.accountId];
+          return next;
+        });
+        void loadStatus(false);
+        if (auditOpenByIdRef.current[detail.accountId]) {
+          void loadAccountAudit(detail.accountId);
+        }
+      }
+    };
+    window.addEventListener("studio:muse-watch-event", onWatchEvent);
+    return () => window.removeEventListener("studio:muse-watch-event", onWatchEvent);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active]);
 
@@ -1110,6 +1184,12 @@ export function MuseSettingsCard({
         ...(opts.rebaseline ? { rebaseline: true } : {}),
       });
       applyStatusSnapshot(res.status, false);
+      setUnlockOptsById((prev) => {
+        if (!(accountId in prev)) return prev;
+        const next = { ...prev };
+        delete next[accountId];
+        return next;
+      });
       if (res.tokenRotated) {
         setRevealedToken(null);
       }
@@ -1711,7 +1791,9 @@ export function MuseSettingsCard({
                   )}
 
                   {/* Intrusion Watcher Controls */}
-                  {acc.transport !== "chrome-cdp" && acc.watch && (() => {
+                  {acc.watch && (() => {
+                    const isChrome = acc.transport === "chrome-cdp";
+                    const usesAccountToken = isChrome || Boolean(acc.cleanMessageMode);
                     const isAuditOpen = Boolean(auditOpenById[acc.id]);
                     const auditData = auditById[acc.id] ?? null;
                     const auditLoading = Boolean(auditLoadingById[acc.id]);
@@ -1719,33 +1801,71 @@ export function MuseSettingsCard({
                       rotateMcpToken: false,
                       rebaseline: false,
                     };
+                    const watchActive = isChrome ? Boolean(acc.cdpUrl) : acc.intrusionWatchEnabled;
+                    const chromeStatusLabel = acc.watch.quarantined
+                      ? "Bị khóa cách ly"
+                      : acc.watch.status === "watching"
+                        ? "Đang giám sát DOM"
+                        : acc.watch.status === "initializing"
+                          ? "Đang kết nối DOM..."
+                          : acc.watch.status === "coverage_lost"
+                            ? "Mất kết nối CDP"
+                            : "Chưa kết nối";
+                    const chromeStatusClass = acc.watch.quarantined
+                      ? "text-rose-300"
+                      : acc.watch.status === "watching"
+                        ? "text-emerald-400"
+                        : acc.watch.status === "coverage_lost"
+                          ? "text-amber-300"
+                          : "text-zinc-500";
                     return (
                       <div className="space-y-2 rounded-lg border border-white/[0.06] bg-agy-code/60 p-2.5">
                         <div className="flex items-center justify-between gap-2 flex-wrap">
-                          <label className="flex items-center gap-2 text-[11px] font-medium text-zinc-200 cursor-pointer select-none">
-                            <input
-                              type="checkbox"
-                              checked={acc.intrusionWatchEnabled}
-                              disabled={!acc.authConfigured || busyKey !== null}
-                              onChange={() => void handleToggleWatch(acc)}
-                              className="rounded border-white/20 bg-agy-surface accent-coastal-500"
-                            />
-                            <ShieldCheck
-                              aria-hidden="true"
-                              className={
-                                acc.watch.quarantined
-                                  ? "w-3.5 h-3.5 text-rose-400"
-                                  : acc.watch.status === "watching"
-                                    ? "w-3.5 h-3.5 text-emerald-400"
-                                    : acc.watch.status === "coverage_lost"
-                                      ? "w-3.5 h-3.5 text-amber-300"
-                                      : "w-3.5 h-3.5 text-zinc-500"
-                              }
-                            />
-                            <span>Giám sát xâm nhập</span>
-                          </label>
+                          {isChrome ? (
+                            <div className="flex items-center gap-2 text-[11px] font-medium text-zinc-200 flex-wrap">
+                              <ShieldCheck
+                                aria-hidden="true"
+                                className={
+                                  acc.watch.quarantined
+                                    ? "w-3.5 h-3.5 text-rose-400"
+                                    : acc.watch.status === "watching"
+                                      ? "w-3.5 h-3.5 text-emerald-400"
+                                      : acc.watch.status === "coverage_lost"
+                                        ? "w-3.5 h-3.5 text-amber-300"
+                                        : "w-3.5 h-3.5 text-zinc-500"
+                                }
+                              />
+                              <span>Giám sát Chrome DOM</span>
+                              <span className={`text-[10px] font-medium ${chromeStatusClass}`}>
+                                · {chromeStatusLabel}
+                              </span>
+                            </div>
+                          ) : (
+                            <label className="flex items-center gap-2 text-[11px] font-medium text-zinc-200 cursor-pointer select-none">
+                              <input
+                                type="checkbox"
+                                checked={acc.intrusionWatchEnabled}
+                                disabled={!acc.authConfigured || busyKey !== null}
+                                onChange={() => void handleToggleWatch(acc)}
+                                className="rounded border-white/20 bg-agy-surface accent-coastal-500"
+                              />
+                              <ShieldCheck
+                                aria-hidden="true"
+                                className={
+                                  acc.watch.quarantined
+                                    ? "w-3.5 h-3.5 text-rose-400"
+                                    : acc.watch.status === "watching"
+                                      ? "w-3.5 h-3.5 text-emerald-400"
+                                      : acc.watch.status === "coverage_lost"
+                                        ? "w-3.5 h-3.5 text-amber-300"
+                                        : "w-3.5 h-3.5 text-zinc-500"
+                                }
+                              />
+                              <span>Giám sát xâm nhập</span>
+                            </label>
+                          )}
                           <div className="flex items-center gap-1 flex-wrap">
-                            {acc.intrusionWatchEnabled && acc.authConfigured && (
+                            {!isChrome && acc.intrusionWatchEnabled && acc.authConfigured && (
                               <Button
                                 variant="ghost"
                                 size="sm"
@@ -1783,11 +1903,13 @@ export function MuseSettingsCard({
                           </div>
                         </div>
 
-                        {acc.intrusionWatchEnabled && (
+                        {watchActive && (
                           <div className="flex items-center gap-x-3 gap-y-0.5 flex-wrap text-[10px] text-zinc-500 tabular-nums">
-                            <span>Quét cuối: {formatAuditTime(acc.watch.lastPollAt)}</span>
+                            {!isChrome && (
+                              <span>Quét cuối: {formatAuditTime(acc.watch.lastPollAt)}</span>
+                            )}
                             <span>Sự kiện live: {formatAuditTime(acc.watch.lastLiveEventAt)}</span>
-                            {acc.watch.vmId && (
+                            {!isChrome && acc.watch.vmId && (
                               <span className="font-mono">VM {acc.watch.vmId.slice(0, 8)}</span>
                             )}
                             {acc.watch.status === "coverage_lost" && acc.watch.coverageLostReason && (
@@ -1830,22 +1952,26 @@ export function MuseSettingsCard({
                                   }
                                   className="rounded border-rose-300/40 bg-rose-950/60"
                                 />
-                                Xoay Bearer token MCP dùng chung khi mở khóa
+                                {usesAccountToken
+                                  ? "Xoay Bearer token MCP riêng của tài khoản này khi mở khóa"
+                                  : "Xoay Bearer token MCP dùng chung khi mở khóa"}
                               </label>
-                              <label className="flex items-center gap-2 cursor-pointer select-none">
-                                <input
-                                  type="checkbox"
-                                  checked={unlockOpts.rebaseline}
-                                  onChange={(e) =>
-                                    setUnlockOptsById((prev) => ({
-                                      ...prev,
-                                      [acc.id]: { ...unlockOpts, rebaseline: e.target.checked },
-                                    }))
-                                  }
-                                  className="rounded border-rose-300/40 bg-rose-950/60"
-                                />
-                                Lấy lại baseline mới từ VM sau khi mở khóa
-                              </label>
+                              {!isChrome && (
+                                <label className="flex items-center gap-2 cursor-pointer select-none">
+                                  <input
+                                    type="checkbox"
+                                    checked={unlockOpts.rebaseline}
+                                    onChange={(e) =>
+                                      setUnlockOptsById((prev) => ({
+                                        ...prev,
+                                        [acc.id]: { ...unlockOpts, rebaseline: e.target.checked },
+                                      }))
+                                    }
+                                    className="rounded border-rose-300/40 bg-rose-950/60"
+                                  />
+                                  Lấy lại baseline mới từ VM sau khi mở khóa
+                                </label>
+                              )}
                             </div>
                             <div className="flex justify-end">
                               <Button

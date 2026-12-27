@@ -1342,3 +1342,267 @@ test("15. Auth/checkpoint errors pause watcher retries immediately, skip boot au
     h2.cleanup();
   }
 });
+
+test("16. chrome-cdp watcher guards: reportExternalIntrusion, updateExternalWatchStatus preserves quarantine, skip Noise APIs, unlock without Noise", async () => {
+  const h = createHarness();
+  try {
+    const createRes = await h.apiReq("/api/muse/accounts", {
+      method: "POST",
+      body: JSON.stringify({
+        label: "Muse Chrome",
+        transport: "chrome-cdp",
+        cdpUrl: "http://127.0.0.1:9229",
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const created = await createRes.json();
+    const accountId = created.account.id;
+    const watcher = h.service.getWatcher();
+    const transport = h.transports.get(accountId);
+
+    // Default enabled for chrome-cdp with cdpUrl
+    assert.equal(watcher.getSummary(accountId).enabled, true);
+
+    // startAllEnabled, syncAccountWatch, runManualCheck must skip Noise APIs for chrome-cdp
+    watcher.startAllEnabled(0);
+    watcher.syncAccountWatch(accountId);
+    await watcher.runManualCheck(accountId);
+    assert.equal(transport?.state.watchStartCalls ?? 0, 0);
+    assert.equal(watcher.loops.has(accountId), false);
+
+    // Suspect external intrusion records alert WITHOUT quarantining
+    watcher.reportExternalIntrusion({
+      accountId,
+      vmId: "chrome-cdp",
+      severity: "suspect",
+      kind: "foreign_thread",
+      reason: "unread indicator changed",
+    });
+    let summary = watcher.getSummary(accountId);
+    assert.equal(summary.quarantined, false);
+    assert.equal(summary.unackedAlertCount, 1);
+
+    // updateExternalWatchStatus works normally when not quarantined
+    watcher.updateExternalWatchStatus(accountId, "coverage_lost", { reason: "CDP down" });
+    summary = watcher.getSummary(accountId);
+    assert.equal(summary.status, "coverage_lost");
+    assert.equal(summary.coverageLostReason, "CDP down");
+
+    watcher.updateExternalWatchStatus(accountId, "watching", { lastEventAt: 123456 });
+    summary = watcher.getSummary(accountId);
+    assert.equal(summary.status, "watching");
+    assert.equal(summary.lastLiveEventAt, 123456);
+    assert.equal(summary.coverageLostReason, null);
+
+    // Critical external intrusion quarantines & emits muse_audit_alert(quarantined: true)
+    h.broadcastEvents.length = 0;
+    watcher.reportExternalIntrusion({
+      accountId,
+      vmId: "chrome-cdp",
+      severity: "critical",
+      kind: "foreign_message",
+      reason: "foreign user bubble detected",
+      messageId: "u-attacker",
+    });
+    assert.equal(watcher.isQuarantined(accountId), true);
+    assert.ok(
+      h.broadcastEvents.some(
+        (ev) => ev.type === "muse_audit_alert" && ev.quarantined === true && ev.alert.severity === "critical",
+      ),
+    );
+
+    // updateExternalWatchStatus while quarantined MUST preserve quarantined status
+    watcher.updateExternalWatchStatus(accountId, "watching", { lastEventAt: 999999 });
+    summary = watcher.getSummary(accountId);
+    assert.equal(summary.quarantined, true);
+    assert.equal(summary.status, "quarantined");
+    assert.equal(summary.lastLiveEventAt, 999999);
+
+    // unlockAccount clears quarantine & acks alerts without starting Noise APIs (H6: initializes Chrome DOM watch)
+    const unlocked = await watcher.unlockAccount(accountId, { rebaseline: true });
+    assert.equal(unlocked.quarantined, false);
+    assert.equal(unlocked.status, "initializing");
+    assert.equal(unlocked.unackedAlertCount, 0);
+    assert.equal(transport?.state.watchStartCalls ?? 0, 0);
+    assert.equal(watcher.loops.has(accountId), false);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("17. Round 2 unlock/namespace/gate parity: H2+L3 Python cleanMessageMode tokenFingerprint, H6 Chrome HTTP unlock, M4 vm_id chrome-cdp, M5 verifyThreadBeforeTurn skip", async () => {
+  const h = createHarness();
+  try {
+    // H2 + L3: Python-worker account with cleanMessageMode: true rotates ONLY per-account token & returns accurate tokenFingerprint
+    const { accountId: pyId } = await h.createAccount({ label: "Py Clean", watch: false });
+    const patchRes = await h.apiReq(`/api/muse/accounts/${pyId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ cleanMessageMode: true }),
+    });
+    assert.equal(patchRes.status, 200);
+    const oldAccTok = (
+      await (await h.apiReq(`/api/muse/accounts/${pyId}/token/reveal`, { method: "POST" })).json()
+    ).token;
+
+    const watcher = h.service.getWatcher();
+    watcher.reportExternalIntrusion({
+      accountId: pyId,
+      vmId: "legacy-vm-1",
+      severity: "critical",
+      kind: "foreign_thread",
+      reason: "test py clean",
+    });
+
+    const unlockNoRotate = await (
+      await h.apiReq("/api/muse/audit/unlock", {
+        method: "POST",
+        body: JSON.stringify({ accountId: pyId, rotateMcpToken: false }),
+      })
+    ).json();
+    assert.equal(unlockNoRotate.ok, true);
+    assert.equal(unlockNoRotate.tokenRotated, false);
+    assert.equal(typeof unlockNoRotate.tokenFingerprint, "string");
+    assert.ok(unlockNoRotate.tokenFingerprint.length > 0);
+    // Global token still works
+    assert.equal((await h.mcpCall({ jsonrpc: "2.0", id: 1, method: "ping" }, INITIAL_TOKEN)).status, 200);
+
+    // Rotate per-account token (global token MUST remain valid for clean accounts)
+    watcher.reportExternalIntrusion({
+      accountId: pyId,
+      vmId: "legacy-vm-1",
+      severity: "critical",
+      kind: "foreign_thread",
+      reason: "test py clean rotate",
+    });
+    const unlockRotate = await (
+      await h.apiReq("/api/muse/audit/unlock", {
+        method: "POST",
+        body: JSON.stringify({ accountId: pyId, rotateMcpToken: true }),
+      })
+    ).json();
+    assert.equal(unlockRotate.ok, true);
+    assert.equal(unlockRotate.tokenRotated, true);
+    assert.notEqual(unlockRotate.tokenFingerprint, unlockNoRotate.tokenFingerprint);
+    const newAccTok = (
+      await (await h.apiReq(`/api/muse/accounts/${pyId}/token/reveal`, { method: "POST" })).json()
+    ).token;
+    assert.notEqual(newAccTok, oldAccTok);
+    assert.equal((await h.mcpCall({ jsonrpc: "2.0", id: 2, method: "ping" }, oldAccTok)).status, 401);
+    assert.equal((await h.mcpCall({ jsonrpc: "2.0", id: 3, method: "ping" }, newAccTok)).status, 200);
+    assert.equal((await h.mcpCall({ jsonrpc: "2.0", id: 4, method: "ping" }, INITIAL_TOKEN)).status, 200);
+
+    // M4: Switching Python account to chrome-cdp isolates updateExternalWatchStatus to "chrome-cdp" vm_id
+    const switchRes = await h.apiReq(`/api/muse/accounts/${pyId}`, {
+      method: "PATCH",
+      body: JSON.stringify({
+        transport: "chrome-cdp",
+        cdpUrl: "http://127.0.0.1:9240",
+        intrusionWatchEnabled: true,
+      }),
+    });
+    assert.equal(switchRes.status, 200);
+    watcher.updateExternalWatchStatus(pyId, "watching", { lastEventAt: 777777 });
+    const chromeState = watcher.auditStore.getState(pyId, "chrome-cdp");
+    assert.ok(chromeState);
+    assert.equal(chromeState.last_live_event_at, 777777);
+    assert.equal(watcher.getSummary(pyId).status, "watching");
+
+    // M5: verifyThreadBeforeTurn skips Chrome even with intrusionWatchEnabled=true (after quarantine check)
+    const gateOk = await watcher.verifyThreadBeforeTurn(pyId, "t-chrome");
+    assert.equal(gateOk.ok, true);
+    assert.equal(gateOk.status, "disabled");
+
+    // H6: Chrome HTTP unlock returns watching when verifyAndResetIdleBaseline succeeds, coverage_lost when offline
+    const chromeTransport = h.transports.get(pyId);
+    let baselineResult = { ok: true, status: "watching" };
+    chromeTransport.verifyAndResetIdleBaseline = async () => baselineResult;
+
+    watcher.reportExternalIntrusion({
+      accountId: pyId,
+      vmId: "chrome-cdp",
+      severity: "critical",
+      kind: "foreign_message",
+      reason: "h6 watching test",
+    });
+    const unlockWatch = await (
+      await h.apiReq("/api/muse/audit/unlock", {
+        method: "POST",
+        body: JSON.stringify({ accountId: pyId }),
+      })
+    ).json();
+    assert.equal(unlockWatch.ok, true);
+    assert.equal(unlockWatch.watch.status, "watching");
+
+    baselineResult = { ok: false, status: "coverage_lost", reason: "CDP offline" };
+    watcher.reportExternalIntrusion({
+      accountId: pyId,
+      vmId: "chrome-cdp",
+      severity: "critical",
+      kind: "foreign_message",
+      reason: "h6 offline test",
+    });
+    const unlockLost = await (
+      await h.apiReq("/api/muse/audit/unlock", {
+        method: "POST",
+        body: JSON.stringify({ accountId: pyId }),
+      })
+    ).json();
+    assert.equal(unlockLost.ok, true);
+    assert.equal(unlockLost.watch.status, "coverage_lost");
+
+    // R2-H1: New critical alert arriving during Chrome unlock verification aborts unlock with 409
+    watcher.reportExternalIntrusion({
+      accountId: pyId,
+      vmId: "chrome-cdp",
+      severity: "critical",
+      kind: "foreign_message",
+      reason: "pre-unlock attack",
+    });
+    chromeTransport.verifyAndResetIdleBaseline = async () => {
+      watcher.reportExternalIntrusion({
+        accountId: pyId,
+        vmId: "chrome-cdp",
+        severity: "critical",
+        kind: "foreign_thread",
+        reason: "mid-unlock attack",
+      });
+      return { ok: true, status: "watching" };
+    };
+    const unlockRace = await h.apiReq("/api/muse/audit/unlock", {
+      method: "POST",
+      body: JSON.stringify({ accountId: pyId }),
+    });
+    assert.equal(unlockRace.status, 409);
+    assert.equal(watcher.isQuarantined(pyId), true);
+
+    // R2-H4: updateExternalWatchStatus survives upsertState throwing
+    const origUpsert = watcher.auditStore.upsertState.bind(watcher.auditStore);
+    watcher.auditStore.upsertState = () => {
+      throw new Error("SQLITE_BUSY");
+    };
+    try {
+      assert.doesNotThrow(() =>
+        watcher.updateExternalWatchStatus(pyId, "coverage_lost", { reason: "transient" }),
+      );
+    } finally {
+      watcher.auditStore.upsertState = origUpsert;
+    }
+
+    // R2-H5: legacy POST /api/muse/config keeps Chrome idle watch active
+    const origEnsure = h.service.ensureChromeIdleWatch.bind(h.service);
+    let ensureCalled = 0;
+    h.service.ensureChromeIdleWatch = (id) => {
+      ensureCalled += 1;
+      return origEnsure(id);
+    };
+    const cfgRes = await h.apiReq("/api/muse/config", {
+      method: "POST",
+      body: JSON.stringify({ accountId: pyId, label: "Py Renamed Chrome" }),
+    });
+    assert.equal(cfgRes.status, 200);
+    assert.ok(ensureCalled >= 1);
+  } finally {
+    h.cleanup();
+  }
+});
+
