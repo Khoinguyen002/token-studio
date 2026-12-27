@@ -1035,7 +1035,7 @@ export function LogInspectorModal({
                 <div className="p-6 text-center text-xs text-zinc-500 space-y-2.5">
                   <div>
                     {scopeCurrentSession && stats && stats.llmRequestsCount > 0
-                      ? `Phiên hiện tại chưa có request nào (có ${stats.llmRequestsCount} request ở các phiên khác).`
+                      ? `Phiên này chưa có request (${stats.llmRequestsCount} ở phiên khác).`
                       : "Chưa có LLM wire request nào. Gửi 1 prompt để bắt toàn bộ HTTP request/response tới gateway."}
                   </div>
                   {scopeCurrentSession && stats && stats.llmRequestsCount > 0 && (

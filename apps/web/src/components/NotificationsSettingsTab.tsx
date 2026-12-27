@@ -99,12 +99,12 @@ export function NotificationsSettingsTab({ onToast }: Props) {
           <span>Thông báo đẩy</span>
         </div>
         <p className="text-[11.5px] text-zinc-500 leading-relaxed">
-          Chỉ gửi khi không có cửa sổ K Studio nào đang được focus (riêng cảnh báo cửa cuốn mở luôn gửi ngay).
+          Chỉ gửi khi K Studio không focus (cảnh báo cửa cuốn: luôn gửi).
         </p>
         {android ? (
           !thisEndpoint ? (
             <p className="text-xs text-amber-300">
-              Ứng dụng Android chưa có FCM token (APK chưa kèm Firebase config hoặc đang khởi tạo).
+              Android chưa có FCM token (thiếu Firebase config hoặc đang khởi tạo).
             </p>
           ) : thisDevice ? (
             <p className="text-xs text-zinc-400">

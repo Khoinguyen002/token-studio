@@ -467,7 +467,7 @@ export function AuxiliaryDrawer({
             ...c,
             tabs: c.tabs.map((t) => (t.path === relPath ? { ...t, externalChanged: true } : t)),
           }));
-          onToast("Conflict: file changed on disk. Choose Reload Disk or Overwrite.", "warning");
+          onToast("File đã đổi trên đĩa. Chọn Reload Disk hoặc Overwrite.", "warning");
         } else {
           onToast(typed.message, "error");
         }
@@ -708,7 +708,7 @@ export function AuxiliaryDrawer({
                 size="icon-md"
                 onClick={handleOpenInNewTab}
                 title="Mở Workspace ở tab mới"
-                aria-label="Open Workspace in new tab"
+                aria-label="Mở Workspace ở tab mới"
                 className={TOOLBAR_BTN}
               >
                 <ExternalLink aria-hidden="true" className="w-4.5 h-4.5 sm:w-3.5 sm:h-3.5" />

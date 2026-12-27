@@ -435,7 +435,7 @@ function ConnectDevicePanel({
             {osTab === "win-cmd" ? (
               missingCfInCmd ? (
                 <p className="text-[11px] text-amber-300/90">
-                  Điền CF-Access-Client-Id &amp; Secret ở trên (hoặc bật Local/LAN) để tự động mã hoá lệnh chạy được trực tiếp trong CMD (không lỗi ký tự đặc biệt).
+                  Điền CF Access Id/Secret (hoặc bật Local/LAN) để mã hoá lệnh cho CMD.
                 </p>
               ) : (
                 <p className="text-[11px] text-emerald-300/90">
@@ -464,8 +464,8 @@ function ConnectDevicePanel({
               </p>
             )}
             <p className="text-[11px] text-zinc-500">
-              Token dùng 1 lần (hết hạn sau {Math.round(joinInfo.ttlSec / 60)} phút), tải trực tiếp{" "}
-              <code>/dl/install.{osTab === "unix" ? "sh" : "ps1"}</code> + binary <code>sf</code> từ Hub (xác thực 2 lớp + SHA-256, không qua URL công khai) và tự cài service nền.
+              Token 1 lần, hết hạn sau {Math.round(joinInfo.ttlSec / 60)} phút. Lệnh tải{" "}
+              <code>/dl/install.{osTab === "unix" ? "sh" : "ps1"}</code> + binary <code>sf</code> từ Hub (xác thực 2 lớp, SHA-256, không qua URL công khai), tự cài service nền.
             </p>
           </div>
         ) : (
@@ -804,7 +804,7 @@ export function NodesModal({
         const missingCf = !omitCfHeaders && hasUnfilledCfPlaceholder(formatted);
         if (missingCf) {
           onToast(
-            "Đã tạo join token — điền CF-Access-Client-Id & Secret ở trên (hoặc bật Local/LAN) để mã hoá lệnh cho CMD.",
+            "Đã tạo join token — điền CF Access Id/Secret (hoặc bật Local/LAN) để mã hoá lệnh cho CMD.",
             "warning",
           );
           return;
@@ -863,7 +863,7 @@ export function NodesModal({
         kind: "power", node, action, trigger: opts.trigger,
         confirmLabel: action === "hard-sleep" ? "Hard Sleep" : "Power Off",
         message: action === "hard-sleep"
-          ? `Đưa "${node.name}" vào Hard Sleep (S3)? Nếu không có ESP32 Wake Relay cùng LAN sẽ không wake từ xa được.`
+          ? `Đưa "${node.name}" vào Hard Sleep (S3)? Không có ESP32 Wake Relay cùng LAN thì không wake từ xa được.`
           : `Tắt nguồn hoàn toàn "${node.name}"?`,
       });
       return;
@@ -1452,7 +1452,7 @@ export function NodesModal({
                   </Button>
                 </div>
                 <p className="text-[11px] text-amber-300/90">
-                  Lưu ngay — token này không được lưu dạng plaintext trên Hub và chỉ hiển thị 1 lần duy nhất.
+                  Lưu ngay — chỉ hiện 1 lần, Hub không lưu plaintext.
                 </p>
                 <div className="space-y-1.5">
                   <div className="flex items-center gap-2">
@@ -1594,7 +1594,7 @@ export function NodesModal({
               {filteredNodes.length === 0 ? (
                 <p className="px-1 py-1.5 text-[11.5px] text-zinc-500">
                   {nodes.length === 0
-                    ? "Chưa có machine nào trên sf hub. Bấm Connect để thêm máy."
+                    ? "Chưa có machine. Bấm Connect để thêm."
                     : "Không có machine khớp bộ lọc."}
                 </p>
               ) : (
@@ -1675,7 +1675,7 @@ export function NodesModal({
               {filteredNodes.length === 0 && (
                 <p className="px-2 py-3 text-[11.5px] text-zinc-500 leading-relaxed">
                   {nodes.length === 0
-                    ? "Chưa có machine nào trên sf hub. Bấm Connect Device ở góc trên để thêm máy."
+                    ? "Chưa có machine. Bấm Connect để thêm."
                     : "Không có machine nào khớp bộ lọc."}
                 </p>
               )}
@@ -1736,7 +1736,7 @@ export function NodesModal({
             {!selectedNode ? (
               <div className="flex-1 flex items-center justify-center p-6 text-center">
                 <p className="text-xs text-zinc-500 max-w-sm leading-relaxed">
-                  Chọn một machine để điều khiển nguồn, cấu hình Wake-on-LAN, duyệt file hoặc mở Terminal.
+                  Chọn machine: nguồn, Wake-on-LAN, file, Terminal.
                 </p>
               </div>
             ) : (
@@ -1855,7 +1855,7 @@ export function NodesModal({
                         aria-label="Delete machine"
                         onClick={(e) => setPendingConfirm({
                           kind: "removeNode", node: selectedNode, trigger: e.currentTarget,
-                          message: `Xoá machine "${selectedNode.name}" khỏi ssh-fleet & Token Studio? Toàn bộ project và chat gắn với node này sẽ bị xoá.`,
+                          message: `Xoá "${selectedNode.name}" khỏi ssh-fleet & Token Studio? Project/chat của node này cũng bị xoá.`,
                           confirmLabel: "Xoá machine",
                         })}
                       >

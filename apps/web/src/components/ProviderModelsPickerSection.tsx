@@ -1031,7 +1031,7 @@ export function ProviderModelsPickerSection({
           setActiveProvider("claude-code");
           setSelectedClaudeProfileId(p.id);
           onToast(
-            `Chọn ít nhất 1 model cho ${p.label} hoặc bấm All trước khi lưu.`,
+            `Chọn ≥1 model cho ${p.label}, hoặc bấm All.`,
             "warning",
           );
           return;
@@ -1082,7 +1082,7 @@ export function ProviderModelsPickerSection({
           setActiveProvider("codex");
           setSelectedOpenAiCompatProfileId(p.id);
           onToast(
-            `Chọn ít nhất 1 model cho ${p.label} hoặc bấm All trước khi lưu.`,
+            `Chọn ≥1 model cho ${p.label}, hoặc bấm All.`,
             "warning",
           );
           return;
@@ -1133,7 +1133,7 @@ export function ProviderModelsPickerSection({
       if (catalog.length > 0 && chosen.length === 0) {
         setActiveProvider(key);
         onToast(
-          `Chọn ít nhất 1 model cho ${label} hoặc bấm All trước khi lưu.`,
+          `Chọn ≥1 model cho ${label}, hoặc bấm All.`,
           "warning",
         );
         return;
@@ -1580,14 +1580,14 @@ export function ProviderModelsPickerSection({
               )}
             </div>
             <p className="text-[11px] text-zinc-500">
-              Kéo từ cột All sang Selected để hiển thị trong Chat &amp; Subagent; kéo hoặc dùng mũi tên bên Selected để đổi thứ tự.
+              Kéo All → Selected để hiện trong Chat/Subagent. Mũi tên ở Selected để sắp xếp.
               {((activeProvider === "claude-code" &&
                 claudeProfiles.some((p) => p.id !== claudeDefaultProfileId)) ||
                 (activeProvider === "codex" &&
                   openAiCompatProfiles.some((p) => p.id !== openAiCompatDefaultProfileId))) &&
-                " Bấm ☆ để đưa profile lên đầu danh sách."}
+                " ☆ đưa profile lên đầu."}
               {selectedModels.some((m) => m.thinkingLevels.length > 0) &&
-                " Chọn effort trên model ở cột Selected để đặt default thinking effort."}
+                " Effort đặt tại model ở cột Selected."}
             </p>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">

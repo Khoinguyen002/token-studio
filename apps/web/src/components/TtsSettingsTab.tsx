@@ -309,7 +309,7 @@ export function TtsSettingsTab({ onToast }: { onToast: NotifyFn }) {
                 Đọc phản hồi Agent (Text-to-Speech)
               </div>
               <div className="text-[11px] text-zinc-400">
-                Lưu API key trực tiếp trong Settings (`config.json`), không cần biến môi trường.
+                API key lưu trong Settings (`config.json`).
               </div>
             </div>
           </div>
@@ -401,7 +401,7 @@ export function TtsSettingsTab({ onToast }: { onToast: NotifyFn }) {
                 onChange={(e) => setApiKeyInput(e.target.value)}
                 placeholder={
                   hasSavedKey
-                    ? "Để trống để giữ nguyên key hiện tại, hoặc dán key mới…"
+                    ? "Để trống để giữ key hiện tại…"
                     : provider === "google-cloud"
                       ? "Dán Google Cloud API Key (AIzaSy...)"
                       : "Dán Google AI Studio API Key"
@@ -569,7 +569,7 @@ export function TtsSettingsTab({ onToast }: { onToast: NotifyFn }) {
                 Usage tháng {status?.usage.month ?? ""} & Khóa an toàn Free Tier
               </div>
               <div className="text-[11px] text-zinc-400">
-                Đếm realtime theo ký tự K Studio gửi đi (Chirp 3 HD & Neural2 mỗi loại có 1.000.000 ký tự/tháng free).
+                Đếm theo ký tự gửi đi · hạn mức miễn phí tùy tier.
               </div>
             </div>
           </div>

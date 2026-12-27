@@ -289,8 +289,8 @@ export function SkillsSettingsTab({
               onClick={() => void handleToggleAllSlash(!anyShownInSlash)}
               title={
                 anyShownInSlash
-                  ? "Ẩn tất cả custom skill khỏi menu gợi ý / (vẫn chạy ngầm on-demand)"
-                  : "Hiện lại tất cả custom skill trong menu gợi ý /"
+                  ? "Ẩn tất cả custom skill khỏi menu / (vẫn gọi /tên-skill)"
+                  : "Hiện lại tất cả custom skill trong menu /"
               }
               className={`px-2.5 py-1.5 rounded-lg border border-white/[0.08] text-[11px] text-zinc-300 hover:text-zinc-100 hover:bg-agy-elevated flex items-center gap-1.5 shrink-0 active:scale-[0.97] transition-[color,background-color,border-color,transform] disabled:opacity-40 ${
                 embedded ? "bg-agy-canvas/80" : "bg-agy-surface"
@@ -373,7 +373,7 @@ export function SkillsSettingsTab({
                 id={`${formId}-description`}
                 value={form.description}
                 onChange={(e) => setForm({ ...form, description: e.target.value })}
-                placeholder="Mô tả ngắn gọn khi nào cần dùng skill…"
+                placeholder="Khi nào dùng skill này…"
                 className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-xs text-zinc-100 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50"
               />
             </div>
@@ -606,7 +606,7 @@ export function SkillsSettingsTab({
                         onClick={() => {
                           if (!shownInSlash) void patchSkill(skill, { showInSlash: true });
                         }}
-                        title="Hiện trong menu gợi ý khi gõ /"
+                        title="Hiện trong menu /"
                         className={`px-2 py-0.5 rounded-md active:scale-[0.97] transition-[color,background-color,border-color,transform] disabled:opacity-40 ${
                           shownInSlash
                             ? "bg-agy-elevated text-amber-200 font-medium"
@@ -622,7 +622,7 @@ export function SkillsSettingsTab({
                         onClick={() => {
                           if (shownInSlash) void patchSkill(skill, { showInSlash: false });
                         }}
-                        title="Ẩn khỏi menu gợi ý / — vẫn index ngầm on-demand và gọi tay được bằng /tên-skill"
+                        title="Ẩn khỏi menu / — vẫn gọi /tên-skill"
                         className={`px-2 py-0.5 rounded-md active:scale-[0.97] transition-[color,background-color,border-color,transform] disabled:opacity-40 ${
                           !shownInSlash
                             ? "bg-agy-elevated text-zinc-100 font-medium"
@@ -1031,7 +1031,7 @@ export function RulesSettingsTab({
                 id={`${formId}-description`}
                 value={form.description}
                 onChange={(e) => setForm({ ...form, description: e.target.value })}
-                placeholder="Mô tả ngắn khi nào áp dụng…"
+                placeholder="Khi nào áp dụng…"
                 className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-xs text-zinc-100 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50"
               />
             </div>
@@ -1235,7 +1235,7 @@ export function RulesSettingsTab({
                         type="button"
                         disabled={busy || !rule.enabled}
                         onClick={() => void patchRule(rule, { loadMode: "on-demand" })}
-                        title="Liệt kê tên + mô tả ngắn trong system prompt; agent tự đọc khi liên quan"
+                        title="Tên + mô tả ngắn trong system prompt; agent tự đọc khi liên quan"
                         className={`px-2 py-0.5 rounded-md active:scale-[0.97] transition-[color,background-color,border-color,transform] disabled:opacity-40 ${
                           rule.loadMode === "on-demand"
                             ? "bg-agy-elevated text-zinc-100 font-medium"
@@ -1249,7 +1249,7 @@ export function RulesSettingsTab({
                         type="button"
                         disabled={busy || !rule.enabled}
                         onClick={() => void patchRule(rule, { loadMode: "always" })}
-                        title="Bắt buộc — chèn toàn bộ nội dung rule vào mọi turn"
+                        title="Bắt buộc — chèn vào mọi turn"
                         className={`px-2 py-0.5 rounded-md active:scale-[0.97] transition-[color,background-color,border-color,transform] disabled:opacity-40 ${
                           rule.loadMode === "always"
                             ? "bg-agy-elevated text-amber-200 font-medium"
@@ -1347,7 +1347,7 @@ export function RulesSettingsTab({
                         type="button"
                         disabled={busy || !rule.enabled}
                         onClick={() => void patchRule(rule, { loadMode: "on-demand" })}
-                        title="Liệt kê tên + mô tả ngắn trong system prompt"
+                        title="Tên + mô tả ngắn trong system prompt; agent tự đọc khi liên quan"
                         className={`px-2 py-0.5 rounded-md active:scale-[0.97] transition-[color,background-color,border-color,transform] disabled:opacity-40 ${
                           rule.loadMode === "on-demand"
                             ? "bg-agy-elevated text-zinc-100 font-medium"
@@ -1361,7 +1361,7 @@ export function RulesSettingsTab({
                         type="button"
                         disabled={busy || !rule.enabled}
                         onClick={() => void patchRule(rule, { loadMode: "always" })}
-                        title="Bắt buộc — chèn toàn bộ nội dung rule vào mọi turn"
+                        title="Bắt buộc — chèn vào mọi turn"
                         className={`px-2 py-0.5 rounded-md active:scale-[0.97] transition-[color,background-color,border-color,transform] disabled:opacity-40 ${
                           rule.loadMode === "always"
                             ? "bg-agy-elevated text-amber-200 font-medium"
@@ -2028,7 +2028,7 @@ export function McpSettingsTab({
                   type="button"
                   disabled={busy || !srv.enabled}
                   onClick={() => void handleQuickPatch(srv, { loadMode: "on-demand" })}
-                  title="Chỉ gắn vào turn khi gọi /<alias> hoặc /mcp:<name>"
+                  title="Chỉ gắn khi gọi /<alias> hoặc /mcp:<name>"
                   className={`px-2 py-0.5 rounded-md active:scale-[0.97] transition-[color,background-color,border-color,transform] disabled:opacity-40 ${
                     srv.loadMode === "on-demand"
                       ? "bg-agy-elevated text-amber-200 font-medium"
@@ -2143,7 +2143,7 @@ export function McpSettingsTab({
                 type="button"
                 disabled={busy || !srv.enabled || srv.needsApproval}
                 onClick={() => void handleQuickPatch(srv, { loadMode: "on-demand" })}
-                title="Chỉ gắn vào turn khi gọi /mcp:..."
+                title="Chỉ gắn khi gọi /mcp:..."
                 className={`px-2 py-0.5 rounded-md active:scale-[0.97] transition-[color,background-color,border-color,transform] disabled:opacity-40 ${
                   srv.loadMode === "on-demand"
                     ? "bg-agy-elevated text-amber-200 font-medium"
@@ -2535,7 +2535,7 @@ export function McpSettingsTab({
               <code className="font-mono text-amber-200/90">${`{VAR_NAME}`}</code> cho secrets).
               {scope === "project" && (
                 <span className="text-zinc-500">
-                  {" "}Phần JSON này lưu override trên Hub (file trong repo Git vẫn được tự quét riêng).
+                  {" "}JSON này là override trên Hub; file trong repo được quét riêng.
                 </span>
               )}
             </div>

@@ -1040,7 +1040,7 @@ export function SettingsModal({
                       ariaLabelPrefix="Global default"
                     />
                     <p className="text-[11px] text-zinc-500">
-                      Lưu lựa chọn sẽ đưa provider và model lên đầu. Project và Node có override sẽ dùng lựa chọn riêng.
+                      Lưu: provider/model lên đầu. Override Project/Node giữ nguyên.
                     </p>
                   </div>
 
@@ -1347,7 +1347,7 @@ export function SettingsModal({
           <div className="space-y-3">
             {projects.length === 0 ? (
               <div className="py-10 text-center text-xs text-zinc-500">
-                Chưa có project nào. Hãy thêm project ở sidebar để cấu hình riêng theo từng project.
+                Chưa có project. Thêm ở sidebar để cấu hình riêng.
               </div>
             ) : (
               <>
@@ -1868,21 +1868,21 @@ export function SettingsModal({
           {activeTab === "projects" && selectedProject
             ? projectSubTab === "general"
               ? `Đang chỉnh sửa cấp Project: ${selectedProject.name}`
-              : "Thay đổi ở Project Extensions & MCP được lưu ngay lập tức"
+              : "Thay đổi được lưu ngay"
             : activeTab === "nodes" && selectedNode
               ? nodeSubTab === "general"
                 ? `Đang chỉnh sửa cấp Node: ${selectedNode.name}`
-                : "Thay đổi ở Node MCP được lưu ngay lập tức"
+                : "Thay đổi được lưu ngay"
               : activeTab === "global" && globalSubTab === "providers"
-                ? "Thay đổi ở Providers & Tài khoản được lưu ngay lập tức"
+                ? "Lưu trong từng mục"
                 : activeTab === "global" && globalSubTab === "runtime"
-                  ? "Thay đổi ở Runtime & Model hiển thị được lưu ngay lập tức"
+                  ? "Thay đổi được lưu ngay"
                   : activeTab === "global" && globalSubTab !== "general"
-                    ? "Thay đổi ở Global Extensions & MCP được lưu ngay lập tức"
+                    ? "Thay đổi được lưu ngay"
                 : activeTab === "observability"
                   ? "Observability & LLM wire — chỉ đọc"
                   : activeTab === "tts"
-                    ? "Cấu hình Voice / Text-to-Speech (lưu trực tiếp trong Settings)"
+                    ? "Voice / Text-to-Speech (lưu trong từng mục)"
                     : activeTab === "notifications" || activeTab === "mobile"
                       ? "Thông báo & ứng dụng Android"
                       : "Đang chỉnh sửa cấp Global"}

@@ -17,9 +17,9 @@ Contract của repo. Codex đọc file này native (project scope). Áp dụng c
   - `tools/list` bơm đích danh tên node + OS/shell (`powershell.exe -NoProfile -NonInteractive -Command` trên Windows; `bash` trên Linux/macOS) vào schema mỗi turn.
   - Egress proxy fail-closed: `codex-openai` và `agy-acp` trên Hub đi ra qua VPN Gate (`STUDIO_EGRESS_PROXY_URL`, mặc định `socks5h://127.0.0.1:10808` reverse-tunnel từ máy residential qua `scripts/run-vpn-gate.sh`; bật `STUDIO_EGRESS_PROXY_REQUIRED=true` sẽ chặn rò IP VPS).
 - **UI Workspace trên remote node**: File tree + Monaco editor (auto-refresh qua `workspaceRefreshNonce` khi `node_*` mutating tools / turn xong), Remote Git UI (`git-status`, `git-log`, `git-diff`, `GitGraph`), Remote Terminal (`/tunnel/client-shell`), Drawer Background Tasks & Schedules.
-- **Runtime**: Node `22.x`/`24.x`, pnpm `10.6.3` (pin trong `packageManager`), Go `1.22.12` (`/home/admin/.local/go/bin/go`) cho `services/sf/` (hiện tại `v1.5.4`), `agy` (`1.5.30`), `codex` (`0.174.0`).
+- **Runtime**: Node `22.x`/`24.x`, pnpm `10.6.3` (pin trong `packageManager`), Go `1.22.12` (`/home/admin/.local/go/bin/go`) cho `services/sf/`; `agy`, `codex` (version: kiểm bằng `--version`).
 - **Prod phải luôn chạy đúng một commit đã push trên `main`.** Không có ngoại lệ.
-- Không đưa code lên prod bằng `rsync` / `scp` / copy tay.
+- Không đưa code lên prod bằng `rsync`/`scp`/copy tay (mục 4).
 - "Xong" = typecheck pass + test pass (khi chạm server/nodes/sf) + build pass + verify sau restart + báo cáo sha/file/dirty.
 
 ---
@@ -43,7 +43,7 @@ Xử lý theo tình huống:
 | Disk khác commit (file đã từng commit mà mất, nội dung lùi về bản cũ) | **Dừng**. Báo kèm bằng chứng: đường dẫn, `git log --oneline -- <path>`, sha |
 | Có `??` untracked lạ | Nêu tên. Không tự `git add` |
 
-Lý do: repo này từng bị 2 phiên agent ghi đè chéo lên cùng working tree, và từng deploy code chưa commit → mất code.
+Lý do: xem bẫy 1–2 ở mục 6.
 
 **Quy ước Git bắt buộc:**
 - Commit message theo **Conventional Commits** (`feat(...):`, `fix(...):`, `chore(...):`, `docs(...):`).
@@ -129,7 +129,7 @@ Dấu hiệu: đang đứng tại `/home/admin/token-studio` (hoặc qua `sf` no
 | `services/sf/**` (Go hub/agent) | `pnpm test:sf && pnpm build:sf /home/admin/.config/ssh-fleet/hub-data/releases` | ✅ atomic copy `/home/admin/.local/bin/sf` + `systemctl --user restart ssh-fleet-hub ssh-fleet-agent` |
 | `.env` (Infisical) / unit file / nginx | — | ✅ — `systemctl --user restart infisical-agent && systemctl --user restart token-studio` (và phải nêu rõ đây là cấu hình prod) |
 
-Nếu chỉ đổi web: bỏ bước 5, nhưng vẫn phải verify (`curl` 200 + xác nhận `index.html` trỏ tới bundle mới).
+Nếu chỉ đổi web: bỏ bước 5; vẫn verify `curl` 200 + `index.html` trỏ bundle mới.
 
 ---
 
@@ -180,7 +180,7 @@ Nếu chỉ đổi web: bỏ bước 5, nhưng vẫn phải verify (`curl` 200 +
    `--ff-only` chặn trường hợp VPS có commit lạ mà m không biết. Fail → **dừng, báo**, không `reset --hard`.
    `--frozen-lockfile` chặn lockfile drift giữa máy m và VPS.
 
-**Cấm tuyệt đối:** `rsync`/`scp` mã nguồn lên prod. File không thuộc commit sẽ bị mất ở lần pull/build kế tiếp — đây chính là sự cố đã xảy ra.
+**Cấm:** `rsync`/`scp` mã nguồn lên prod (mục 4).
 
 ---
 
@@ -199,7 +199,7 @@ Nếu chỉ đổi web: bỏ bước 5, nhưng vẫn phải verify (`curl` 200 +
 
 | Thứ | Đường dẫn / Unit |
 |---|---|
-| DB | `/var/lib/token-studio/studio.db` (sqlite, version ở `PRAGMA user_version`, hiện tại `16`) |
+| DB | `/var/lib/token-studio/studio.db` (sqlite; version: `PRAGMA user_version`) |
 | Logs DB | `/var/lib/token-studio/logs/logs.db` (+ `.json.gz` blobs trong `logs/`) |
 | Background task logs | `/var/lib/token-studio/tasks/<sessionId>/<taskId>.log` |
 | Hub scratch dirs | `/var/lib/token-studio/conversations/<sessionId>` (thư mục rỗng để spawn engine Hub) |
@@ -222,10 +222,10 @@ Bộ test chính: `node --test apps/server/src/nodes/nodes.test.mjs`, `node --te
 1. Deploy code chưa commit → lần sau pull/reset là mất.
 2. Hai agent cùng sửa một working tree → file bị ghi đè chéo, commit của nhau bị revert âm thầm.
 3. `rm .env.example` rồi commit → mất template env.
-4. Tưởng build web phải restart server. Không cần, nhưng nhớ FE mới **live ngay**.
+4. Build web không cần restart server (bảng mục 2), nhưng FE mới **live ngay**.
 5. Không chạy `tsc -b --noEmit` trực tiếp trên composite projects (gây TS6310) — dùng `pnpm typecheck` ở root (đã bọc `build:libs` + per-package `typecheck`).
 6. `packages/protocol` sửa type mà quên build → `apps/server/dist` vẫn dùng **d.ts + zod cũ** trong `packages/protocol/dist`; zod sẽ strip field mới và lỗi xảy ra **âm thầm** (API trả 200 nhưng field không lưu).
-7. Sửa Go code ở `services/sf/` nhưng quên `pnpm build:sf <releases_dir>`, quên cài `/home/admin/.local/bin/sf`, hoặc quên `systemctl --user restart ssh-fleet-hub ssh-fleet-agent` (`pnpm build` ở root chỉ build JS/TS).
+7. Sửa Go `services/sf/` mà quên build/cài/restart `sf` (quy trình mục 2; `pnpm build` chỉ build JS/TS).
 8. Reused `tool_call_id` (`item_0`, `proxy-...:ws:...`) giữa các turn hoặc gọi `recordToolCall` 2 lần (`web_search_start` rồi `web_search_done`) → phải luôn scope theo `turn_id` và dedup theo `(turn_id, tool_call_id)` trong `LogStore`.
 9. `codex exec resume` giữ nguyên `developer_instructions` từ Turn #1 → thông tin động của node (tên máy + OS/shell `powershell.exe` hay `bash`) phải đưa vào schema `tools/list` (lấy mới mỗi turn) chứ không chỉ đặt trong system prompt.
 10. Windows `sf agent` chạy `powershell.exe -NoProfile -NonInteractive -Command` (UTF-8 bật từ `sf v1.4.1`), không phải `cmd.exe`/`bash` — mọi caller dùng `sf.exec` đa nền tảng (như remote Git UI) phải quote arg theo OS (`shellQuote`) và strip `\r`.
@@ -237,14 +237,7 @@ Bộ test chính: `node --test apps/server/src/nodes/nodes.test.mjs`, `node --te
 - Toàn bộ services của Token Studio trên VPS (`token-studio.service`, `infisical-agent.service`, `ssh-fleet-hub.service`, `ssh-fleet-agent.service`) đều là **systemd `--user` units** chạy dưới user `admin` — quản lý bằng `systemctl --user ...`, **không cần `sudo`**.
 - Agent **không tự sửa sudoers**, không xin quyền khác. Cần thao tác system-level (vd `nginx`) hoặc quyền mới → báo user thực hiện/grant.
 - `admin` vẫn có `(ALL:ALL) ALL` nhưng **có password** → script chạy non-interactive không gọi `sudo`.
-- Nếu sau này gom deploy thành 1 script cần quyền root và muốn chạy `sudo` không nhập password:
-  - Script **phải** nằm ở thư mục root-owned, vd `/usr/local/sbin/release-token-studio` (root:root, 0755).
-  - **Không bao giờ** grant NOPASSWD cho file nằm trong thư mục mà user khác hoặc service ghi được (repo, home, `/tmp`) — đó là privesc thẳng lên root.
-  - Dòng sudoers tương ứng:
-    ```
-    admin ALL=(root) NOPASSWD: /usr/local/sbin/release-token-studio
-    ```
-  - Đổi path/tên script → phải grant lại, nếu không `sudo -n` sẽ fail và deploy dừng giữa đường.
+- Nếu sau này cần script deploy root + NOPASSWD: script và thư mục chứa phải root-owned, user/service không ghi được (vd `/usr/local/sbin/release-token-studio`, root:root 0755). **Không bao giờ** grant NOPASSWD cho file user/service ghi được (repo, home, `/tmp`) — privesc thẳng lên root. Đổi path/tên script → grant lại.
 
 ---
 
@@ -269,8 +262,7 @@ Source of truth: `apps/web/src/index.css` (`@theme`) và `apps/web/src/component
 
 - `--color-agy-accent`: `#cabca5` — dùng cho `Button variant="primary"`, focus ring (`ring-agy-accent/40`), Monaco/xterm cursor, `GitGraph` main lane.
 - `--color-agy-bronze`: `#b6945f` — bronze ấm (tương ứng `lusBronze` của `epiisod`).
-- Scale `amber-*` đã được remap toàn bộ trong `@theme` (`50..950`):
-  - `50: #f8f6f2` · `100: #f2ede4` · `200: #e0d7c7` · `300: #cabca5` (`= agy-accent`) · `400: #b3a286` · `500: #98866b` · `600: #7c6d56` · `700: #615542` · `800: #473e30` · `900: #2e281f` · `950: #1c1812`.
+- Scale `amber-*` remap trong `@theme` (`50..950`; hex xem `index.css`).
 - Editor / Terminal selection background: `#3a352c`.
 - **Không dùng** vàng tươi Tailwind mặc định (`#fbbf24`, `#f5b942`, `#3d3017`).
 
@@ -279,8 +271,7 @@ Source of truth: `apps/web/src/index.css` (`@theme`) và `apps/web/src/component
 - `--color-agy-secondary`: `#6ca3b0` (`= coastal-400`) — màu phụ bổ trợ ấm–lạnh cho `agy-accent`, dùng cho `GitGraph` lane 1 / branch ref tags, `LogInspectorModal` (`info` level, `tool_call`/`assistant` badges, `Tools Loaded`), và `Button variant="coastal"`.
 - `--color-agy-secondary-deep`: `#3c8493` (`= coastal-500`) — giữ nguyên hex `lusBronze-secondary` của `epiisod`.
 - `--color-agy-secondary-surface`: `#172529` (`= coastal-900`) — nền tint dịu cho secondary surface/button/badge.
-- Scale `coastal-*` (`50..950`):
-  - `50: #f2f8f9` · `100: #dcecef` · `200: #b9d9e0` · `300: #8ec0cb` · `400: #6ca3b0` (`= agy-secondary`) · `500: #3c8493` (`= agy-secondary-deep`) · `600: #326c79` · `700: #295762` · `800: #21434c` · `900: #172529` (`= agy-secondary-surface`) · `950: #0e181b`.
+- Scale `coastal-*` (`50..950`; hex xem `index.css`).
 
 ### Semantic Status Colors
 

@@ -2035,8 +2035,8 @@ export const ChatComposer = memo(function ChatComposer({
         !claudeCodeStatus.installed
           ? "Claude Code CLI (`claude`) chưa được cài trên Hub server."
           : sessionClaudeProfile
-            ? `Profile Anthropic Compat "${sessionClaudeProfile.label}" chưa cấu hình Base URL hoặc Auth Token. Mở Settings → Global → Runtime để cài đặt.`
-            : "Anthropic Compat chưa cấu hình Base URL hoặc Auth Token. Mở Settings → Global → Runtime để cài đặt.",
+            ? `Profile Anthropic Compat "${sessionClaudeProfile.label}" thiếu Base URL/Auth Token. Mở Settings → Global → Providers.`
+            : "Anthropic Compat thiếu Base URL/Auth Token. Mở Settings → Global → Providers.",
         "error",
       );
       return;
@@ -2053,8 +2053,8 @@ export const ChatComposer = memo(function ChatComposer({
         !openAiCompatStatus.installed
           ? "Codex CLI (`codex`) chưa được cài trên Hub server."
           : sessionOpenAiCompatProfile
-            ? `Profile OpenAI Compat "${sessionOpenAiCompatProfile.label}" chưa cấu hình Base URL hoặc API Key. Mở Settings → Global → Runtime để cài đặt.`
-            : "OpenAI Compat chưa cấu hình Base URL hoặc API Key. Mở Settings → Global → Runtime để cài đặt.",
+            ? `Profile OpenAI Compat "${sessionOpenAiCompatProfile.label}" thiếu Base URL/API Key. Mở Settings → Global → Providers.`
+            : "OpenAI Compat thiếu Base URL/API Key. Mở Settings → Global → Providers.",
         "error",
       );
       return;
@@ -2062,14 +2062,14 @@ export const ChatComposer = memo(function ChatComposer({
     if (isMuse && isRunning) return onNotify("Muse xử lý từng lượt một, chờ lượt hiện tại xong rồi gửi tiếp.", "error");
     if (isMuse && museAccounts.length > 0 && sessionMuseAccount && !sessionMuseAccount.authConfigured) {
       onNotify(
-        `Tài khoản Muse "${sessionMuseAccount.label}" chưa cấu hình cookie. Mở cấu hình Muse để nạp cookie trước.`,
+        `Tài khoản Muse "${sessionMuseAccount.label}" thiếu cookie. Mở cấu hình Muse để nạp cookie.`,
         "error",
       );
       return;
     }
     if (isMuse && accountId && museAccounts.length > 0 && !museAccounts.some((a) => a.id === accountId)) {
       onNotify(
-        `Tài khoản Muse "${accountId}" không còn tồn tại. Đã làm mới danh sách — hãy chọn lại tài khoản.`,
+        `Tài khoản Muse "${accountId}" không còn tồn tại — chọn lại tài khoản.`,
         "error",
       );
       refreshMuseStatus();
@@ -3467,7 +3467,7 @@ export const ChatComposer = memo(function ChatComposer({
                   <div className="flex-1 min-h-0 flex flex-col overflow-hidden px-3 sm:px-4 py-2.5">
                     {!isSubagentPicker && (viewingOtherProviderWithHistory ? (
                       <div className="mb-1.5 px-2.5 py-1.5 rounded-lg bg-agy-secondary-surface/55 border border-agy-secondary/25 text-[10.5px] text-coastal-200/95 leading-snug shrink-0">
-                        Đổi provider sẽ áp dụng từ turn sau và tự động chuyển tiếp ngữ cảnh các turn trước sang luồng mới.
+                        Đổi provider: áp dụng từ turn sau, ngữ cảnh được chuyển tiếp.
                       </div>
                     ) : (
                       session.turnCount > 0 &&
@@ -3490,12 +3490,12 @@ export const ChatComposer = memo(function ChatComposer({
                           (threadOwnerAccount ?? "default") !== activeMuseAccountId)) && (
                         <div className="mb-1.5 px-2.5 py-1.5 rounded-lg bg-agy-secondary-surface/55 border border-agy-secondary/25 text-[10.5px] text-coastal-200/95 leading-snug shrink-0">
                           {modelTab === "claude-code"
-                            ? "Đổi profile Anthropic Compat sẽ tự động chuyển tiếp ngữ cảnh các turn trước sang luồng mới."
+                            ? "Đổi profile Anthropic Compat — áp dụng từ turn sau, ngữ cảnh được chuyển tiếp."
                             : modelTab === "codex"
-                              ? "Đổi profile OpenAI Compat sẽ tự động chuyển tiếp ngữ cảnh các turn trước sang luồng mới."
+                              ? "Đổi profile OpenAI Compat — áp dụng từ turn sau, ngữ cảnh được chuyển tiếp."
                               : modelTab === "muse"
-                                ? "Đổi tài khoản Muse sẽ tự động chuyển tiếp ngữ cảnh các turn trước sang luồng mới."
-                                : "Đổi tài khoản Codex sẽ tự động chuyển tiếp ngữ cảnh các turn trước sang luồng mới."}
+                                ? "Đổi tài khoản Muse — áp dụng từ turn sau, ngữ cảnh được chuyển tiếp."
+                                : "Đổi tài khoản Codex — áp dụng từ turn sau, ngữ cảnh được chuyển tiếp."}
                         </div>
                       )
                     ))}
@@ -4684,8 +4684,8 @@ export const ChatComposer = memo(function ChatComposer({
                                 </div>
                                 <p className="pt-1 text-[10.5px] leading-snug text-zinc-500">
                                   {isSubagentPicker
-                                    ? "Subagent Muse chạy chế độ Planner chỉ đọc (read-only), tối đa 1 lượt đồng thời / tài khoản."
-                                    : "Chọn Read-only (Planner) hoặc Sandbox (tự sửa/xoá file & chạy npm/pnpm trong Docker không mạng). Subagent tự động duyệt, tối đa acceptEdits kèm prompt guard."}
+                                    ? "Subagent Muse: Planner chỉ đọc, tối đa 1 lượt đồng thời / tài khoản."
+                                    : "Read-only (Planner) hoặc Sandbox tự duyệt sửa/xoá file, chạy npm/pnpm trong Docker không mạng. Tối đa acceptEdits."}
                                 </p>
                               </div>
                             </div>

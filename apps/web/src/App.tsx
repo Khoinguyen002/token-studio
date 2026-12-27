@@ -265,7 +265,7 @@ function StandaloneWorkspaceView({
     (targetSessionId: string, requestId: string, optionId: string, allow: boolean) => {
       const ws = wsRef.current;
       if (!ws || ws.readyState !== WebSocket.OPEN) {
-        showToast("WebSocket đang mất kết nối — không thể gửi phản hồi quyền.", "warning");
+        showToast("Mất kết nối WebSocket — chưa gửi được phản hồi quyền.", "warning");
         return;
       }
       ws.send(
@@ -1645,7 +1645,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
       if (alert.severity === "critical") {
         showToast(
           quarantined
-            ? `[Muse · ${label}] ĐÃ KHÓA CÁCH LY: ${reason}. Vào Settings → Muse để kiểm tra & mở khóa.`
+            ? `[Muse · ${label}] Đã khóa cách ly: ${reason}. Mở Cấu hình Muse để mở khóa.`
             : `[Muse · ${label}] Cảnh báo nghiêm trọng: ${reason}.`,
           "error",
         );
@@ -2170,7 +2170,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
           try {
             await studio.removeProject(projectId, false);
             showToast(
-              "Đã gỡ Project khỏi danh sách (các phiên cũ được giữ lại ở Conversations).",
+              "Đã gỡ project. Phiên cũ vẫn ở Conversations.",
               "info",
             );
           } catch (err) {

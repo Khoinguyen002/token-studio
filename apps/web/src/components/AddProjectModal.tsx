@@ -261,7 +261,7 @@ export function AddProjectModal({ open, nodeId, onClose, onConfirm, onToast }: A
             onKeyDown={(e) => {
               if (e.key === "Enter") void handleSubmit();
             }}
-            placeholder="Mặc định lấy theo tên thư mục"
+            placeholder="Mặc định: tên thư mục"
             className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50 transition-colors"
           />
         </div>

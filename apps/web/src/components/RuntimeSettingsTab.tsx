@@ -1186,7 +1186,7 @@ export function RuntimeSettingsTab({
                 Thứ tự provider
               </span>
               <span className="text-[11px] text-zinc-500 hidden sm:inline">
-                Dùng mũi tên trên từng ô để đổi thứ tự hiển thị trong thanh chọn model
+                Mũi tên: đổi thứ tự trong thanh chọn model
               </span>
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
@@ -1595,7 +1595,7 @@ export function RuntimeSettingsTab({
                     </div>
                   ) : (
                     <div className="rounded-lg bg-white/[0.02] border border-dashed border-white/[0.08] px-3 py-2 text-[11px] text-zinc-500">
-                      {row.quota?.error || "Chưa có dữ liệu quota — bấm Làm mới ở góc phải."}
+                      {row.quota?.error || "Chưa có dữ liệu quota — bấm Làm mới."}
                     </div>
                   )}
                 </div>
@@ -1960,7 +1960,7 @@ export function RuntimeSettingsTab({
                     </div>
                   ) : (
                     <div className="rounded-lg bg-white/[0.02] border border-dashed border-white/[0.08] px-3 py-2 text-[11px] text-zinc-500">
-                      {row.quota?.error || "Chưa có dữ liệu quota — bấm Làm mới ở góc phải."}
+                      {row.quota?.error || "Chưa có dữ liệu quota — bấm Làm mới."}
                     </div>
                   )}
                 </div>

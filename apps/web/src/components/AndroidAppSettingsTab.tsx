@@ -151,7 +151,7 @@ export function AndroidAppSettingsTab({ onToast }: Props) {
             <code className="agy-code-chip">release</code> sau cài đè trực tiếp không mất đăng nhập.
           </li>
           <li>
-            Nếu mở từ trong app Android cũ và bấm tải, Android sẽ mở trình duyệt ngoài để tải về.
+            Mở từ app cũ: tải sẽ qua trình duyệt ngoài.
           </li>
         </ul>
       </div>

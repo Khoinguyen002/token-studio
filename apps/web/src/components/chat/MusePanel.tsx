@@ -1287,7 +1287,7 @@ export function MuseSettingsCard({
               1. Tài khoản Muse (Noise-XX WS)
             </div>
             <p className="text-[10.5px] text-zinc-500">
-              Mỗi tài khoản chạy 1 worker & 1 slot song song riêng, có thể gắn Proxy riêng.
+              Mỗi tài khoản: 1 worker, 1 slot, proxy riêng (tuỳ chọn).
             </p>
           </div>
           <div className="flex items-center gap-1.5">
@@ -1444,7 +1444,7 @@ export function MuseSettingsCard({
                   />
                   {formMode.kind === "edit" && cookieInput.trim().length > 0 && (
                     <p className="text-[10.5px] text-amber-300">
-                      Đổi cookie sẽ vô hiệu thread Muse cũ của tài khoản này và tự handover ngữ cảnh ở lượt tiếp theo.
+                      Đổi cookie: thread cũ bị vô hiệu, ngữ cảnh handover ở lượt sau.
                     </p>
                   )}
                 </div>
@@ -1757,7 +1757,7 @@ export function MuseSettingsCard({
                     "rotateAccountId" in confirmation &&
                     confirmation.rotateAccountId === acc.id &&
                     renderConfirmation(
-                      `Xoay MCP Token riêng cho "${acc.label}"? Token cũ sẽ bị vô hiệu ngay, lease đang chạy của tài khoản này sẽ bị thu hồi, và bạn cần cập nhật lại trong Secure Vault của Muse.`,
+                      `Xoay MCP Token riêng cho "${acc.label}"? Token cũ + lease đang chạy bị thu hồi ngay. Cần cập nhật Secure Vault.`,
                       "Xoay luôn",
                       () => void handleRotateAccountToken(acc.id, acc.label),
                     )}

@@ -481,7 +481,7 @@ function ClaudeProfileEditor({
     }
     if (isOriginChanged && !authTokenInput.trim()) {
       onToast(
-        "Đã đổi sang gateway/origin mới — vui lòng nhập Auth Token mới cho endpoint này.",
+        "Gateway đã đổi — nhập Auth Token mới.",
         "warning",
       );
       tokenInputRef.current?.focus();
@@ -719,7 +719,7 @@ function ClaudeProfileEditor({
       setModelsCustomized(true);
       setDirty(true);
       onToast(
-        `Đã tải ${nextModels.length} model từ API (${deltaSummary || "mới"}${pricedNote}) — bấm Lưu Profile để áp dụng.`,
+        `Đã tải ${nextModels.length} model từ API (${deltaSummary || "mới"}${pricedNote}) — lưu profile để áp dụng.`,
         "success",
       );
     } catch (err) {
@@ -907,8 +907,8 @@ function ClaudeProfileEditor({
     setDirty(true);
     onToast(
       nextRouting
-        ? `Đã chọn pin provider cho ${targetModelId} — bấm Lưu Profile để áp dụng.`
-        : `Đã xoá pin provider cho ${targetModelId} — bấm Lưu Profile để áp dụng.`,
+        ? `Đã chọn pin provider cho ${targetModelId} — lưu profile để áp dụng.`
+        : `Đã xoá pin provider cho ${targetModelId} — lưu profile để áp dụng.`,
       "success",
     );
   };
@@ -936,7 +936,7 @@ function ClaudeProfileEditor({
       : isOriginChanged
         ? `Bắt buộc nhập Auth Token mới (${activePreset?.tokenPlaceholder || "sk-..."})`
         : profile?.authTokenConfigured
-          ? "Để trống để giữ nguyên token hiện tại, hoặc dán token mới…"
+          ? "Để trống để giữ token hiện tại…"
           : activePreset?.tokenPlaceholder || "sk-...";
 
   return (
@@ -1037,7 +1037,7 @@ function ClaudeProfileEditor({
               setLabelManuallyEdited(true);
               setDirty(true);
             }}
-            placeholder="vd: OpenRouter, Alibaba Token Plan, Stali, Anthropic Official…"
+            placeholder="vd: OpenRouter, Anthropic Official…"
             className="w-full bg-agy-code border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50"
           />
         </div>
@@ -1111,7 +1111,7 @@ function ClaudeProfileEditor({
                   setDirty(true);
                   setTestResult(null);
                 }}
-                placeholder="https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic hoặc https://openrouter.ai/api"
+                placeholder="https://…/apps/anthropic hoặc https://openrouter.ai/api"
                 autoComplete="off"
                 className="w-full bg-agy-code border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50"
               />
@@ -1169,9 +1169,9 @@ function ClaudeProfileEditor({
         <div className="px-3 py-2 rounded-lg bg-amber-500/10 border border-amber-400/30 text-[11px] text-amber-200 flex items-start gap-2 leading-snug">
           <AlertTriangle aria-hidden="true" className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-300" />
           <span>
-            Đổi sang gateway/origin mới (<code className="font-mono">{currentOrigin || baseUrl}</code>):
-            cần nhập Auth Token mới cho endpoint này (token cũ không được gửi sang host mới). Khi lưu,
-            các session Claude gắn với profile này sẽ chuyển sang ngữ cảnh mới để tránh resume chéo gateway.
+            Host mới (<code className="font-mono">{currentOrigin || baseUrl}</code>):
+            nhập Auth Token mới (cũ không gửi sang). Khi lưu,
+            session gắn profile này chuyển ngữ cảnh mới, tránh resume chéo gateway.
           </span>
         </div>
       )}
@@ -1366,8 +1366,8 @@ function ClaudeProfileEditor({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-[10.5px] text-zinc-500">
                 {modelFilter.trim()
-                  ? `Hiển thị ${filteredModels.length}/${models.length} model · Ẩn/hiện ở Runtime → Model hiển thị.`
-                  : "Ẩn/hiện và sắp xếp model trong Chat ở tab Runtime → Model hiển thị."}
+                  ? `${filteredModels.length}/${models.length} model · Ẩn/hiện: Runtime → Model hiển thị`
+                  : "Ẩn/hiện & sắp xếp: Runtime → Model hiển thị"}
               </span>
               {mode === "edit" && activePreset?.capabilities.modelsApi !== false && (
                 <button
@@ -1775,7 +1775,7 @@ export function ClaudeCodeSettingsCard({
               )}
             </div>
             <p className="text-[10.5px] text-zinc-500 mt-0.5">
-              Claude Code CLI · Đa profile (Anthropic, Alibaba Token Plan, OpenRouter, Stali, Gamikey, Custom Proxy)
+              Claude Code CLI · Đa profile
             </p>
           </div>
         </div>

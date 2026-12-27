@@ -243,7 +243,7 @@ function OpenAiCompatQuotaBanner({
         <div className="text-[11px] text-zinc-400 leading-snug">
           {quota.label ||
             (profile.providerId === "alibaba"
-              ? "Alibaba Token Plan hiện không mở API đọc số dư — theo dõi tiêu thụ trực tiếp trên Model Studio Console (Night Discount giảm giá theo khung giờ)."
+              ? "Alibaba Token Plan không có API số dư — xem Model Studio Console."
               : `${profile.providerLabel} không hỗ trợ API kiểm tra số dư.`)}
         </div>
       ) : (
@@ -475,7 +475,7 @@ export function OpenAiCompatSettingsCard({
       setApiKeyInput("");
       setApiKeyOrigin(null);
       setShowKey(false);
-      onToast("Gateway/origin đã đổi — vui lòng nhập lại API Key cho host mới.", "error");
+      onToast("Gateway đã đổi — nhập API Key mới.", "error");
       return;
     }
     const seq = ++testSeqRef.current;
@@ -513,7 +513,7 @@ export function OpenAiCompatSettingsCard({
       setApiKeyInput("");
       setApiKeyOrigin(null);
       setShowKey(false);
-      onToast("Gateway/origin đã đổi — vui lòng nhập lại API Key cho host mới.", "error");
+      onToast("Gateway đã đổi — nhập API Key mới.", "error");
       return;
     }
     const seq = ++fetchSeqRef.current;
@@ -599,7 +599,7 @@ export function OpenAiCompatSettingsCard({
       setApiKeyInput("");
       setApiKeyOrigin(null);
       setShowKey(false);
-      onToast("Gateway/origin đã đổi — vui lòng nhập lại API Key cho host mới.", "error");
+      onToast("Gateway đã đổi — nhập API Key mới.", "error");
       return;
     }
     if (!trimmedLabel) {
@@ -615,7 +615,7 @@ export function OpenAiCompatSettingsCard({
       return;
     }
     if (originChanged && !apiKeyInput.trim()) {
-      onToast("Khi đổi gateway/origin cần nhập API Key mới cho host mới.", "error");
+      onToast("Gateway đã đổi — nhập API Key mới.", "error");
       return;
     }
 
@@ -844,7 +844,7 @@ export function OpenAiCompatSettingsCard({
               )}
             </div>
             <p className="text-[10.5px] text-zinc-500 mt-0.5">
-              Codex CLI · Đa profile (Alibaba Token Plan, OpenRouter, OpenAI, Stali, Gamikey, Custom)
+              Codex CLI · Đa profile
             </p>
           </div>
         </div>
@@ -884,7 +884,7 @@ export function OpenAiCompatSettingsCard({
       {profiles.length === 0 ? (
         <div className="rounded-xl bg-agy-sidebar/65 border border-dashed border-white/[0.1] px-3 py-4 text-center space-y-2">
           <div className="text-xs text-zinc-400">
-            Chưa có profile OpenAI Compat nào. Thêm Alibaba Token Plan, OpenRouter, OpenAI, Stali, Gamikey hoặc Custom Proxy để dùng trong Codex CLI.
+            Chưa có profile. Thêm profile để dùng Codex CLI.
           </div>
           <Button
             size="sm"
@@ -1294,7 +1294,7 @@ export function OpenAiCompatSettingsCard({
             <div className="rounded-lg bg-amber-500/10 border border-amber-400/30 px-2.5 py-2 flex items-start gap-2 text-[11px] text-amber-200 leading-snug">
               <AlertTriangle aria-hidden="true" className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-300" />
               <span>
-                Đổi sang gateway/origin mới ({tryGetOpenAiCompatBaseOrigin(baseUrl)}): bắt buộc nhập API Key mới cho host mới (key cũ không gửi sang gateway khác). Khi lưu, các phiên Codex gắn profile này sẽ chuyển tiếp ngữ cảnh sang luồng mới.
+                Host mới ({tryGetOpenAiCompatBaseOrigin(baseUrl)}): nhập API Key mới (cũ không gửi sang). Khi lưu, session gắn profile này chuyển ngữ cảnh mới.
               </span>
             </div>
           )}

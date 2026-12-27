@@ -1735,7 +1735,7 @@ export function ChatCanvas({
                             onOpenSubagents();
                           }}
                           title="Mở Subagents split panel"
-                          aria-label="Open subagents panel"
+                          aria-label="Mở panel Subagents"
                           className={cn(TOOLBAR_BTN, "rounded-full relative")}
                         >
                           <Bot aria-hidden="true" className="w-4 h-4" />
@@ -1754,8 +1754,8 @@ export function ChatCanvas({
                         }}
                         title={
                           currentContextTokens !== null
-                            ? `Context: ${formatCompactTokens(currentContextTokens)} / ${formatCompactTokens(modelContextWindow)} — mở Log Inspector`
-                            : `Context window: ${formatCompactTokens(modelContextWindow)} (turn cũ chưa ghi snapshot context) — mở Log Inspector`
+                            ? `Context: ${formatCompactTokens(currentContextTokens)} / ${formatCompactTokens(modelContextWindow)} · Log Inspector`
+                            : `Context window: ${formatCompactTokens(modelContextWindow)} (chưa có snapshot) · Log Inspector`
                         }
                         aria-label="Context usage"
                         className="relative h-11 w-11 shrink-0 rounded-full"
@@ -2142,7 +2142,7 @@ export function ChatCanvas({
                                         onOpenSubagents();
                                       }}
                                       title="Mở Subagents split panel"
-                                      aria-label="Open subagents split panel"
+                                      aria-label="Mở panel Subagents"
                                       className="p-1.5 rounded-md text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.08] shrink-0 transition-colors"
                                     >
                                       <ExternalLink aria-hidden="true" className="w-3 h-3" />
@@ -2248,7 +2248,7 @@ export function ChatCanvas({
                                     onOpenTasks();
                                   }}
                                   title="Mở Tasks & Schedules drawer"
-                                  aria-label="Open tasks drawer"
+                                  aria-label="Mở Tasks & Schedules"
                                   className="p-1.5 rounded-md text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.08] shrink-0 transition-colors"
                                 >
                                   <ExternalLink aria-hidden="true" className="w-3 h-3" />
@@ -2367,7 +2367,7 @@ export function ChatCanvas({
                                     onOpenTasks();
                                   }}
                                   title="Mở Tasks & Schedules drawer"
-                                  aria-label="Open schedules in tasks drawer"
+                                  aria-label="Mở Tasks & Schedules"
                                   className="p-1.5 rounded-md text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.08] shrink-0 transition-colors"
                                 >
                                   <ExternalLink aria-hidden="true" className="w-3 h-3" />
@@ -2862,7 +2862,7 @@ export function ChatCanvas({
                   </div>
                   <div className="text-[11px] text-rose-200/90 break-words">
                     {watch.quarantineReason ||
-                      "Phát hiện hoạt động bất thường. Mọi lượt chat và lease MCP đã bị chặn cho đến khi bạn xác nhận mở khóa."}
+                      "Hoạt động bất thường: chat & lease MCP đã bị khóa. Xác nhận để mở khóa."}
                   </div>
                 </div>
               </div>

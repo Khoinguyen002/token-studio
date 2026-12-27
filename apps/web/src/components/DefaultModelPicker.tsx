@@ -166,7 +166,7 @@ export function DefaultModelPicker({
             onClick={onRefreshProviders}
             disabled={loadingProviders}
             title="Đồng bộ danh sách model từ tất cả providers"
-            aria-label="Sync models from all providers"
+            aria-label="Đồng bộ model từ mọi provider"
             className="shrink-0 h-9 w-9 sm:h-8 sm:w-8 rounded-xl bg-agy-surface border border-white/[0.09] text-zinc-400 hover:text-zinc-100 hover:border-white/[0.14] flex items-center justify-center transition-colors disabled:opacity-50"
           >
             <RefreshCw aria-hidden="true" className={cn("w-3.5 h-3.5", loadingProviders && "animate-spin")} />
