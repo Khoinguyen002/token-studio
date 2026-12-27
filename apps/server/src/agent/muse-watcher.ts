@@ -141,9 +141,14 @@ export function hashMusePrompt(raw: string): string {
 
 function isAuthErrorText(err?: string | null): boolean {
   if (!err) return false;
-  return /autherror|cookie.*hết hạn|cookies?\s+expired|đăng xuất|signed.?out|\b401\b|\b403\b/i.test(
+  return /autherror|cookie.*hết hạn|cookies?\s+expired|checkpoint|đăng xuất|signed.?out|\b401\b|\b403\b/i.test(
     err,
   );
+}
+
+function isAuthError(err?: string | null, httpStatus?: number | null): boolean {
+  if (httpStatus === 401 || httpStatus === 403) return true;
+  return isAuthErrorText(err);
 }
 
 function isNotFoundError(err?: string | null, httpStatus?: number | null): boolean {
@@ -1109,6 +1114,20 @@ export class MuseIntrusionWatcher {
     for (const acc of this.store.listAccounts()) {
       if (!acc.intrusionWatchEnabled) continue;
       if (!this.store.getAuthConfig(acc.id)?.cookie) continue;
+      const prevState = this.auditStore.getLatestStateForAccount(acc.id);
+      if (
+        prevState &&
+        (prevState.status === "coverage_lost" || prevState.status === "quarantined") &&
+        isAuthError(prevState.coverage_lost_reason || prevState.last_error)
+      ) {
+        this.loggerBus?.warn(
+          "http",
+          "muse.audit.auth_paused",
+          `Bỏ qua tự khởi động watcher cho tài khoản ${acc.id} do lỗi xác thực trước đó. Cập nhật cookie mới để tiếp tục giám sát.`,
+          { data: { accountId: acc.id, vmIdPrefix: prevState.vm_id.slice(0, 8) } },
+        );
+        continue;
+      }
       const startDelay = delay;
       delay += staggerMs;
       this.syncAccountWatch(acc.id, startDelay);
@@ -1281,17 +1300,18 @@ export class MuseIntrusionWatcher {
       onDisconnected: (info) => {
         if (!this.isLoopActive(loop)) return;
         if (typeof info.watchGen === "number" && info.watchGen !== loop.watchGen) return;
-        if (info.isAuthError || isStreamResetOrTransportError(info.reason)) {
+        const authErr = Boolean(info.isAuthError) || isAuthError(info.reason);
+        if (authErr || isStreamResetOrTransportError(info.reason)) {
           loop.pendingForceReconnect = true;
         }
-        if (Date.now() < loop.startupGraceUntil && !info.isAuthError) {
+        if (Date.now() < loop.startupGraceUntil && !authErr) {
           this.scheduleReconnect(loop, false);
           return;
         }
         this.handleOutage(
           loop,
           info.reason || "Mất kết nối stream giám sát Muse.",
-          Boolean(info.isAuthError),
+          authErr,
         );
       },
     });
@@ -1307,7 +1327,7 @@ export class MuseIntrusionWatcher {
         this.handleOutage(
           loop,
           res.error || "Không mở được chat.subscribe watcher.",
-          Boolean(res.isAuthError) || isAuthErrorText(res.error),
+          Boolean(res.isAuthError) || isAuthError(res.error),
         );
         return;
       }
@@ -1372,7 +1392,7 @@ export class MuseIntrusionWatcher {
     } catch (err) {
       if (!this.isLoopActive(loop) || loop.watchGen !== myWatchGen) return;
       const msg = err instanceof Error ? err.message : String(err);
-      this.handleOutage(loop, msg, isAuthErrorText(msg));
+      this.handleOutage(loop, msg, isAuthError(msg));
     }
   }
 
@@ -1398,7 +1418,13 @@ export class MuseIntrusionWatcher {
 
     if (isAuthError) {
       this.raiseCoverageAlert(loop, "coverage_lost", reason, { reason: reason.slice(0, 200) });
-      this.scheduleReconnect(loop, true);
+      this.loggerBus?.warn(
+        "http",
+        "muse.audit.auth_paused",
+        `Tạm dừng tự động kết nối lại watcher do lỗi xác thực (${reason.slice(0, 120)}). Cập nhật cookie mới để tiếp tục giám sát.`,
+        { data: { accountId: loop.accountId, vmIdPrefix: vmId.slice(0, 8) } },
+      );
+      this.stopAccount(loop.accountId);
       return;
     }
 
@@ -1580,7 +1606,7 @@ export class MuseIntrusionWatcher {
         this.handleOutage(
           loop,
           sessRes.error || "Không lấy được baseline sessions.list.",
-          isAuthErrorText(sessRes.error),
+          isAuthError(sessRes.error, sessRes.httpStatus),
         );
         return false;
       }
@@ -1611,6 +1637,14 @@ export class MuseIntrusionWatcher {
         if (!this.isLoopActive(loop)) return false;
         const hRes = await loop.transport.auditHistory(s.sessionId, 20);
         if (!hRes.ok || !hRes.events) {
+          if (isAuthError(hRes.error, hRes.httpStatus)) {
+            this.handleOutage(
+              loop,
+              hRes.error || "Lỗi xác thực khi quét lịch sử baseline.",
+              true,
+            );
+            return false;
+          }
           anyHistoryFetchFailed = true;
           continue;
         }
@@ -1944,7 +1978,7 @@ export class MuseIntrusionWatcher {
         this.handleOutage(
           loop,
           sessRes.error || "Poll sessions.list thất bại.",
-          isAuthErrorText(sessRes.error),
+          isAuthError(sessRes.error, sessRes.httpStatus),
         );
         return;
       }
@@ -2063,6 +2097,10 @@ export class MuseIntrusionWatcher {
           loop.transport,
           loop.nodeId,
         );
+        if (r.authError) {
+          this.handleOutage(loop, r.authError, true);
+          return;
+        }
         if (r.fetchFailed || r.historyGap) anyHistoryFetchFailed = true;
       }
 
@@ -2131,6 +2169,7 @@ export class MuseIntrusionWatcher {
     triggeredCritical?: boolean;
     fetchFailed?: boolean;
     historyGap?: boolean;
+    authError?: string;
   }> {
     if (!transport?.auditHistory) {
       return { ok: true, fetchFailed: true };
@@ -2156,6 +2195,13 @@ export class MuseIntrusionWatcher {
           triggeredCritical: true,
         };
       }
+      if (isAuthError(res.error, res.httpStatus)) {
+        return {
+          ok: true,
+          fetchFailed: true,
+          authError: res.error || `auditHistory HTTP ${res.httpStatus ?? 401}`,
+        };
+      }
       return { ok: true, fetchFailed: true };
     }
 
@@ -2169,6 +2215,12 @@ export class MuseIntrusionWatcher {
         const wider = await transport.auditHistory(sessionId, 50);
         if (wider.ok && wider.events) {
           res = wider;
+        } else if (isAuthError(wider.error, wider.httpStatus)) {
+          return {
+            ok: true,
+            fetchFailed: true,
+            authError: wider.error || `auditHistory HTTP ${wider.httpStatus ?? 401}`,
+          };
         } else {
           widerFetchFailed = true;
         }
@@ -2356,6 +2408,23 @@ export class MuseIntrusionWatcher {
         return this.getSummary(accountId, Boolean(acc.intrusionWatchEnabled));
       }
       const sessRes = await handle.transport.auditSessions();
+      if (!sessRes.ok || !sessRes.sessions) {
+        if (isAuthError(sessRes.error, sessRes.httpStatus)) {
+          const prevSt = this.auditStore.getLatestStateForAccount(accountId);
+          const vmId = prevSt?.vm_id || UNKNOWN_VM_ID;
+          const quarantined = prevSt?.quarantined_at !== null && prevSt?.quarantined_at !== undefined;
+          const reason = (sessRes.error || "Lỗi xác thực khi kiểm tra thủ công.").slice(0, 240);
+          this.auditStore.upsertState(accountId, vmId, {
+            status: quarantined ? "quarantined" : "coverage_lost",
+            coverageLostSince: prevSt?.coverage_lost_since ?? Date.now(),
+            coverageLostReason: reason,
+            lastError: reason,
+          });
+          this.emitStatus(accountId);
+        }
+        return this.getSummary(accountId, Boolean(acc.intrusionWatchEnabled));
+      }
+      let shouldResumeWatch = false;
       if (sessRes.ok && sessRes.sessions) {
         const vmId =
           sessRes.vmId?.trim() ||
@@ -2401,12 +2470,19 @@ export class MuseIntrusionWatcher {
           } else {
             await this.runPollCycle(tempLoop);
           }
+          const updatedSt = this.auditStore.getState(accountId, tempLoop.vmId || vmId);
+          if (acc.intrusionWatchEnabled && updatedSt && updatedSt.status !== "coverage_lost") {
+            shouldResumeWatch = true;
+          }
         } finally {
           if (this.loops.get(accountId) === tempLoop) {
             if (prevLoops) this.loops.set(accountId, prevLoops);
             else this.loops.delete(accountId);
           }
         }
+      }
+      if (shouldResumeWatch) {
+        this.syncAccountWatch(accountId, 0);
       }
       return this.getSummary(accountId, Boolean(acc.intrusionWatchEnabled));
     }

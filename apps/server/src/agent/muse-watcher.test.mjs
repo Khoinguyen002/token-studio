@@ -1010,7 +1010,18 @@ test("13. L3 startup-grace reset, H5 scoped auto-ack, M4/M5/M6 overflow+watchGen
         isAuthError: mode === "auth",
       });
       await waitFor(() => hH5.service.getWatcher().getSummary(accountId, true).status === "coverage_lost", 1500);
-      if (mode === "history_fail") {
+      if (mode === "auth") {
+        // Auth error must pause automatic reconnects instead of hammering watchStart
+        await delay(260);
+        assert.equal(transport.state.watchStartCalls, 1, "auth: must NOT auto-reconnect after 401/auth error");
+        // Resuming after cookie fix restores watching, while keeping the prior coverage_lost alert unacked
+        hH5.service.getWatcher().syncAccountWatch(accountId, 0);
+        await waitFor(
+          () => transport.state.watchStartCalls >= 2 && hH5.service.getWatcher().getSummary(accountId, true).status === "watching",
+          2500,
+        );
+        await delay(100);
+      } else if (mode === "history_fail") {
         await waitFor(() => transport.state.watchStartCalls >= 2, 2500);
         await delay(100);
         assert.equal(hH5.service.getWatcher().getSummary(accountId, true).status, "coverage_lost");
@@ -1211,5 +1222,123 @@ test("Đợt 2 watcher: M1 monotonic watchGen, M2 baseline/poll history guards, 
     transport.auditHistory = origHist;
   } finally {
     hH5.cleanup();
+  }
+});
+
+test("15. Auth/checkpoint errors pause watcher retries immediately, skip boot auto-start, and resume on cookie fix or manual check", async () => {
+  // 15a: watchStart returning 401/auth error stops loop immediately (no reconnect or poll spam)
+  const h1 = createHarness({
+    startupGraceMs: 0,
+    coverageLostGraceMs: 10,
+    reconnectBackoffMs: [40],
+    pollIntervalMs: 80,
+  });
+  try {
+    const { accountId, transport } = await h1.createAccount({ watch: false });
+    let stopCalls = 0;
+    let pollCalls = 0;
+    let failAuth = true;
+    transport.watchStop = async () => {
+      stopCalls += 1;
+      return { ok: true };
+    };
+    transport.auditSessions = async () => {
+      pollCalls += 1;
+      return {
+        ok: true,
+        vmId: "vm-one",
+        sessions: [{ sessionId: "primary-1", isPrimary: true, isThread: false, archived: false, updatedAtMs: 1000 }],
+      };
+    };
+    transport.watchStart = async (opts) => {
+      transport.state.watchStartCalls += 1;
+      transport.state.watchStartOpts.push(opts ?? null);
+      if (failAuth) {
+        return {
+          ok: false,
+          isAuthError: true,
+          error: "api/session -> 401 (cookies expired? re-export)",
+        };
+      }
+      return {
+        ok: true,
+        vmId: "vm-one",
+        primarySessionId: "primary-1",
+        connGen: transport.state.watchStartCalls,
+      };
+    };
+    const watcher = h1.service.getWatcher();
+    h1.service.store.updateAccount(accountId, { intrusionWatchEnabled: true });
+    watcher.syncAccountWatch(accountId, 0);
+    await waitFor(() => watcher.getSummary(accountId, true).status === "coverage_lost", 1500);
+    assert.ok(stopCalls >= 1, "expected watchStop on auth error");
+    await delay(220);
+    assert.equal(transport.state.watchStartCalls, 1, "must not retry watchStart after 401");
+    assert.equal(pollCalls, 0, "must not poll after 401");
+
+    // 15b: startAllEnabled skips account persisted as auth-paused coverage_lost
+    watcher.startAllEnabled(0);
+    await delay(120);
+    assert.equal(transport.state.watchStartCalls, 1, "startAllEnabled must skip auth-paused account");
+
+    // 15c: PATCH cookie resumes watching cleanly
+    failAuth = false;
+    const patchRes = await h1.apiReq(`/api/muse/accounts/${accountId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ cookie: "hatch_sess=fresh_cookie_999999" }),
+    });
+    assert.equal(patchRes.status, 200);
+    await waitFor(() => watcher.getSummary(accountId, true).status === "watching", 2000);
+    assert.equal(transport.state.watchStartCalls, 2);
+  } finally {
+    h1.cleanup();
+  }
+
+  // 15d: auditHistory HTTP 401 during runPollCycle pauses immediately on the first thread
+  const h2 = createHarness({
+    startupGraceMs: 0,
+    coverageLostGraceMs: 10,
+    reconnectBackoffMs: [40],
+    pollIntervalMs: 80,
+    transportOpts: {
+      sessions: [
+        { sessionId: "primary-1", isPrimary: true, isThread: false, archived: false, updatedAtMs: 2000 },
+        { sessionId: "side-2", isPrimary: false, isThread: true, archived: false, updatedAtMs: 1900 },
+      ],
+    },
+  });
+  try {
+    const { accountId, transport } = await h2.createAccount({ watch: true });
+    const watcher = h2.service.getWatcher();
+    await waitFor(() => watcher.getSummary(accountId, true).status === "watching", 1500);
+    let histCallsDuring401 = 0;
+    let auth401 = true;
+    const origHist = transport.auditHistory.bind(transport);
+    transport.auditHistory = async (tid, limit) => {
+      if (auth401) {
+        histCallsDuring401 += 1;
+        return { ok: false, httpStatus: 401, error: "HTTP 401" };
+      }
+      return origHist(tid, limit);
+    };
+    const loop = watcher.loops.get(accountId);
+    assert.ok(loop);
+    await watcher.runPollCycle(loop);
+    assert.equal(histCallsDuring401, 1, "must abort poll cycle on first 401 thread");
+    assert.equal(watcher.getSummary(accountId, true).status, "coverage_lost");
+    assert.equal(watcher.loops.has(accountId), false, "loop must be stopped after 401 in poll");
+    const callsBeforeWait = transport.state.watchStartCalls;
+    await delay(220);
+    assert.equal(transport.state.watchStartCalls, callsBeforeWait, "must not auto-reconnect after poll 401");
+    assert.equal(histCallsDuring401, 1, "must not keep polling after poll 401");
+
+    // 15e: runManualCheck succeeding after cookie fix resumes live watching
+    auth401 = false;
+    const manualSummary = await watcher.runManualCheck(accountId);
+    assert.equal(manualSummary.status, "watching");
+    await waitFor(() => watcher.loops.has(accountId), 1500);
+    assert.ok(transport.state.watchStartCalls >= callsBeforeWait + 1);
+  } finally {
+    h2.cleanup();
   }
 });

@@ -4011,6 +4011,9 @@ export class MuseService {
           const res = await transport.test();
           if (res.ok && op.runtime.generation === op.gen && op.runtime.state === "ready") {
             op.runtime.vmIdPrefix = res.vmIdPrefix ?? null;
+            if (targetAcc.intrusionWatchEnabled) {
+              this.watcher?.syncAccountWatch(targetAcc.id, 0);
+            }
           }
           return jsonNoStore(c, {
             ok: res.ok,
