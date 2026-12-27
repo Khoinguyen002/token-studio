@@ -1661,3 +1661,123 @@ test("H1/M5/M6/M7/L2: writable handshake, partial include ETag, busy PATCH 409, 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("reconciles optimistic->server user data-message-id in-place when prompt matches, while still flagging mismatched replacement", async () => {
+  const tid = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+  const curUrl = `https://muse.ai/thread/${tid}`;
+  const curPath = `/thread/${tid}`;
+  let bridgeToken = "";
+  let mode = "match";
+  const foreignEvents = [];
+  const ackEvents = [];
+
+  const srv = await createFakeCdpServer({
+    getUrl: () => curUrl,
+    onCommand: (method, params, { emit }) => {
+      if (method === "Runtime.evaluate") {
+        const expr = params.expression || "";
+        if (expr.includes("shellReady") && expr.includes("hasComposeBtn")) {
+          return {
+            result: {
+              value: { url: curUrl, path: curPath, hasLogin: false, shellReady: true, hasTextarea: true, hasComposeBtn: false, routeKey: "thread", msgCount: 0, hasStop: false },
+            },
+          };
+        }
+        if (expr.includes("__kstudio_muse_bridge_cleanup") && !expr.includes("if (typeof window.__kstudio_muse_bridge_cleanup === 'function')")) {
+          const tm = expr.match(/"bridgeToken":"([a-f0-9]+)"/);
+          if (tm) bridgeToken = tm[1];
+          return {
+            result: {
+              value: { bridgeToken, url: curUrl, path: curPath, threadId: tid, routeKey: "thread", slotState: "closed", hasStop: false, hasLogin: false, connStatus: "", unreadCount: 0, userItems: [], assistantItems: [] },
+            },
+          };
+        }
+        if (expr.includes("chat_send_message") && expr.includes(".click()")) {
+          setTimeout(() => {
+            emit("Runtime.bindingCalled", {
+              name: "__kstudio_dom_event",
+              payload: JSON.stringify({
+                bridgeToken, url: curUrl, path: curPath, threadId: tid, routeKey: "thread",
+                slotState: "open", hasStop: true, hasLogin: false, connStatus: "", unreadCount: 0,
+                userItems: [{ id: "optimistic-1", busy: true, textPreview: "hi" }],
+                assistantItems: [],
+              }),
+            });
+          }, 15);
+          setTimeout(() => {
+            emit("Runtime.bindingCalled", {
+              name: "__kstudio_dom_event",
+              payload: JSON.stringify({
+                bridgeToken, url: curUrl, path: curPath, threadId: tid, routeKey: "thread",
+                slotState: "closed", hasStop: false, hasLogin: false, connStatus: "", unreadCount: 0,
+                userItems: [
+                  {
+                    id: mode === "match" ? "srv-uuid-1" : "srv-uuid-foreign",
+                    busy: false,
+                    textPreview: mode === "match" ? "hi" : "injected foreign prompt",
+                  },
+                ],
+                assistantItems: [
+                  { id: "a-1", turnId: "t-1", busy: false, streaming: false, markdown: "pong", imageSrcs: [] },
+                ],
+              }),
+            });
+          }, 55);
+          return { result: { value: true } };
+        }
+        if (expr.includes("__kstudio_muse_snapshot")) {
+          return {
+            result: {
+              value: {
+                bridgeToken, url: curUrl, path: curPath, threadId: tid, routeKey: "thread",
+                slotState: "closed", hasStop: false, hasLogin: false, connStatus: "", unreadCount: 0,
+                userItems: [
+                  {
+                    id: mode === "match" ? "srv-uuid-1" : "srv-uuid-foreign",
+                    busy: false,
+                    textPreview: mode === "match" ? "hi" : "injected foreign prompt",
+                  },
+                ],
+                assistantItems: [
+                  { id: "a-1", turnId: "t-1", busy: false, streaming: false, markdown: "pong", imageSrcs: [] },
+                ],
+              },
+            },
+          };
+        }
+        return { result: { value: true } };
+      }
+      return {};
+    },
+  });
+
+  const transport = new ChromeCdpMuseTransport({
+    cdpUrl: srv.cdpUrl,
+    accountId: "acc-reconcile",
+    settleQuietMs: 80,
+    onForeignActivity: (ev) => foreignEvents.push(ev),
+  });
+  try {
+    // 1. Matching prompt -> reconciled in-place, zero foreign events, ack emitted for srv-uuid-1
+    const res1 = await transport.runTurn(
+      { threadId: tid, prompt: "hi", signal: new AbortController().signal },
+      { onUserMessageAck: (ack) => ackEvents.push(ack) },
+    );
+    assert.equal(res1.text, "pong");
+    assert.equal(foreignEvents.length, 0);
+    assert.ok(ackEvents.some((a) => a.messageId === "srv-uuid-1"));
+
+    // 2. Mismatched prompt -> still flagged as foreign_message
+    mode = "mismatch";
+    foreignEvents.length = 0;
+    await transport.runTurn(
+      { threadId: tid, prompt: "hi", signal: new AbortController().signal },
+      {},
+    );
+    assert.equal(foreignEvents.length, 1);
+    assert.equal(foreignEvents[0].messageId, "srv-uuid-foreign");
+  } finally {
+    await transport.close();
+    await srv.close();
+  }
+});

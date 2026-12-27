@@ -93,6 +93,7 @@ export interface ChromeCdpMuseTransportOptions {
 interface DomUserItem {
   id: string;
   busy: boolean;
+  textPreview?: string;
 }
 
 interface DomAssistantItem {
@@ -153,7 +154,11 @@ function parseAndValidateDomSnapshot(
     if (!item || typeof item !== "object") continue;
     const u = item as Record<string, unknown>;
     if (typeof u.id !== "string") continue;
-    userItems.push({ id: u.id, busy: Boolean(u.busy) });
+    userItems.push({
+      id: u.id,
+      busy: Boolean(u.busy),
+      ...(typeof u.textPreview === "string" ? { textPreview: u.textPreview.slice(0, 200) } : {}),
+    });
   }
   const assistantItems: DomAssistantItem[] = [];
   for (const item of o.assistantItems) {
@@ -438,6 +443,22 @@ function buildBridgeInstallScript(bindingName: string, bridgeToken: string): str
       return Array.from(el.querySelectorAll("[aria-busy]")).some((n) => n.getAttribute("aria-busy") === "true");
     };
 
+    const extractUserPreview = (el) => {
+      try {
+        const clone = el.cloneNode(true);
+        if (clone && typeof clone.querySelectorAll === "function") {
+          clone.querySelectorAll("[data-copy-exclude]").forEach((n) => n.remove());
+        }
+        return (clone?.textContent || el.textContent || "")
+          .replace(/^\\s*you:\\s*/i, "")
+          .replace(/\\s+/g, " ")
+          .trim()
+          .slice(0, 160);
+      } catch {
+        return (el.textContent || "").replace(/^\\s*you:\\s*/i, "").replace(/\\s+/g, " ").trim().slice(0, 160);
+      }
+    };
+
     const isItemStreaming = (el) => el.querySelectorAll('[data-hatch-markdown-streaming="true"]').length > 0;
 
     const takeSnapshot = () => {
@@ -452,7 +473,7 @@ function buildBridgeInstallScript(bindingName: string, bridgeToken: string): str
         const role = el.getAttribute("data-message-role") || "";
         const id = el.getAttribute("data-message-id") || ("idx-" + i);
         if (role === "user") {
-          userItems.push({ id, busy: isItemBusy(el) });
+          userItems.push({ id, busy: isItemBusy(el), textPreview: extractUserPreview(el) });
         } else if (role === "assistant") {
           assistantItems.push({
             id,
@@ -1163,6 +1184,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
     const bridgeToken = crypto.randomBytes(12).toString("hex");
     let resolvedThreadId: string | null = req.threadId ?? null;
     let preExistingIds = new Set<string>();
+    const expectedPromptNorm = req.prompt.replace(/\s+/g, " ").trim().slice(0, 120);
     let sentUserMsgId: string | null = null;
     let sendInitiated = false;
     let sentAckKey = "";
@@ -1264,6 +1286,26 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       if (newUsers.length > 0) {
         if (!sentUserMsgId) {
           sentUserMsgId = newUsers[0]!.id;
+        } else if (newUsers.length === 1 && newUsers[0]!.id !== sentUserMsgId) {
+          // Muse SPA replaces the temporary optimistic data-message-id in-place with the server UUID.
+          const candidate = newUsers[0]!;
+          const preview = candidate.textPreview;
+          let matchesPrompt = false;
+          if (expectedPromptNorm.length === 0 || typeof preview !== "string") {
+            matchesPrompt = true;
+          } else {
+            const norm = preview.replace(/\s+/g, " ").trim().slice(0, 120);
+            if (norm === expectedPromptNorm) {
+              matchesPrompt = true;
+            } else if (expectedPromptNorm.length >= 40 && norm.length >= 40) {
+              const pfxExpected = expectedPromptNorm.slice(0, 40);
+              const pfxNorm = norm.slice(0, 40);
+              matchesPrompt = norm.startsWith(pfxExpected) || expectedPromptNorm.startsWith(pfxNorm);
+            }
+          }
+          if (matchesPrompt) {
+            sentUserMsgId = candidate.id;
+          }
         }
         for (const u of newUsers) {
           if (u.id !== sentUserMsgId && !reportedForeignIds.has(u.id)) {
