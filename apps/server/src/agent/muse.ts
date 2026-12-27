@@ -45,6 +45,11 @@ import {
   type MuseAccountRecord,
   type MuseAuthConfig,
 } from "./muse-store.js";
+import { validateMuseCdpUrl } from "./muse-cdp-client.js";
+import {
+  ChromeCdpMuseTransport,
+  type MuseChromeForeignActivityEvent,
+} from "./muse-chrome-transport.js";
 export {
   MuseAccountNotFoundError,
   MuseAccountStore,
@@ -746,6 +751,50 @@ const EXT_MCP_TOOL_DEFINITIONS = [
   },
 ];
 
+export const MUSE_CONTEXT_TOOL_NAMES = [
+  "studio_get_context",
+  "studio_set_title",
+] as const;
+
+const STUDIO_CONTEXT_TOOL_DEFINITIONS = [
+  {
+    name: "studio_get_context",
+    description:
+      "Fetch the active K Studio workspace context for this turn (project info, permission mode, 3-layer system prompt, mandatory rules, skills/rules index, enabled MCP servers, open todos, handover summary, and contextVersion ETag). Pass ifNoneMatch from a prior call to skip unchanged payloads.",
+    inputSchema: withLeaseToken({
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        include: {
+          type: "array",
+          items: {
+            type: "string",
+            enum: ["all", "mode", "system_prompt", "rules", "skills", "mcp", "todos", "handover"],
+          },
+          description: "Optional list of sections to include (defaults to ['all']).",
+        },
+        ifNoneMatch: {
+          type: "string",
+          description: "Optional contextVersion returned by a previous studio_get_context call.",
+        },
+      },
+    }),
+  },
+  {
+    name: "studio_set_title",
+    description:
+      "Set a concise title (2-6 words, max 80 chars, matching user language) for the current K Studio session on its first turn.",
+    inputSchema: withLeaseToken({
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        title: { type: "string", description: "Concise session title (max 80 chars)." },
+      },
+      required: ["title"],
+    }),
+  },
+];
+
 const TreeArgs = z.object({
   path: z.string().max(4096).optional(),
   maxDepth: z.number().int().min(1).max(8).optional(),
@@ -1236,6 +1285,7 @@ export interface MuseTurnTransportCallbacks {
   onDelta?: (delta: string) => void;
   onWidget?: (widget: TurnWidget) => void;
   onMedia?: (item: MuseMediaItem) => void;
+  getMcpActivity?: () => { inFlight: number; lastFinishedAt: number };
 }
 
 export interface MuseTransport {
@@ -2391,10 +2441,13 @@ export interface MuseRunInput {
   projectId?: string;
   projectName?: string;
   systemPromptContext?: string;
+  fullSystemPromptContext?: string;
   previousModeInstructionFingerprint?: string;
   workspaceSkillsContext?: string;
+  fullWorkspaceSkillsContext?: string;
   activatedSkillsContext?: string;
   mcpContext?: string;
+  fullMcpContext?: string;
   activatedMcpContext?: string;
   todosContext?: string;
   mcpBridgeServers?: McpServerRuntimeConfig[];
@@ -2416,7 +2469,7 @@ export interface MuseRunInput {
   isSubagent?: boolean;
   redactPromptInsteadOfThrow?: boolean;
   requestSessionTitle?: boolean;
-  onSessionTitle?: (title: string) => void;
+  onSessionTitle?: (title: string) => boolean | void;
   onSlotAcquired?: () => void;
   onSendStarted?: () => void;
 }
@@ -2440,12 +2493,40 @@ interface ReadRecord {
   redacted: boolean;
 }
 
+interface MuseTurnContextBundle {
+  contextVersion: string;
+  projectName: string;
+  modeTag: string;
+  permissionMode: string;
+  writable: boolean;
+  sandboxExec: boolean;
+  isSubagent: boolean;
+  modeInstruction: string;
+  systemPrompt: string;
+  workspaceSkills: string;
+  activatedSkills: string;
+  mcpContext: string;
+  activatedMcp: string;
+  todos: string;
+  handover: string;
+  availableTools: string[];
+}
+
 interface MuseLease {
   accountId: string;
   accountLabel: string;
   sessionId: string;
   turnId: string;
   turnSeq?: number;
+  cleanMessageMode: boolean;
+  requiresContextHandshake: boolean;
+  contextHandshakeReason: "project_switch" | "writable_turn" | null;
+  resolvedThreadId: string | null;
+  lastMcpCallFinishedAt: number;
+  contextBundle: MuseTurnContextBundle;
+  contextReadVersion: string | null;
+  contextNudged: boolean;
+  onSessionTitle?: (title: string) => boolean | void;
   extMcpToken: string | null;
   taskMcpToken: string | null;
   allowedExternalMcpNames: Set<string>;
@@ -2681,6 +2762,12 @@ export class MuseService {
   private token: string;
   private readonly runtimes = new Map<string, MuseAccountRuntime>();
   private readonly activeLeases = new Map<string, MuseLease>(); // key = sha256(leaseToken)
+  private readonly activeLeaseByAccount = new Map<string, MuseLease>(); // key = accountId
+  private readonly lastReadContextByThread = new Map<string, string>(); // key = `${accountId}:${threadId}`
+  private readonly lastCleanTurnByAccount = new Map<
+    string,
+    { sessionId: string; projectId?: string; threadId?: string | null; endedAt: number }
+  >();
   private readonly quotaBatchSemaphore = new ConcurrencySemaphore(3);
   private approvalQueue: Array<{
     sessionId: string;
@@ -2807,6 +2894,7 @@ export class MuseService {
   private getExposedToolDefinitions(stored: StoredConfig) {
     const tools: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }> = [
       ...ALL_TOOL_DEFINITIONS,
+      ...STUDIO_CONTEXT_TOOL_DEFINITIONS,
     ];
     if (this.subagentManager) tools.push(...SUBAGENT_TOOL_DEFINITIONS);
     if (isSkillsMcpEnabled(stored)) tools.push(...SKILL_TOOL_DEFINITIONS);
@@ -2940,6 +3028,25 @@ export class MuseService {
     return rt;
   }
 
+  private isAccountConfigured(acc: MuseAccountRecord, auth: MuseAuthConfig | null): boolean {
+    return (acc.transport ?? "python-worker") === "chrome-cdp"
+      ? Boolean(acc.cdpUrl?.trim())
+      : Boolean(auth?.cookie);
+  }
+
+  private handleChromeForeignActivity(
+    accountId: string,
+    ev: MuseChromeForeignActivityEvent,
+  ): void {
+    this.loggerBus?.warn(
+      "agent",
+      "muse.chrome.foreign_activity",
+      `Detected foreign Chrome activity (${ev.kind}) on Muse account "${accountId}". Revoking active leases.`,
+      { data: { accountId, kind: ev.kind, threadId: ev.threadId ?? null, messageId: ev.messageId ?? null } },
+    );
+    this.revokeLeases({ accountId });
+  }
+
   private ensureTransport(runtime: MuseAccountRuntime): MuseTransport {
     if (runtime.transport) return runtime.transport;
     if (runtime.accountId === "default" && this.defaultTransport) {
@@ -2947,9 +3054,26 @@ export class MuseService {
       return runtime.transport;
     }
     const authFile = this.store.getAuthFilePath(runtime.accountId);
-    const created = this.transportFactory
-      ? this.transportFactory(runtime.accountId, authFile)
-      : new PythonMuseWorkerTransport({ authFile });
+    if (this.transportFactory) {
+      const created = this.transportFactory(runtime.accountId, authFile);
+      runtime.transport = created;
+      return created;
+    }
+    const acc = this.store.getAccount(runtime.accountId);
+    if ((acc?.transport ?? "python-worker") === "chrome-cdp") {
+      if (!acc?.cdpUrl?.trim()) {
+        throw new MuseStoreError("Tài khoản Muse Chrome GUI chưa cấu hình CDP URL.", 400);
+      }
+      const safeCdpUrl = validateMuseCdpUrl(acc.cdpUrl);
+      const created = new ChromeCdpMuseTransport({
+        cdpUrl: safeCdpUrl,
+        accountId: runtime.accountId,
+        onForeignActivity: (ev) => this.handleChromeForeignActivity(runtime.accountId, ev),
+      });
+      runtime.transport = created;
+      return created;
+    }
+    const created = new PythonMuseWorkerTransport({ authFile });
     runtime.transport = created;
     return created;
   }
@@ -3082,7 +3206,12 @@ export class MuseService {
         id: acc.id,
         label: acc.label,
         isDefault: acc.id === defaultId,
-        authConfigured: Boolean(auth?.cookie),
+        transport: acc.transport ?? "python-worker",
+        cdpUrl: acc.cdpUrl ?? null,
+        cleanMessageMode: Boolean(acc.cleanMessageMode ?? (acc.transport === "chrome-cdp")),
+        mcpTokenConfigured: Boolean(auth?.mcpToken),
+        mcpTokenFingerprint: auth?.mcpToken ? fingerprintToken(auth.mcpToken) : null,
+        authConfigured: this.isAccountConfigured(acc, auth),
         proxyConfigured: Boolean(auth?.proxyUrl),
         proxyHost: parseProxyHost(auth?.proxyUrl),
         workerConnected: Boolean(rt?.transport?.isConnected()),
@@ -3193,7 +3322,16 @@ export class MuseService {
       };
     }
     if (!acc) {
-      return { ok: false, accountId: null, quota: null, cached: false, error: "Chưa cấu hình Cookie Muse." };
+      return { ok: false, accountId: null, quota: null, cached: false, error: "Chưa cấu hình tài khoản Muse." };
+    }
+    if ((acc.transport ?? "python-worker") === "chrome-cdp") {
+      return {
+        ok: false,
+        accountId: acc.id,
+        quota: null,
+        cached: false,
+        error: "Chrome GUI transport không tự poll quota.",
+      };
     }
     const auth = this.store.getAuthConfig(acc.id);
     if (!auth?.cookie) {
@@ -3496,9 +3634,14 @@ export class MuseService {
     };
     push(this.token, "[REDACTED_MUSE_MCP_TOKEN]");
     for (const lease of this.activeLeases.values()) {
-      push(lease.rawLeaseToken, "[REDACTED_MUSE_LEASE]");
+      if (!lease.cleanMessageMode) {
+        push(lease.rawLeaseToken, "[REDACTED_MUSE_LEASE]");
+      }
     }
     for (const { auth } of this.store.getAllCachedAuthConfigs()) {
+      if (auth.mcpToken && auth.mcpToken.length >= 12) {
+        push(auth.mcpToken, "[REDACTED_MUSE_MCP_TOKEN]");
+      }
       if (auth.cookie && auth.cookie.length >= 8) {
         push(auth.cookie, "[REDACTED_MUSE_COOKIE]");
         for (const part of auth.cookie.split(";")) {
@@ -3564,7 +3707,11 @@ export class MuseService {
       revoked += 1;
     }
     for (const h of toRemove) {
+      const removed = this.activeLeases.get(h);
       this.activeLeases.delete(h);
+      if (removed && this.activeLeaseByAccount.get(removed.accountId) === removed) {
+        this.activeLeaseByAccount.delete(removed.accountId);
+      }
     }
     if (filter.all === true) {
       this.clearApprovals();
@@ -3713,6 +3860,41 @@ export class MuseService {
       return jsonNoStore(c, { token, tokenFingerprint: fingerprintToken(token) });
     });
 
+    app.post("/api/muse/accounts/:id/token/reveal", (c) => {
+      const id = c.req.param("id")?.trim() ?? "";
+      try {
+        const existing = this.store.resolveAccountForRequest(id);
+        if (!existing) throw new MuseAccountNotFoundError(id);
+        const token = this.store.getOrCreateAccountMcpToken(existing.id);
+        this.bumpSecretVersion();
+        return jsonNoStore(c, {
+          accountId: existing.id,
+          token,
+          tokenFingerprint: fingerprintToken(token),
+        });
+      } catch (err) {
+        return this.routeError(c, err);
+      }
+    });
+
+    app.post("/api/muse/accounts/:id/token/rotate", (c) => {
+      const id = c.req.param("id")?.trim() ?? "";
+      try {
+        const existing = this.store.resolveAccountForRequest(id);
+        if (!existing) throw new MuseAccountNotFoundError(id);
+        const token = this.store.rotateAccountMcpToken(existing.id);
+        this.bumpSecretVersion();
+        this.revokeLeases({ accountId: existing.id });
+        return jsonNoStore(c, {
+          accountId: existing.id,
+          token,
+          tokenFingerprint: fingerprintToken(token),
+        });
+      } catch (err) {
+        return this.routeError(c, err);
+      }
+    });
+
     app.post("/api/muse/accounts", async (c) => {
       const raw = await c.req.json().catch(() => null);
       const parsed = CreateMuseAccountBodySchema.safeParse(raw);
@@ -3720,18 +3902,37 @@ export class MuseService {
         return jsonNoStore(c, { error: "Invalid account payload", details: parsed.error.flatten() }, 400);
       }
       try {
+        const safeValidateCdp = (raw: string): string => {
+          try {
+            return validateMuseCdpUrl(raw);
+          } catch (e) {
+            throw new MuseStoreError(e instanceof Error ? e.message : String(e), 400);
+          }
+        };
+        const transport = parsed.data.transport ?? "python-worker";
+        const cdpUrl =
+          parsed.data.cdpUrl !== undefined && parsed.data.cdpUrl.trim()
+            ? safeValidateCdp(parsed.data.cdpUrl)
+            : transport === "chrome-cdp"
+              ? (() => {
+                  throw new MuseStoreError("CDP URL không được để trống khi dùng Chrome GUI.", 400);
+                })()
+              : null;
         const proxyUrl = parsed.data.proxyUrl !== undefined ? validateProxyUrl(parsed.data.proxyUrl) : "";
         const acc = this.store.createAccount({
           label: parsed.data.label,
-          cookie: parsed.data.cookie,
+          transport,
+          cookie: parsed.data.cookie ?? "",
+          cdpUrl,
+          cleanMessageMode: parsed.data.cleanMessageMode,
           proxyUrl,
           makeDefault: parsed.data.makeDefault,
-          intrusionWatchEnabled: parsed.data.intrusionWatchEnabled,
+          intrusionWatchEnabled: transport === "chrome-cdp" ? false : parsed.data.intrusionWatchEnabled,
         });
         this.onOrderChange?.(parsed.data.makeDefault ? acc.id : undefined);
         this.getOrCreateRuntime(acc.id);
         this.bumpSecretVersion();
-        if (acc.intrusionWatchEnabled) {
+        if (acc.intrusionWatchEnabled && transport !== "chrome-cdp") {
           this.watcher?.syncAccountWatch(acc.id);
         }
         const status = this.buildStatusPayload(c, acc.id);
@@ -3752,29 +3953,55 @@ export class MuseService {
       try {
         const existing = this.store.resolveAccountForRequest(id);
         if (!existing) throw new MuseAccountNotFoundError(id);
+        const nextTransport = parsed.data.transport ?? (existing.transport ?? "python-worker");
+        const cdpUrl =
+          parsed.data.cdpUrl === undefined
+            ? undefined
+            : parsed.data.cdpUrl && parsed.data.cdpUrl.trim()
+              ? (() => {
+                  try {
+                    return validateMuseCdpUrl(parsed.data.cdpUrl);
+                  } catch (e) {
+                    throw new MuseStoreError(e instanceof Error ? e.message : String(e), 400);
+                  }
+                })()
+              : null;
         const proxyUrl =
           parsed.data.proxyUrl !== undefined ? validateProxyUrl(parsed.data.proxyUrl) : undefined;
         const mutatesTransport =
-          parsed.data.cookie !== undefined || parsed.data.proxyUrl !== undefined;
+          parsed.data.cookie !== undefined ||
+          parsed.data.proxyUrl !== undefined ||
+          parsed.data.transport !== undefined ||
+          parsed.data.cdpUrl !== undefined ||
+          parsed.data.cleanMessageMode !== undefined;
 
         const updated = mutatesTransport
           ? await this.runAccountMutation(existing.id, "updating", () =>
               this.store.updateAccount(existing.id, {
                 label: parsed.data.label,
+                transport: parsed.data.transport,
                 cookie: parsed.data.cookie,
+                cdpUrl,
+                cleanMessageMode: parsed.data.cleanMessageMode,
                 proxyUrl,
-                intrusionWatchEnabled: parsed.data.intrusionWatchEnabled,
+                intrusionWatchEnabled:
+                  nextTransport === "chrome-cdp" ? false : parsed.data.intrusionWatchEnabled,
               }),
             )
           : this.store.updateAccount(existing.id, {
               label: parsed.data.label,
-              intrusionWatchEnabled: parsed.data.intrusionWatchEnabled,
+              cleanMessageMode: parsed.data.cleanMessageMode,
+              intrusionWatchEnabled:
+                nextTransport === "chrome-cdp" ? false : parsed.data.intrusionWatchEnabled,
             });
 
-        if (updated.cookieChanged) {
+        if (updated.cookieChanged || updated.transportChanged) {
           this.lifecycleHooks.onInvalidateAccountSessions?.(existing.id);
         }
-        if (updated.watchChanged || (mutatesTransport && updated.account.intrusionWatchEnabled)) {
+        if (
+          updated.watchChanged ||
+          (mutatesTransport && updated.account.intrusionWatchEnabled && nextTransport !== "chrome-cdp")
+        ) {
           this.watcher?.syncAccountWatch(existing.id);
         }
         const status = this.buildStatusPayload(c, existing.id);
@@ -4011,7 +4238,7 @@ export class MuseService {
           const res = await transport.test();
           if (res.ok && op.runtime.generation === op.gen && op.runtime.state === "ready") {
             op.runtime.vmIdPrefix = res.vmIdPrefix ?? null;
-            if (targetAcc.intrusionWatchEnabled) {
+            if (targetAcc.intrusionWatchEnabled && (targetAcc.transport ?? "python-worker") !== "chrome-cdp") {
               this.watcher?.syncAccountWatch(targetAcc.id, 0);
             }
           }
@@ -4134,14 +4361,16 @@ export class MuseService {
 
   isConfigured(requestedAccountId?: string | null): boolean {
     if (requestedAccountId !== undefined && requestedAccountId !== null && requestedAccountId.trim() !== "") {
-      if (!this.store.hasAccount(requestedAccountId)) return false;
-      return Boolean(this.store.getAuthConfig(requestedAccountId)?.cookie);
+      const acc = this.store.getAccount(requestedAccountId);
+      if (!acc) return false;
+      return this.isAccountConfigured(acc, this.store.getAuthConfig(acc.id));
     }
     const defId = this.store.getDefaultAccountId();
     if (defId) {
-      return Boolean(this.store.getAuthConfig(defId)?.cookie);
+      const acc = this.store.getAccount(defId);
+      return Boolean(acc && this.isAccountConfigured(acc, this.store.getAuthConfig(acc.id)));
     }
-    return this.store.listAccounts().some((a) => Boolean(this.store.getAuthConfig(a.id)?.cookie));
+    return this.store.listAccounts().some((a) => this.isAccountConfigured(a, this.store.getAuthConfig(a.id)));
   }
 
   isBusy(requestedAccountId?: string | null): boolean {
@@ -4351,12 +4580,20 @@ export class MuseService {
   ): Promise<{ threadId: string | null; modeInstructionFingerprint?: string }> {
     const targetAcc = this.store.resolveAccountForRequest(input.accountId);
     if (!targetAcc) {
-      throw new Error("Chưa cấu hình tài khoản Muse. Mở Settings → Providers → Muse để thêm cookie.");
+      throw new Error("Chưa cấu hình tài khoản Muse. Mở Settings → Providers → Muse để thêm cookie hoặc Chrome GUI CDP.");
     }
     const auth = this.store.getAuthConfig(targetAcc.id);
-    if (!auth?.cookie) {
-      throw new Error(`Tài khoản Muse "${targetAcc.label}" chưa cấu hình cookie.`);
+    if (!this.isAccountConfigured(targetAcc, auth)) {
+      throw new Error(
+        (targetAcc.transport ?? "python-worker") === "chrome-cdp"
+          ? `Tài khoản Muse Chrome GUI "${targetAcc.label}" chưa cấu hình CDP URL.`
+          : `Tài khoản Muse "${targetAcc.label}" chưa cấu hình cookie.`,
+      );
     }
+    const authNodeId = auth?.nodeId ?? "";
+    const isCleanMode = Boolean(
+      targetAcc.cleanMessageMode ?? (targetAcc.transport === "chrome-cdp"),
+    );
     if (this.watcher?.isQuarantined(targetAcc.id)) {
       throw new Error(
         `Tài khoản Muse "${targetAcc.label}" đang bị khóa cách ly do phát hiện hoạt động lạ. Vào Settings → Muse để kiểm tra và mở khóa.`,
@@ -4442,6 +4679,15 @@ export class MuseService {
       4_000,
       "Todo checklist context",
     );
+    const sanitizedFullSystemPrompt = input.fullSystemPromptContext
+      ? sanitizeExtensionBlock(input.fullSystemPromptContext, 8_000, "System prompt")
+      : sanitizedSystemPrompt;
+    const sanitizedFullWorkspaceSkills = input.fullWorkspaceSkillsContext
+      ? sanitizeExtensionBlock(input.fullWorkspaceSkillsContext, 8_000, "Workspace skills context")
+      : sanitizedWorkspaceSkills;
+    const sanitizedFullMcp = input.fullMcpContext
+      ? sanitizeExtensionBlock(input.fullMcpContext, 12_000, "MCP context")
+      : sanitizedMcpContext;
 
     const scope = resolveNodeScopedPath(input.base, "", true);
     if (!scope.ok || !scope.nodePath || scope.nodePath === ".") {
@@ -4504,12 +4750,58 @@ export class MuseService {
             : [],
         );
 
+        const initialContextBundle: MuseTurnContextBundle = {
+          contextVersion: "",
+          projectName,
+          modeTag: "",
+          permissionMode: input.permissionMode ?? (writableForLease ? "acceptEdits" : "plan"),
+          writable: writableForLease,
+          sandboxExec: Boolean(input.writable && !input.isSubagent && input.sandboxExec),
+          isSubagent: Boolean(input.isSubagent),
+          modeInstruction: "",
+          systemPrompt: sanitizedFullSystemPrompt,
+          workspaceSkills: sanitizedFullWorkspaceSkills,
+          activatedSkills: sanitizedActivatedSkills,
+          mcpContext: sanitizedFullMcp,
+          activatedMcp: sanitizedActivatedMcp,
+          todos: sanitizedTodos,
+          handover: sanitizedHandover,
+          availableTools: [],
+        };
+
+        const prevCleanTurn = isCleanMode ? this.lastCleanTurnByAccount.get(targetAcc.id) : undefined;
+        const switchedProjectRecently = Boolean(
+          prevCleanTurn &&
+            prevCleanTurn.projectId !== input.projectId &&
+            Date.now() - prevCleanTurn.endedAt < 10_000,
+        );
+        const contextHandshakeReason: "project_switch" | "writable_turn" | null = !isCleanMode
+          ? null
+          : switchedProjectRecently
+            ? "project_switch"
+            : writableForLease &&
+                (!prevCleanTurn ||
+                  prevCleanTurn.projectId !== input.projectId ||
+                  prevCleanTurn.sessionId !== input.sessionId ||
+                  !input.externalSessionId)
+              ? "writable_turn"
+              : null;
+
         const lease: MuseLease = {
           accountId: targetAcc.id,
           accountLabel: targetAcc.label,
           sessionId: input.sessionId,
           turnId: input.turnId,
           turnSeq: input.turnSeq,
+          cleanMessageMode: isCleanMode,
+          requiresContextHandshake: contextHandshakeReason !== null,
+          contextHandshakeReason,
+          resolvedThreadId: input.externalSessionId ?? null,
+          lastMcpCallFinishedAt: 0,
+          contextBundle: initialContextBundle,
+          contextReadVersion: null,
+          contextNudged: false,
+          onSessionTitle: input.onSessionTitle,
           extMcpToken: null,
           taskMcpToken: null,
           allowedExternalMcpNames,
@@ -4549,6 +4841,7 @@ export class MuseService {
         try {
           this.assertNotQuarantined(targetAcc.id, targetAcc.label);
           this.activeLeases.set(tokenHash, lease);
+          this.activeLeaseByAccount.set(targetAcc.id, lease);
           this.bumpSecretVersion();
           const storedForTurn = this.getStoredConfig();
           const lazyBuiltins: McpServerRuntimeConfig[] = [];
@@ -4695,10 +4988,41 @@ export class MuseService {
           }
           const extraToolsNote =
             extraHints.length > 0
-              ? `\nCác tool mở rộng đang bật trên connector k-studio (luôn kèm leaseToken): ${extraHints.join("; ")}.`
+              ? `\nCác tool mở rộng đang bật trên connector k-studio${isCleanMode ? "" : " (luôn kèm leaseToken)"}: ${extraHints.join("; ")}.`
               : "";
-          const fullModeInstruction = modeInstruction + extraToolsNote;
+          const rawFullModeInstruction = modeInstruction + extraToolsNote;
+          const fullModeInstruction = isCleanMode
+            ? rawFullModeInstruction
+                .replace(/ kèm đúng leaseToken trên/g, "")
+                .replace(/ kèm leaseToken/g, "")
+                .replace(/ \(luôn kèm leaseToken\)/g, "")
+            : rawFullModeInstruction;
           const modeInstructionFingerprint = sha256Hex(fullModeInstruction);
+          const availableToolsForTurn = this.getExposedToolNames(storedForTurn);
+          const contextVersionPayload = JSON.stringify({
+            projectName,
+            modeTag,
+            permissionMode: lease.contextBundle.permissionMode,
+            writable: lease.writable,
+            sandboxExec: lease.sandboxExec,
+            isSubagent: lease.isSubagent,
+            modeInstruction: fullModeInstruction,
+            systemPrompt: sanitizedFullSystemPrompt,
+            workspaceSkills: sanitizedFullWorkspaceSkills,
+            activatedSkills: sanitizedActivatedSkills,
+            mcpContext: sanitizedFullMcp,
+            activatedMcp: sanitizedActivatedMcp,
+            todos: sanitizedTodos,
+            handover: sanitizedHandover,
+            availableTools: availableToolsForTurn,
+          });
+          lease.contextBundle = {
+            ...lease.contextBundle,
+            contextVersion: sha256Hex(contextVersionPayload),
+            modeTag,
+            modeInstruction: fullModeInstruction,
+            availableTools: availableToolsForTurn,
+          };
           const includeModeInstruction =
             !input.externalSessionId ||
             input.previousModeInstructionFingerprint !== modeInstructionFingerprint;
@@ -4711,7 +5035,7 @@ export class MuseService {
               sanitizedActivatedSkills ||
               sanitizedActivatedMcp,
           );
-          const wantsInlineTitle = Boolean(input.requestSessionTitle && !input.isSubagent);
+          const wantsInlineTitle = Boolean(!isCleanMode && input.requestSessionTitle && !input.isSubagent);
           const titleInstruction = wantsInlineTitle
             ? "Ở lượt đầu tiên này, TRƯỚC mọi nội dung trả lời (ngay dòng đầu tiên của tin nhắn đầu tiên), hãy xuất đúng 1 dòng thô (KHÔNG bọc backtick hay markdown): [[STUDIO_TITLE: <tiêu đề ngắn 2–6 từ, tối đa 50 ký tự, cùng ngôn ngữ với người dùng, mô tả đúng chủ đề hội thoại>]] rồi xuống dòng và trả lời bình thường (K Studio sẽ tự ẩn dòng này khỏi người dùng)."
             : "";
@@ -4724,21 +5048,23 @@ export class MuseService {
               // ignore title callback failure
             }
           };
-          const musePrompt = [
-            `[K Studio · project: ${projectName} · connector: k-studio · leaseToken: ${leaseToken}${modeTag}]`,
-            ...(includeModeInstruction ? [fullModeInstruction] : []),
-            ...(titleInstruction ? [titleInstruction] : []),
-            "",
-            ...(sanitizedSystemPrompt ? [sanitizedSystemPrompt, ""] : []),
-            ...(sanitizedWorkspaceSkills ? [sanitizedWorkspaceSkills, ""] : []),
-            ...(sanitizedMcpContext ? [sanitizedMcpContext, ""] : []),
-            ...(sanitizedTodos ? [sanitizedTodos, ""] : []),
-            ...(sanitizedHandover ? [sanitizedHandover, ""] : []),
-            ...(sanitizedActivatedSkills ? [sanitizedActivatedSkills, ""] : []),
-            ...(sanitizedActivatedMcp ? [sanitizedActivatedMcp, ""] : []),
-            ...(hasPreambleContext ? ["[NEW USER MESSAGE]"] : []),
-            promptText,
-          ].join("\n");
+          const musePrompt = isCleanMode
+            ? promptText
+            : [
+                `[K Studio · project: ${projectName} · connector: k-studio · leaseToken: ${leaseToken}${modeTag}]`,
+                ...(includeModeInstruction ? [fullModeInstruction] : []),
+                ...(titleInstruction ? [titleInstruction] : []),
+                "",
+                ...(sanitizedSystemPrompt ? [sanitizedSystemPrompt, ""] : []),
+                ...(sanitizedWorkspaceSkills ? [sanitizedWorkspaceSkills, ""] : []),
+                ...(sanitizedMcpContext ? [sanitizedMcpContext, ""] : []),
+                ...(sanitizedTodos ? [sanitizedTodos, ""] : []),
+                ...(sanitizedHandover ? [sanitizedHandover, ""] : []),
+                ...(sanitizedActivatedSkills ? [sanitizedActivatedSkills, ""] : []),
+                ...(sanitizedActivatedMcp ? [sanitizedActivatedMcp, ""] : []),
+                ...(hasPreambleContext ? ["[NEW USER MESSAGE]"] : []),
+                promptText,
+              ].join("\n");
 
           const turnIntent = this.watcher
             ? this.watcher.recordTurnIntent({
@@ -4746,7 +5072,7 @@ export class MuseService {
                 threadId: input.externalSessionId ?? null,
                 turnId: input.turnId,
                 promptText: musePrompt,
-                deviceId: auth.nodeId,
+                deviceId: authNodeId,
               })
             : null;
           releasePendingThreadStart =
@@ -4765,8 +5091,13 @@ export class MuseService {
               signal: leaseSignal,
             },
             {
+              getMcpActivity: () => ({
+                inFlight: lease.inFlightMcpCalls,
+                lastFinishedAt: lease.lastMcpCallFinishedAt,
+              }),
               onThread: (tid, vmId) => {
                 resolvedThreadId = tid;
+                lease.resolvedThreadId = tid;
                 this.watcher?.onTurnThreadKnown({
                   accountId: targetAcc.id,
                   vmId,
@@ -4796,7 +5127,7 @@ export class MuseService {
                     messageId: ack.messageId,
                     turnId: input.turnId,
                     promptSha256: turnIntent.promptSha256,
-                    deviceId: auth.nodeId,
+                    deviceId: authNodeId,
                   });
                 }
               },
@@ -4862,6 +5193,7 @@ export class MuseService {
 
           if (res.threadId) {
             resolvedThreadId = res.threadId;
+            lease.resolvedThreadId = res.threadId;
             this.watcher?.onTurnThreadKnown({
               accountId: targetAcc.id,
               threadId: res.threadId,
@@ -4904,8 +5236,23 @@ export class MuseService {
             input.emit({ sessionId: input.sessionId, turnId: input.turnId, type: "turn_widget", widget });
           }
 
+          // Stop admitting NEW clean-mode MCP requests before waiting for in-flight calls to drain (H1)
+          if (this.activeLeaseByAccount.get(targetAcc.id) === lease) {
+            this.activeLeaseByAccount.delete(targetAcc.id);
+          }
           // Wait briefly if any MCP call or approval is still finishing (H9)
           await this.waitForDrain(lease);
+          if (lease.cleanMessageMode) {
+            this.lastCleanTurnByAccount.set(lease.accountId, {
+              sessionId: lease.sessionId,
+              projectId: lease.projectId,
+              threadId: resolvedThreadId,
+              endedAt: Date.now(),
+            });
+          }
+          if (lease.contextReadVersion && resolvedThreadId) {
+            this.recordThreadContextRead(lease.accountId, resolvedThreadId, lease.contextReadVersion);
+          }
           return { threadId: resolvedThreadId, modeInstructionFingerprint };
         } finally {
           releasePendingThreadStart?.();
@@ -4924,6 +5271,9 @@ export class MuseService {
             this.taskMcpServer?.revokeTurnToken(lease.taskMcpToken);
             lease.taskMcpToken = null;
           }
+          if (this.activeLeaseByAccount.get(targetAcc.id) === lease) {
+            this.activeLeaseByAccount.delete(targetAcc.id);
+          }
           if (this.activeLeases.delete(tokenHash)) {
             this.bumpSecretVersion();
           }
@@ -4933,6 +5283,17 @@ export class MuseService {
       }
     } finally {
       op.release();
+    }
+  }
+
+  private recordThreadContextRead(accountId: string, threadId: string, version: string): void {
+    if (!threadId) return;
+    const key = `${accountId}:${threadId}`;
+    this.lastReadContextByThread.delete(key);
+    this.lastReadContextByThread.set(key, version);
+    if (this.lastReadContextByThread.size > 200) {
+      const oldest = this.lastReadContextByThread.keys().next().value;
+      if (oldest) this.lastReadContextByThread.delete(oldest);
     }
   }
 
@@ -4949,9 +5310,18 @@ export class MuseService {
 
     const authHeader = c.req.header("authorization") ?? "";
     const providedToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
-    if (!safeTokenEquals(providedToken, this.token)) {
+    const authSecretVer = this.secretVersion;
+    const boundAccountId = providedToken
+      ? this.store.findAccountIdByMcpToken(providedToken, safeTokenEquals)
+      : null;
+    const isGlobalToken = !boundAccountId && safeTokenEquals(providedToken, this.token);
+    if (!boundAccountId && !isGlobalToken) {
       return c.json({ error: "Unauthorized" }, 401);
     }
+    const boundAccount = boundAccountId ? this.store.getAccount(boundAccountId) : null;
+    const boundCleanMode = Boolean(
+      boundAccount && (boundAccount.cleanMessageMode ?? boundAccount.transport === "chrome-cdp"),
+    );
 
     const method = c.req.method.toUpperCase();
     if (method === "GET") return c.text("Method Not Allowed", 405);
@@ -5005,7 +5375,7 @@ export class MuseService {
         jsonRpcResult(id, {
           protocolVersion: protoVer,
           capabilities: { tools: { listChanged: false } },
-          serverInfo: { name: "k_studio_muse", version: "1.2.0" },
+          serverInfo: { name: "k_studio_muse", version: "1.3.0" },
         }),
         200,
         { "mcp-session-id": randomUUID() },
@@ -5014,40 +5384,88 @@ export class MuseService {
     if (rpcMethod === "tools/list") {
       // Expose a stable superset so Muse connector caching and concurrent multi-account leases
       // never drop tools; enforce per-lease write/sandbox/subagent rights inside tools/call.
-      const tools = this.getExposedToolDefinitions(this.getStoredConfig());
+      const baseTools = this.getExposedToolDefinitions(this.getStoredConfig());
+      const tools = boundCleanMode
+        ? baseTools.map((d) => this.stripLeaseTokenFromSchema(d))
+        : baseTools;
       return c.json(jsonRpcResult(id, { tools }));
     }
     if (rpcMethod === "tools/call") {
-      if (this.activeLeases.size === 0) {
-        this.loggerBus?.warn("http", "muse.mcp.denied_idle", "Rejected Muse MCP tools/call with no active lease.");
-        return c.json(
-          jsonRpcResult(id, mcpToolErr("No active K Studio Muse turn/lease. Start a turn with Muse in K Studio.")),
-        );
+      // M6: Re-verify Bearer token if secretVersion changed while reading request body
+      if (this.secretVersion !== authSecretVer) {
+        const reBoundId = providedToken
+          ? this.store.findAccountIdByMcpToken(providedToken, safeTokenEquals)
+          : null;
+        const reGlobal = !reBoundId && safeTokenEquals(providedToken, this.token);
+        if (reBoundId !== boundAccountId || (!reBoundId && !reGlobal)) {
+          return c.json({ error: "Unauthorized" }, 401);
+        }
       }
 
       const rawArgsObj =
         body.params?.arguments && typeof body.params.arguments === "object" && !Array.isArray(body.params.arguments)
           ? (body.params.arguments as Record<string, unknown>)
           : {};
-      const providedLeaseToken = typeof rawArgsObj.leaseToken === "string" ? rawArgsObj.leaseToken.trim() : "";
-      const lease = providedLeaseToken
-        ? this.activeLeases.get(sha256Hex(providedLeaseToken)) ?? null
-        : null;
-      if (!lease || Date.now() > lease.expiresAt || lease.signal.aborted) {
-        const hasLiveLease = [...this.activeLeases.values()].some(
-          (l) => Date.now() <= l.expiresAt && !l.signal.aborted,
-        );
-        if (!hasLiveLease && !lease) {
+
+      let lease: MuseLease | null = null;
+      if (boundAccountId && boundCleanMode) {
+        if (this.watcher?.isQuarantined(boundAccountId)) {
+          this.revokeLeases({ accountId: boundAccountId });
+          return c.json(
+            jsonRpcResult(
+              id,
+              mcpToolErr("Tài khoản Muse đang bị khóa cách ly do phát hiện hoạt động lạ."),
+            ),
+          );
+        }
+        const candidate = this.activeLeaseByAccount.get(boundAccountId) ?? null;
+        // M5: require candidate lease itself was created in cleanMessageMode
+        if (
+          !candidate ||
+          !candidate.cleanMessageMode ||
+          Date.now() > candidate.expiresAt ||
+          candidate.signal.aborted
+        ) {
+          this.loggerBus?.warn("http", "muse.mcp.denied_idle", "Rejected clean-mode Muse MCP tools/call with no active turn for account.");
+          return c.json(
+            jsonRpcResult(id, mcpToolErr("No active K Studio Muse turn/lease. Start a turn with Muse in K Studio.")),
+          );
+        }
+        lease = candidate;
+      } else {
+        if (this.activeLeases.size === 0) {
           this.loggerBus?.warn("http", "muse.mcp.denied_idle", "Rejected Muse MCP tools/call with no active lease.");
           return c.json(
             jsonRpcResult(id, mcpToolErr("No active K Studio Muse turn/lease. Start a turn with Muse in K Studio.")),
           );
         }
-        this.loggerBus?.warn("http", "muse.mcp.denied_lease_token", "Rejected Muse MCP tools/call with invalid leaseToken.");
-        return c.json(
-          jsonRpcResult(id, mcpToolErr("Invalid or expired leaseToken for this Muse turn.")),
-        );
+        const providedLeaseToken = typeof rawArgsObj.leaseToken === "string" ? rawArgsObj.leaseToken.trim() : "";
+        lease = providedLeaseToken
+          ? this.activeLeases.get(sha256Hex(providedLeaseToken)) ?? null
+          : null;
+        if (!lease || Date.now() > lease.expiresAt || lease.signal.aborted) {
+          const hasLiveLease = [...this.activeLeases.values()].some(
+            (l) => Date.now() <= l.expiresAt && !l.signal.aborted,
+          );
+          if (!hasLiveLease && !lease) {
+            this.loggerBus?.warn("http", "muse.mcp.denied_idle", "Rejected Muse MCP tools/call with no active lease.");
+            return c.json(
+              jsonRpcResult(id, mcpToolErr("No active K Studio Muse turn/lease. Start a turn with Muse in K Studio.")),
+            );
+          }
+          this.loggerBus?.warn("http", "muse.mcp.denied_lease_token", "Rejected Muse MCP tools/call with invalid leaseToken.");
+          return c.json(
+            jsonRpcResult(id, mcpToolErr("Invalid or expired leaseToken for this Muse turn.")),
+          );
+        }
+        if (boundAccountId && lease.accountId !== boundAccountId) {
+          this.loggerBus?.warn("http", "muse.mcp.denied_cross_account", "Rejected cross-account Muse MCP tools/call.");
+          return c.json(
+            jsonRpcResult(id, mcpToolErr("MCP token does not match the active Muse account for this lease.")),
+          );
+        }
       }
+
       if (this.watcher?.isQuarantined(lease.accountId)) {
         this.revokeLeases({ accountId: lease.accountId });
         return c.json(
@@ -5063,6 +5481,36 @@ export class MuseService {
       const toolCallId = randomUUID();
       const inputForTrace = redactObjectDeep(cleanArgs, this.redactContext) as Record<string, unknown>;
 
+      // H1: Enforce studio_get_context handshake in cleanMessageMode for writable/project-switch turns
+      const HANDSHAKE_PROTECTED_TOOLS = new Set([
+        "node_edit",
+        "node_edit_batch",
+        "node_write",
+        "node_mkdir",
+        "node_delete",
+        "node_sandbox_exec",
+        "spawn_subagent",
+        "send_to_subagent",
+        "mcp_call_tool",
+      ]);
+      if (
+        lease.cleanMessageMode &&
+        lease.requiresContextHandshake &&
+        toolName !== "studio_get_context" &&
+        toolName !== "studio_set_title" &&
+        lease.contextReadVersion !== lease.contextBundle.contextVersion &&
+        (lease.contextHandshakeReason === "project_switch" || HANDSHAKE_PROTECTED_TOOLS.has(toolName))
+      ) {
+        return c.json(
+          jsonRpcResult(
+            id,
+            mcpToolErr(
+              "Clean mode requires calling studio_get_context first for the active turn/project before executing this tool.",
+            ),
+          ),
+        );
+      }
+
       let result: ReturnType<typeof mcpToolOk> | ReturnType<typeof mcpToolErr> = mcpToolErr("Unexpected error");
       try {
         // M10: increment inside try/finally so even emit() throwing cleans up
@@ -5076,10 +5524,35 @@ export class MuseService {
           input: inputForTrace,
         });
         result = await this.executeTool(lease, toolName, cleanArgs, c.req.raw?.signal);
+        if (
+          lease.cleanMessageMode &&
+          toolName !== "studio_get_context" &&
+          toolName !== "studio_set_title" &&
+          !lease.contextNudged
+        ) {
+          const curVer = lease.contextBundle.contextVersion;
+          const prevRead = lease.resolvedThreadId
+            ? this.lastReadContextByThread.get(`${lease.accountId}:${lease.resolvedThreadId}`)
+            : undefined;
+          if (lease.contextReadVersion !== curVer && prevRead !== curVer) {
+            lease.contextNudged = true;
+            result = {
+              ...result,
+              content: [
+                {
+                  type: "text",
+                  text: "[K Studio Notice: Active workspace context/mode/rules changed — call studio_get_context to load current rules, mode, skills, and todos.]",
+                },
+                ...result.content,
+              ],
+            } as ReturnType<typeof mcpToolOk>;
+          }
+        }
       } catch (err) {
         result = mcpToolErr(this.sanitizeMsg(err instanceof Error ? err.message : String(err)));
       } finally {
         lease.inFlightMcpCalls = Math.max(0, lease.inFlightMcpCalls - 1);
+        lease.lastMcpCallFinishedAt = Date.now();
         const firstTextItem = result.content.find(
           (item): item is { type: "text"; text: string } =>
             Boolean(item) && typeof item === "object" && (item as { type?: unknown }).type === "text" && typeof (item as { text?: unknown }).text === "string",
@@ -5148,9 +5621,13 @@ export class MuseService {
     if (Array.isArray(schema.required)) {
       schema.required = schema.required.filter((k) => k !== "leaseToken");
     }
+    const cleanedDescription = def.description
+      .replace(/\s*Requires leaseToken\.?/gi, "")
+      .replace(/\s*\(luôn kèm leaseToken\)/gi, "")
+      .trim();
     return {
       name: def.name,
-      description: def.description,
+      description: cleanedDescription,
       inputSchema: schema,
     };
   }
@@ -6759,6 +7236,136 @@ export class MuseService {
         } catch (err) {
           return errOut(err instanceof Error ? err.message : String(err));
         }
+      }
+
+      case "studio_get_context": {
+        const bundle = lease.contextBundle;
+        const ifNoneMatch =
+          typeof rawArgs.ifNoneMatch === "string" ? rawArgs.ifNoneMatch.trim() : "";
+        const rawInclude = Array.isArray(rawArgs.include)
+          ? rawArgs.include
+              .filter((s): s is string => typeof s === "string")
+              .map((s) => s.trim().toLowerCase())
+              .filter(Boolean)
+          : [];
+        const includeAll = rawInclude.length === 0 || rawInclude.includes("all");
+        const wants = (k: string) => includeAll || rawInclude.includes(k);
+        const coversFullContext =
+          includeAll ||
+          (wants("mode") && wants("system_prompt") && (wants("rules") || wants("skills")));
+
+        const recordFullRead = () => {
+          if (!coversFullContext) return;
+          lease.contextReadVersion = bundle.contextVersion;
+          if (lease.resolvedThreadId) {
+            this.recordThreadContextRead(
+              lease.accountId,
+              lease.resolvedThreadId,
+              bundle.contextVersion,
+            );
+          }
+        };
+
+        if (includeAll && ifNoneMatch && ifNoneMatch === bundle.contextVersion) {
+          recordFullRead();
+          return mcpToolOk({
+            changed: false,
+            contextVersion: bundle.contextVersion,
+          });
+        }
+
+        const projected: Record<string, unknown> = {
+          project: { name: bundle.projectName },
+        };
+        if (wants("mode")) {
+          projected.mode = {
+            permissionMode: bundle.permissionMode,
+            modeTag: bundle.modeTag,
+            writable: bundle.writable,
+            sandboxExec: bundle.sandboxExec,
+            isSubagent: bundle.isSubagent,
+            instructions: bundle.modeInstruction,
+            availableTools: bundle.availableTools,
+          };
+        }
+        if (wants("system_prompt") && bundle.systemPrompt) {
+          projected.systemPrompt = bundle.systemPrompt;
+        }
+        if ((wants("rules") || wants("skills")) && (bundle.workspaceSkills || bundle.activatedSkills)) {
+          projected.workspaceSkills = bundle.workspaceSkills || undefined;
+          projected.activatedSkills = bundle.activatedSkills || undefined;
+        }
+        if (wants("mcp") && (bundle.mcpContext || bundle.activatedMcp)) {
+          projected.mcpContext = bundle.mcpContext || undefined;
+          projected.activatedMcp = bundle.activatedMcp || undefined;
+        }
+        if (wants("todos") && bundle.todos) {
+          projected.todos = bundle.todos;
+        }
+        if (wants("handover") && bundle.handover) {
+          projected.handover = bundle.handover;
+        }
+
+        const redactedProjected = redactObjectDeep(
+          projected,
+          this.redactContext,
+        ) as Record<string, unknown>;
+        const effectiveVersion = includeAll
+          ? bundle.contextVersion
+          : sha256Hex(
+              JSON.stringify({
+                include: [...new Set(rawInclude)].sort(),
+                projected: redactedProjected,
+              }),
+            );
+
+        if (!includeAll && ifNoneMatch && ifNoneMatch === effectiveVersion) {
+          recordFullRead();
+          return mcpToolOk({
+            changed: false,
+            contextVersion: effectiveVersion,
+          });
+        }
+
+        const responsePayload: Record<string, unknown> = {
+          changed: true,
+          contextVersion: effectiveVersion,
+          ...redactedProjected,
+        };
+        recordFullRead();
+        return mcpToolOk(responsePayload);
+      }
+
+      case "studio_set_title": {
+        if (lease.isSubagent) {
+          return errOut("studio_set_title is unavailable in subagent sessions.");
+        }
+        if (!lease.onSessionTitle) {
+          return errOut("Session title updates are unavailable for this turn.");
+        }
+        const rawTitle = typeof rawArgs.title === "string" ? rawArgs.title : "";
+        const cleanedTitle = redactMuseText(rawTitle, this.redactContext)
+          .text.replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]+/g, " ")
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 80);
+        const sanitized = sanitizeSessionTitle(cleanedTitle);
+        if (!sanitized) {
+          return errOut("Invalid title (must be 1-80 non-empty characters).");
+        }
+        const exactSecrets = this.redactContext?.getExactSecrets() ?? [];
+        for (const entry of exactSecrets) {
+          if (entry.value && entry.value.length >= 6 && sanitized.includes(entry.value)) {
+            return errOut("Title blocked by Muse secret guard.");
+          }
+        }
+        let applied: boolean | void;
+        try {
+          applied = lease.onSessionTitle(sanitized);
+        } catch {
+          return errOut("Failed to apply session title.");
+        }
+        return mcpToolOk({ ok: true, applied: applied !== false, title: sanitized });
       }
 
       case "skill_list":

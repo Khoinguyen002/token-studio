@@ -120,10 +120,18 @@ export const MuseAuditUnlockBodySchema = z
   .strict();
 export type MuseAuditUnlockBody = z.infer<typeof MuseAuditUnlockBodySchema>;
 
+export const MuseTransportTypeSchema = z.enum(["python-worker", "chrome-cdp"]);
+export type MuseTransportType = z.infer<typeof MuseTransportTypeSchema>;
+
 export const MuseAccountSummarySchema = z.object({
   id: z.string(),
   label: z.string(),
   isDefault: z.boolean(),
+  transport: MuseTransportTypeSchema,
+  cdpUrl: z.string().nullable(),
+  cleanMessageMode: z.boolean(),
+  mcpTokenConfigured: z.boolean(),
+  mcpTokenFingerprint: z.string().nullable(),
   authConfigured: z.boolean(),
   proxyConfigured: z.boolean(),
   proxyHost: z.string().nullable(),
@@ -190,18 +198,42 @@ export type MuseQuotaResult = z.infer<typeof MuseQuotaResultSchema>;
 export const CreateMuseAccountBodySchema = z
   .object({
     label: z.string().trim().min(1).max(80).refine(noCrLf, NO_CRLF_MSG).optional(),
-    cookie: z.string().trim().min(1).max(32_768).refine(noCrLf, NO_CRLF_MSG),
+    transport: MuseTransportTypeSchema.optional(),
+    cookie: z.string().trim().max(32_768).refine(noCrLf, NO_CRLF_MSG).optional(),
+    cdpUrl: z.string().trim().max(256).refine(noCrLf, NO_CRLF_MSG).optional(),
+    cleanMessageMode: z.boolean().optional(),
     proxyUrl: z.string().trim().max(2_048).refine(noCrLf, NO_CRLF_MSG).optional(),
     makeDefault: z.boolean().optional(),
     intrusionWatchEnabled: z.boolean().optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((val, ctx) => {
+    const transport = val.transport ?? "python-worker";
+    if (transport === "chrome-cdp") {
+      if (!val.cdpUrl || !val.cdpUrl.trim()) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["cdpUrl"],
+          message: "CDP URL is required for chrome-cdp transport.",
+        });
+      }
+    } else if (!val.cookie || !val.cookie.trim()) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["cookie"],
+        message: "Cookie is required for python-worker transport.",
+      });
+    }
+  });
 export type CreateMuseAccountBody = z.infer<typeof CreateMuseAccountBodySchema>;
 
 export const UpdateMuseAccountBodySchema = z
   .object({
     label: z.string().trim().max(80).refine(noCrLf, NO_CRLF_MSG).nullable().optional(),
+    transport: MuseTransportTypeSchema.optional(),
     cookie: z.string().trim().min(1).max(32_768).refine(noCrLf, NO_CRLF_MSG).optional(),
+    cdpUrl: z.string().trim().max(256).refine(noCrLf, NO_CRLF_MSG).nullable().optional(),
+    cleanMessageMode: z.boolean().optional(),
     proxyUrl: z.string().trim().max(2_048).refine(noCrLf, NO_CRLF_MSG).optional(),
     intrusionWatchEnabled: z.boolean().optional(),
   })

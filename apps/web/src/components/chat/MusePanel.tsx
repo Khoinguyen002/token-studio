@@ -463,6 +463,9 @@ export function MuseSettingsCard({
 
   const [formMode, setFormMode] = useState<FormMode>({ kind: "closed" });
   const [labelInput, setLabelInput] = useState("");
+  const [transportInput, setTransportInput] = useState<"python-worker" | "chrome-cdp">("python-worker");
+  const [cdpUrlInput, setCdpUrlInput] = useState("http://127.0.0.1:9225");
+  const [cleanMessageInput, setCleanMessageInput] = useState(true);
   const [cookieInput, setCookieInput] = useState("");
   const [proxyInput, setProxyInput] = useState("");
   const [proxyDirty, setProxyDirty] = useState(false);
@@ -472,7 +475,7 @@ export function MuseSettingsCard({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const formId = useId();
   const [confirmation, setConfirmation] = useState<
-    "rotate" | "revoke-all" | { turnId: string } | null
+    "rotate" | "revoke-all" | { turnId: string } | { rotateAccountId: string; label: string } | null
   >(null);
   const confirmRotate = confirmation === "rotate";
   const confirmTrigger = useRef<HTMLButtonElement | null>(null);
@@ -503,7 +506,7 @@ export function MuseSettingsCard({
       <Button autoFocus variant="secondary" size="sm" onClick={cancelConfirmation}>Huỷ</Button>
     </div>
   );
-  const [copiedKey, setCopiedKey] = useState<"url" | "token" | "prompt" | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [testResultsById, setTestResultsById] = useState<
     Record<string, { ok: boolean; text: string }>
   >({});
@@ -530,6 +533,10 @@ export function MuseSettingsCard({
   const resetForm = (next: FormMode, existing?: MuseAccountSummary) => {
     setFormMode(next);
     setLabelInput(existing?.label ?? "");
+    const nextTransport = existing?.transport ?? "python-worker";
+    setTransportInput(nextTransport);
+    setCdpUrlInput(existing?.cdpUrl ?? "http://127.0.0.1:9225");
+    setCleanMessageInput(existing?.cleanMessageMode ?? nextTransport === "chrome-cdp");
     setCookieInput("");
     setProxyInput("");
     setProxyDirty(false);
@@ -597,7 +604,9 @@ export function MuseSettingsCard({
 
   const loadAllQuotas = async (force = false) => {
     const gen = accountsGenRef.current;
-    const configured = (status?.accounts ?? []).filter((a) => a.authConfigured);
+    const configured = (status?.accounts ?? []).filter(
+      (a) => a.authConfigured && a.transport !== "chrome-cdp",
+    );
     if (configured.length === 0) return;
     setQuotaLoadingById((prev) => {
       const next = { ...prev };
@@ -658,10 +667,12 @@ export function MuseSettingsCard({
     try {
       const next = await api.museStatus();
       applyStatusSnapshot(next, false);
-      if (fetchQuotas && next.accounts.some((a) => a.authConfigured)) {
+      if (fetchQuotas && next.accounts.some((a) => a.authConfigured && a.transport !== "chrome-cdp")) {
         const gen = accountsGenRef.current;
         const seqSnapshot: Record<string, number> = {};
-        const configured = next.accounts.filter((a) => a.authConfigured);
+        const configured = next.accounts.filter(
+          (a) => a.authConfigured && a.transport !== "chrome-cdp",
+        );
         setQuotaLoadingById((prev) => {
           const map = { ...prev };
           for (const a of configured) map[a.id] = true;
@@ -726,20 +737,47 @@ export function MuseSettingsCard({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active]);
 
-  const copyText = async (key: "url" | "token" | "prompt", value: string, label: string) => {
+  const copyText = async (key: string, value: string, label: string): Promise<boolean> => {
     try {
       await navigator.clipboard.writeText(value);
       setCopiedKey(key);
       onNotify(`Đã copy ${label}.`, "success");
       setTimeout(() => setCopiedKey((cur) => (cur === key ? null : cur)), 1800);
+      return true;
     } catch {
       onNotify(`Không thể copy ${label}.`, "error");
+      return false;
     }
   };
 
   const handleSubmitForm = async () => {
     if (formMode.kind === "closed") return;
     if (formMode.kind === "add") {
+      if (transportInput === "chrome-cdp") {
+        const cdpUrl = cdpUrlInput.trim();
+        if (!cdpUrl) {
+          onNotify("Cần nhập CDP URL (ví dụ http://127.0.0.1:9225) khi dùng Chrome GUI.", "error");
+          return;
+        }
+        setBusyKey("form-save");
+        try {
+          const res = await api.museCreateAccount({
+            ...(labelInput.trim() ? { label: labelInput.trim() } : {}),
+            transport: "chrome-cdp",
+            cdpUrl,
+            cleanMessageMode: cleanMessageInput,
+            ...(makeDefaultInput ? { makeDefault: true } : {}),
+          });
+          applyStatusSnapshot(res.status, true);
+          resetForm({ kind: "closed" });
+          onNotify(`Đã thêm tài khoản Muse Chrome GUI "${res.account?.label ?? ""}".`, "success");
+        } catch (err) {
+          onNotify(err instanceof Error ? err.message : "Không thêm được tài khoản Muse.", "error");
+        } finally {
+          setBusyKey(null);
+        }
+        return;
+      }
       const cookie = cookieInput.trim();
       if (!cookie) {
         onNotify("Cần nhập Cookie (hatch_sess hoặc chuỗi cookie) khi thêm tài khoản.", "error");
@@ -749,7 +787,9 @@ export function MuseSettingsCard({
       try {
         const res = await api.museCreateAccount({
           ...(labelInput.trim() ? { label: labelInput.trim() } : {}),
+          transport: "python-worker",
           cookie,
+          cleanMessageMode: false,
           ...(proxyInput.trim() ? { proxyUrl: proxyInput.trim() } : {}),
           ...(makeDefaultInput ? { makeDefault: true } : {}),
         });
@@ -768,16 +808,51 @@ export function MuseSettingsCard({
     }
 
     const targetId = formMode.accountId;
-    const body: { label?: string | null; cookie?: string; proxyUrl?: string } = {};
+    const body: {
+      label?: string | null;
+      transport?: "python-worker" | "chrome-cdp";
+      cdpUrl?: string | null;
+      cleanMessageMode?: boolean;
+      cookie?: string;
+      proxyUrl?: string;
+    } = {};
     const existing = status?.accounts.find((a) => a.id === targetId);
     const nextLabel = labelInput.trim();
     if (existing && nextLabel && nextLabel !== existing.label) {
       body.label = nextLabel;
     }
-    if (cookieInput.trim()) body.cookie = cookieInput.trim();
-    if (proxyDirty) body.proxyUrl = proxyInput.trim();
+    const existingTransport = existing?.transport ?? "python-worker";
+    if (transportInput !== existingTransport) {
+      body.transport = transportInput;
+    }
+    const nextCdpUrl = cdpUrlInput.trim();
+    if (transportInput === "chrome-cdp") {
+      if (!nextCdpUrl) {
+        onNotify("Cần nhập CDP URL khi chọn Chrome GUI.", "error");
+        return;
+      }
+      if (nextCdpUrl !== (existing?.cdpUrl ?? "")) {
+        body.cdpUrl = nextCdpUrl;
+      }
+      if (cleanMessageInput !== Boolean(existing?.cleanMessageMode)) {
+        body.cleanMessageMode = cleanMessageInput;
+      }
+    } else {
+      if (existing?.cleanMessageMode && transportInput !== existingTransport) {
+        body.cleanMessageMode = false;
+      }
+      if (cookieInput.trim()) body.cookie = cookieInput.trim();
+      if (proxyDirty) body.proxyUrl = proxyInput.trim();
+    }
 
-    if (body.label === undefined && !body.cookie && !proxyDirty) {
+    if (
+      body.label === undefined &&
+      body.transport === undefined &&
+      body.cdpUrl === undefined &&
+      body.cleanMessageMode === undefined &&
+      !body.cookie &&
+      !(transportInput !== "chrome-cdp" && proxyDirty)
+    ) {
       onNotify("Chưa có thay đổi nào để lưu.", "info");
       return;
     }
@@ -787,7 +862,7 @@ export function MuseSettingsCard({
       const res = await api.museUpdateAccount(targetId, body);
       applyStatusSnapshot(res.status, true);
       resetForm({ kind: "closed" });
-      if (body.cookie) {
+      if (body.cookie && (res.account?.transport ?? "python-worker") !== "chrome-cdp") {
         setQuotaById((prev) => ({ ...prev, [targetId]: null }));
         setQuotaErrorById((prev) => ({ ...prev, [targetId]: null }));
         onNotify(
@@ -900,6 +975,38 @@ export function MuseSettingsCard({
       onNotify("Đã xoay Bearer token mới và thu hồi các lease cũ.", "success");
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "Không xoay được token.", "error");
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleCopyAccountToken = async (accountId: string, label: string) => {
+    setBusyKey(`acc-token:${accountId}`);
+    try {
+      const res = await api.museRevealAccountToken(accountId);
+      await copyText(`acc-token:${accountId}`, res.token, `MCP Token riêng (${label})`);
+      await loadStatus(false);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Không lấy được MCP token riêng.", "error");
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleRotateAccountToken = async (accountId: string, label: string) => {
+    setBusyKey(`acc-rotate:${accountId}`);
+    try {
+      const res = await api.museRotateAccountToken(accountId);
+      const copied = await copyText(`acc-token:${accountId}`, res.token, `MCP Token mới (${label})`);
+      await loadStatus(false);
+      onNotify(
+        copied
+          ? `Đã xoay MCP Token riêng cho "${label}" và đã copy.`
+          : `Đã xoay MCP Token riêng cho "${label}" — hãy bấm nút MCP Token để copy thủ công.`,
+        copied ? "success" : "info",
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Không xoay được MCP token riêng.", "error");
     } finally {
       setBusyKey(null);
     }
@@ -1172,56 +1279,126 @@ export function MuseSettingsCard({
             </div>
 
             <div className="space-y-1">
-              <label htmlFor={`${formId}-cookie`} className="text-[11px] font-medium text-zinc-300">
-                Cookie (<code className="font-mono text-zinc-200">hatch_sess</code> hoặc chuỗi cookie đầy đủ)
-              </label>
-              <textarea
-                id={`${formId}-cookie`}
-                rows={2}
-                value={cookieInput}
-                onChange={(e) => setCookieInput(e.target.value)}
-                placeholder={
-                  formMode.kind === "edit"
-                    ? "Để trống nếu giữ nguyên cookie hiện tại"
-                    : "Dán hatch_sess=... vào đây"
-                }
-                className="w-full rounded-lg border border-white/[0.08] bg-agy-surface px-2.5 py-1.5 font-mono text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40"
-              />
-              {formMode.kind === "edit" && cookieInput.trim().length > 0 && (
-                <p className="text-[10.5px] text-amber-300">
-                  Đổi cookie sẽ vô hiệu thread Muse cũ của tài khoản này và tự handover ngữ cảnh ở lượt tiếp theo.
-                </p>
-              )}
+              <span className="text-[11px] font-medium text-zinc-300">Transport</span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTransportInput("chrome-cdp");
+                    setCleanMessageInput(true);
+                    setCookieInput("");
+                    setProxyInput("");
+                    setProxyDirty(false);
+                  }}
+                  className={
+                    transportInput === "chrome-cdp"
+                      ? "flex-1 rounded-lg border border-coastal-400/60 bg-coastal-500/20 px-2.5 py-1.5 text-[11px] font-medium text-coastal-200"
+                      : "flex-1 rounded-lg border border-white/[0.08] bg-agy-surface px-2.5 py-1.5 text-[11px] text-zinc-400 hover:text-zinc-200"
+                  }
+                >
+                  Chrome GUI (CDP)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTransportInput("python-worker");
+                    setCleanMessageInput(false);
+                  }}
+                  className={
+                    transportInput === "python-worker"
+                      ? "flex-1 rounded-lg border border-coastal-400/60 bg-coastal-500/20 px-2.5 py-1.5 text-[11px] font-medium text-coastal-200"
+                      : "flex-1 rounded-lg border border-white/[0.08] bg-agy-surface px-2.5 py-1.5 text-[11px] text-zinc-400 hover:text-zinc-200"
+                  }
+                >
+                  Python Worker
+                </button>
+              </div>
             </div>
 
-            <div className="space-y-1">
-              <label htmlFor={`${formId}-proxy`} className="text-[11px] font-medium text-zinc-300">
-                Proxy URL{" "}
-                {formMode.kind === "edit" && editingAccount?.proxyHost
-                  ? `(hiện tại: ${editingAccount.proxyHost})`
-                  : "(tuỳ chọn)"}
-              </label>
-              <input
-                id={`${formId}-proxy`}
-                type="password"
-                value={proxyInput}
-                onChange={(e) => {
-                  setProxyInput(e.target.value);
-                  setProxyDirty(true);
-                }}
-                placeholder={
-                  formMode.kind === "edit"
-                    ? "Không nhập nếu giữ nguyên proxy (gõ rồi xoá rỗng để gỡ proxy)"
-                    : "http://user:pass@host:port"
-                }
-                className="w-full rounded-lg border border-white/[0.08] bg-agy-surface px-2.5 py-1.5 font-mono text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40"
-              />
-              {formMode.kind === "edit" && proxyDirty && !proxyInput.trim() && (
-                <p className="text-[10.5px] text-amber-300">
-                  Sẽ xoá cấu hình proxy khỏi tài khoản này khi lưu.
-                </p>
-              )}
-            </div>
+            {transportInput === "chrome-cdp" ? (
+              <div className="space-y-2">
+                <div className="space-y-1">
+                  <label htmlFor={`${formId}-cdp`} className="text-[11px] font-medium text-zinc-300">
+                    CDP URL (chỉ loopback)
+                  </label>
+                  <input
+                    id={`${formId}-cdp`}
+                    type="text"
+                    value={cdpUrlInput}
+                    onChange={(e) => setCdpUrlInput(e.target.value)}
+                    placeholder="http://127.0.0.1:9225"
+                    className="w-full rounded-lg border border-white/[0.08] bg-agy-surface px-2.5 py-1.5 font-mono text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40"
+                  />
+                </div>
+                <label className="flex items-start gap-2 text-[11px] text-zinc-300 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={cleanMessageInput}
+                    onChange={(e) => setCleanMessageInput(e.target.checked)}
+                    className="mt-0.5 rounded border-white/20 bg-agy-surface accent-coastal-500"
+                  />
+                  <span>
+                    <span className="font-medium text-zinc-200">Clean Message Mode</span> — không nhồi{" "}
+                    <code className="font-mono text-zinc-200">leaseToken</code> / header vào tin nhắn; xác thực bằng MCP Token riêng từng tài khoản và pull context qua{" "}
+                    <code className="font-mono text-zinc-200">studio_get_context</code>.
+                  </span>
+                </label>
+              </div>
+            ) : (
+              <>
+                <div className="space-y-1">
+                  <label htmlFor={`${formId}-cookie`} className="text-[11px] font-medium text-zinc-300">
+                    Cookie (<code className="font-mono text-zinc-200">hatch_sess</code> hoặc chuỗi cookie đầy đủ)
+                  </label>
+                  <textarea
+                    id={`${formId}-cookie`}
+                    rows={2}
+                    value={cookieInput}
+                    onChange={(e) => setCookieInput(e.target.value)}
+                    placeholder={
+                      formMode.kind === "edit"
+                        ? "Để trống nếu giữ nguyên cookie hiện tại"
+                        : "Dán hatch_sess=... vào đây"
+                    }
+                    className="w-full rounded-lg border border-white/[0.08] bg-agy-surface px-2.5 py-1.5 font-mono text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40"
+                  />
+                  {formMode.kind === "edit" && cookieInput.trim().length > 0 && (
+                    <p className="text-[10.5px] text-amber-300">
+                      Đổi cookie sẽ vô hiệu thread Muse cũ của tài khoản này và tự handover ngữ cảnh ở lượt tiếp theo.
+                    </p>
+                  )}
+                </div>
+
+                <div className="space-y-1">
+                  <label htmlFor={`${formId}-proxy`} className="text-[11px] font-medium text-zinc-300">
+                    Proxy URL{" "}
+                    {formMode.kind === "edit" && editingAccount?.proxyHost
+                      ? `(hiện tại: ${editingAccount.proxyHost})`
+                      : "(tuỳ chọn)"}
+                  </label>
+                  <input
+                    id={`${formId}-proxy`}
+                    type="password"
+                    value={proxyInput}
+                    onChange={(e) => {
+                      setProxyInput(e.target.value);
+                      setProxyDirty(true);
+                    }}
+                    placeholder={
+                      formMode.kind === "edit"
+                        ? "Không nhập nếu giữ nguyên proxy (gõ rồi xoá rỗng để gỡ proxy)"
+                        : "http://user:pass@host:port"
+                    }
+                    className="w-full rounded-lg border border-white/[0.08] bg-agy-surface px-2.5 py-1.5 font-mono text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40"
+                  />
+                  {formMode.kind === "edit" && proxyDirty && !proxyInput.trim() && (
+                    <p className="text-[10.5px] text-amber-300">
+                      Sẽ xoá cấu hình proxy khỏi tài khoản này khi lưu.
+                    </p>
+                  )}
+                </div>
+              </>
+            )}
 
             {formMode.kind === "add" && (
               <label className="flex items-center gap-2 text-[11px] text-zinc-300 cursor-pointer select-none">
@@ -1290,16 +1467,35 @@ export function MuseSettingsCard({
                         )}
                         <span
                           className={
+                            acc.transport === "chrome-cdp"
+                              ? "rounded-full bg-sky-500/20 border border-sky-400/35 px-2 py-0.5 text-[9.5px] font-semibold text-sky-200"
+                              : "rounded-full bg-zinc-700/80 px-2 py-0.5 text-[9.5px] font-semibold text-zinc-200"
+                          }
+                        >
+                          {acc.transport === "chrome-cdp"
+                            ? acc.cleanMessageMode
+                              ? "Chrome GUI · Clean"
+                              : "Chrome GUI"
+                            : "Python Worker"}
+                        </span>
+                        <span
+                          className={
                             acc.authConfigured
                               ? "rounded-full bg-emerald-400 px-2 py-0.5 text-[9.5px] font-semibold text-zinc-950"
                               : "rounded-full bg-amber-400 px-2 py-0.5 text-[9.5px] font-semibold text-zinc-950"
                           }
                         >
-                          {acc.authConfigured ? "Đã nạp Cookie" : "Thiếu Cookie"}
+                          {acc.transport === "chrome-cdp"
+                            ? acc.authConfigured
+                              ? "Đã cấu hình CDP"
+                              : "Thiếu CDP URL"
+                            : acc.authConfigured
+                              ? "Đã nạp Cookie"
+                              : "Thiếu Cookie"}
                         </span>
                         {acc.workerConnected && (
                           <span className="rounded-full bg-coastal-500 px-2 py-0.5 text-[9.5px] font-semibold text-white">
-                            WS Online
+                            {acc.transport === "chrome-cdp" ? "CDP Online" : "WS Online"}
                           </span>
                         )}
                         {acc.busy && (
@@ -1331,7 +1527,14 @@ export function MuseSettingsCard({
                         )}
                       </div>
                       <div className="text-[10.5px] text-zinc-500 flex items-center gap-2 flex-wrap">
-                        <span>Proxy: {acc.proxyHost ? acc.proxyHost : "Trực tiếp"}</span>
+                        {acc.transport === "chrome-cdp" ? (
+                          <span className="font-mono">CDP: {acc.cdpUrl || "chưa đặt"}</span>
+                        ) : (
+                          <span>Proxy: {acc.proxyHost ? acc.proxyHost : "Trực tiếp"}</span>
+                        )}
+                        {acc.mcpTokenFingerprint && (
+                          <span className="font-mono">· MCP {acc.mcpTokenFingerprint}</span>
+                        )}
                         {acc.vmIdPrefix && <span>· VM {acc.vmIdPrefix}</span>}
                       </div>
                     </div>
@@ -1366,11 +1569,43 @@ export function MuseSettingsCard({
                         </div>
                       )}
                       <Button
+                        variant="ghost"
+                        size="sm"
+                        disabled={busyKey !== null}
+                        onClick={() => void handleCopyAccountToken(acc.id, acc.label)}
+                        title="Copy Bearer MCP Token riêng của tài khoản này"
+                        aria-label={`Copy MCP token riêng ${acc.label}`}
+                      >
+                        {copiedKey === `acc-token:${acc.id}` ? (
+                          <Check aria-hidden="true" className="w-3.5 h-3.5 text-emerald-400" />
+                        ) : (
+                          <Copy aria-hidden="true" className="w-3.5 h-3.5" />
+                        )}
+                        MCP Token
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        disabled={busyKey !== null}
+                        onClick={(e) => {
+                          confirmTrigger.current = e.currentTarget;
+                          setConfirmation({ rotateAccountId: acc.id, label: acc.label });
+                        }}
+                        title="Xoay Bearer MCP Token riêng"
+                        aria-label={`Xoay MCP token riêng ${acc.label}`}
+                      >
+                        <RotateCcw aria-hidden="true" className="w-3.5 h-3.5" />
+                      </Button>
+                      <Button
                         variant="coastal"
                         size="sm"
                         disabled={busyKey !== null || !acc.authConfigured}
                         onClick={() => void handleTest(acc.id)}
-                        title="Kiểm tra kết nối Noise-XX WS"
+                        title={
+                          acc.transport === "chrome-cdp"
+                            ? "Kiểm tra kết nối Chrome GUI CDP"
+                            : "Kiểm tra kết nối Noise-XX WS"
+                        }
                       >
                         <PlugZap aria-hidden="true"
                           className={
@@ -1437,6 +1672,16 @@ export function MuseSettingsCard({
                     </div>
                   </div>
 
+                  {confirmation &&
+                    typeof confirmation === "object" &&
+                    "rotateAccountId" in confirmation &&
+                    confirmation.rotateAccountId === acc.id &&
+                    renderConfirmation(
+                      `Xoay MCP Token riêng cho "${acc.label}"? Token cũ sẽ bị vô hiệu ngay, lease đang chạy của tài khoản này sẽ bị thu hồi, và bạn cần cập nhật lại trong Secure Vault của Muse.`,
+                      "Xoay luôn",
+                      () => void handleRotateAccountToken(acc.id, acc.label),
+                    )}
+
                   {testRes && (
                     <div
                       className={
@@ -1447,17 +1692,26 @@ export function MuseSettingsCard({
                     </div>
                   )}
 
-                  <MuseQuotaBox
-                    quota={quotaById[acc.id] ?? acc.quota ?? null}
-                    loading={Boolean(quotaLoadingById[acc.id])}
-                    error={quotaErrorById[acc.id] ?? acc.quotaError ?? null}
-                    authConfigured={acc.authConfigured}
-                    onRefresh={() => void loadAccountQuota(acc.id, true)}
-                    label={accounts.length > 1 ? acc.label : undefined}
-                  />
+                  {acc.transport !== "chrome-cdp" ? (
+                    <MuseQuotaBox
+                      quota={quotaById[acc.id] ?? acc.quota ?? null}
+                      loading={Boolean(quotaLoadingById[acc.id])}
+                      error={quotaErrorById[acc.id] ?? acc.quotaError ?? null}
+                      authConfigured={acc.authConfigured}
+                      onRefresh={() => void loadAccountQuota(acc.id, true)}
+                      label={accounts.length > 1 ? acc.label : undefined}
+                    />
+                  ) : (
+                    <div className="rounded-lg border border-white/[0.06] bg-agy-code/50 px-2.5 py-2 text-[10.5px] text-zinc-400">
+                      Chế độ Chrome GUI dùng DOM stream realtime qua CDP (không poll Noise-XX quota).{" "}
+                      {acc.cleanMessageMode
+                        ? "Tin nhắn gửi sang Muse sạch 100% — pull context qua studio_get_context."
+                        : ""}
+                    </div>
+                  )}
 
                   {/* Intrusion Watcher Controls */}
-                  {acc.watch && (() => {
+                  {acc.transport !== "chrome-cdp" && acc.watch && (() => {
                     const isAuditOpen = Boolean(auditOpenById[acc.id]);
                     const auditData = auditById[acc.id] ?? null;
                     const auditLoading = Boolean(auditLoadingById[acc.id]);
@@ -1731,11 +1985,13 @@ export function MuseSettingsCard({
       <section className="space-y-3 rounded-xl border border-white/[0.08] bg-agy-surface p-3">
         <div>
           <div className="text-xs font-semibold text-zinc-100">
-            2. Remote MCP Connector dùng chung (<code className="font-mono text-coastal-300">k-studio</code>)
+            2. Remote MCP Connector (<code className="font-mono text-coastal-300">k-studio</code>)
           </div>
           <p className="text-[10.5px] text-zinc-500">
-            Tất cả tài khoản Muse dùng chung 1 Bearer token. Cách ly từng lượt bằng{" "}
-            <code className="font-mono text-zinc-400">leaseToken</code> ngẫu nhiên (lưu dạng SHA-256).
+            Tài khoản <strong className="text-zinc-300">Chrome GUI (Clean)</strong> dùng nút{" "}
+            <strong className="text-zinc-300">MCP Token</strong> riêng trên từng thẻ tài khoản (không cần{" "}
+            <code className="font-mono text-zinc-400">leaseToken</code> trong tin nhắn). Token bên dưới chỉ dùng chung cho tài khoản{" "}
+            <strong className="text-zinc-300">Python Worker</strong> cũ.
           </p>
         </div>
 
@@ -1912,7 +2168,7 @@ export function MuseSettingsCard({
                   <ShieldAlert aria-hidden="true" className="w-3.5 h-3.5" />
                   Thu hồi
                 </Button>
-                {typeof confirmation === "object" && confirmation?.turnId === lease.turnId && renderConfirmation(
+                {typeof confirmation === "object" && confirmation !== null && "turnId" in confirmation && confirmation.turnId === lease.turnId && renderConfirmation(
                   `Thu hồi lease của lượt ${lease.turnId.slice(0, 8)}?`,
                   "Thu hồi",
                   () => void handleRevokeLease({ turnId: lease.turnId }, `revoke:${lease.turnId}`),

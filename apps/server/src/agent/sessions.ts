@@ -3572,11 +3572,14 @@ export class AgentSessionManager {
             nodePlatform: museNodePlatform,
             permissionMode: params.permissionMode,
             systemPromptContext: combinedSystemPromptContext || undefined,
+            fullSystemPromptContext: museSysPayload.block || undefined,
             previousModeInstructionFingerprint:
               threadId && !forceThisInvoke ? prevModeInstructionFp : undefined,
             workspaceSkillsContext: combinedWorkspaceContext || undefined,
+            fullWorkspaceSkillsContext: museExt?.workspaceContext || undefined,
             activatedSkillsContext: museExt?.activatedSkillsContext || undefined,
             mcpContext: combinedMcpContext || undefined,
+            fullMcpContext: museMcp?.mcpContext || undefined,
             activatedMcpContext: museMcp?.activatedMcpContext || undefined,
             todosContext: museTodosContext || undefined,
             mcpBridgeServers: museMcp?.bridgeServers ?? undefined,
@@ -3599,7 +3602,7 @@ export class AgentSessionManager {
             onSessionTitle: museTitlePlaceholder
               ? (rawTitle: string) => {
                   const title = rawTitle.replace(/\s+/g, " ").trim().slice(0, 80);
-                  if (!title || this.shuttingDown || this.deletingSessions.has(session.id)) return;
+                  if (!title || this.shuttingDown || this.deletingSessions.has(session.id)) return false;
                   try {
                     const current = this.repo.getSession(session.id);
                     if (
@@ -3608,7 +3611,7 @@ export class AgentSessionManager {
                       current.titleLocked ||
                       current.title !== museTitlePlaceholder
                     ) {
-                      return;
+                      return false;
                     }
                     const now = Date.now();
                     this.repo.updateSession(session.id, { title });
@@ -3625,8 +3628,9 @@ export class AgentSessionManager {
                       `Auto-title via muse inline tag: ${title}`,
                       { sessionId: session.id, data: { adapterId: "muse", titleChars: title.length } },
                     );
+                    return true;
                   } catch {
-                    // ignore if session removed concurrently
+                    return false;
                   }
                 }
               : undefined,

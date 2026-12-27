@@ -389,9 +389,22 @@ export const api = {
     requestJson<{ token: string; tokenFingerprint: string }>("/api/muse/token/rotate", {
       method: "POST",
     }),
+  museRevealAccountToken: (accountId: string) =>
+    requestJson<{ accountId: string; token: string; tokenFingerprint: string }>(
+      "/api/muse/accounts/" + encodeURIComponent(accountId) + "/token/reveal",
+      { method: "POST" },
+    ),
+  museRotateAccountToken: (accountId: string) =>
+    requestJson<{ accountId: string; token: string; tokenFingerprint: string }>(
+      "/api/muse/accounts/" + encodeURIComponent(accountId) + "/token/rotate",
+      { method: "POST" },
+    ),
   museCreateAccount: (body: {
     label?: string;
-    cookie: string;
+    transport?: "python-worker" | "chrome-cdp";
+    cookie?: string;
+    cdpUrl?: string;
+    cleanMessageMode?: boolean;
     proxyUrl?: string;
     makeDefault?: boolean;
     intrusionWatchEnabled?: boolean;
@@ -404,7 +417,10 @@ export const api = {
     accountId: string,
     body: {
       label?: string | null;
+      transport?: "python-worker" | "chrome-cdp";
       cookie?: string;
+      cdpUrl?: string | null;
+      cleanMessageMode?: boolean;
       proxyUrl?: string;
       intrusionWatchEnabled?: boolean;
     },

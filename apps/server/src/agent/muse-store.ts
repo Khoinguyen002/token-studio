@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import type { MuseTransportType } from "@studio/protocol";
 
 export const MUSE_AUTH_FILENAME = "muse-auth.json";
 export const MUSE_PROFILES_DIRNAME = "muse-profiles";
@@ -12,11 +13,15 @@ export interface MuseAuthConfig {
   cookie: string;
   proxyUrl: string;
   nodeId: string;
+  mcpToken?: string;
 }
 
 export interface MuseAccountRecord {
   id: string;
   label: string;
+  transport?: MuseTransportType;
+  cdpUrl?: string | null;
+  cleanMessageMode?: boolean;
   tierName?: string | null;
   intrusionWatchEnabled?: boolean;
   createdAt: number;
@@ -114,7 +119,20 @@ function assertValidAccountId(raw: string): string {
   return trimmed;
 }
 
+function canonicalizeCdpUrl(raw: string): string {
+  const parsed = new URL(raw.trim());
+  const host = parsed.hostname.toLowerCase();
+  const pinnedHost = host === "localhost" ? "127.0.0.1" : host;
+  const port = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
+  return `${parsed.protocol}//${pinnedHost}:${port}`;
+}
+
+function generateAccountMcpToken(): string {
+  return crypto.randomBytes(32).toString("hex");
+}
+
 function normalizeAuthConfig(raw: Partial<MuseAuthConfig> | null | undefined): MuseAuthConfig {
+  const mcpToken = typeof raw?.mcpToken === "string" ? raw.mcpToken.trim() : "";
   return {
     cookie: typeof raw?.cookie === "string" ? raw.cookie.trim() : "",
     proxyUrl: typeof raw?.proxyUrl === "string" ? raw.proxyUrl.trim() : "",
@@ -122,6 +140,7 @@ function normalizeAuthConfig(raw: Partial<MuseAuthConfig> | null | undefined): M
       typeof raw?.nodeId === "string" && raw.nodeId.trim()
         ? raw.nodeId.trim()
         : crypto.randomBytes(8).toString("hex"),
+    ...(mcpToken ? { mcpToken } : {}),
   };
 }
 
@@ -269,6 +288,17 @@ export class MuseAccountStore {
             : id === "default"
               ? "Mặc định"
               : id,
+        ...(rec.transport === "chrome-cdp" || rec.transport === "python-worker"
+          ? { transport: rec.transport }
+          : {}),
+        ...(typeof rec.cdpUrl === "string" && rec.cdpUrl.trim()
+          ? { cdpUrl: rec.cdpUrl.trim() }
+          : rec.cdpUrl === null
+            ? { cdpUrl: null }
+            : {}),
+        ...(typeof rec.cleanMessageMode === "boolean"
+          ? { cleanMessageMode: rec.cleanMessageMode }
+          : {}),
         ...(typeof rec.tierName === "string" && rec.tierName.trim()
           ? { tierName: rec.tierName.trim() }
           : rec.tierName === null
@@ -485,7 +515,10 @@ export class MuseAccountStore {
 
   createAccount(input: {
     label?: string;
-    cookie: string;
+    transport?: MuseTransportType;
+    cookie?: string;
+    cdpUrl?: string | null;
+    cleanMessageMode?: boolean;
     proxyUrl?: string;
     makeDefault?: boolean;
     intrusionWatchEnabled?: boolean;
@@ -493,10 +526,28 @@ export class MuseAccountStore {
     if (this.liveAccounts().length >= MAX_MUSE_ACCOUNTS) {
       throw new MuseStoreError(`Đã đạt giới hạn tối đa ${MAX_MUSE_ACCOUNTS} tài khoản Muse.`, 400);
     }
-    const cookie = input.cookie.trim();
-    if (!cookie) {
+    const transport: MuseTransportType = input.transport ?? "python-worker";
+    const cookie = (input.cookie ?? "").trim();
+    const cdpUrl = input.cdpUrl?.trim() || null;
+    if (transport === "chrome-cdp") {
+      if (!cdpUrl) {
+        throw new MuseStoreError("CDP URL không được để trống khi dùng Chrome GUI.", 400);
+      }
+      const canonical = canonicalizeCdpUrl(cdpUrl);
+      const dup = this.liveAccounts().find(
+        (a) => (a.transport ?? "python-worker") === "chrome-cdp" && a.cdpUrl && canonicalizeCdpUrl(a.cdpUrl) === canonical,
+      );
+      if (dup) {
+        throw new MuseStoreError(
+          `CDP URL này đang được dùng bởi tài khoản "${dup.label}". Mỗi tài khoản Chrome GUI cần 1 container/port CDP riêng.`,
+          409,
+        );
+      }
+    } else if (!cookie) {
       throw new MuseStoreError("Cookie Muse không được để trống.", 400);
     }
+    const cleanMessageMode =
+      input.cleanMessageMode !== undefined ? Boolean(input.cleanMessageMode) : transport === "chrome-cdp";
     const id = this.allocateNewId();
     const now = Date.now();
     const defaultLabel = `Muse ${this.liveAccounts().length + 1}`;
@@ -505,10 +556,14 @@ export class MuseAccountStore {
       cookie,
       proxyUrl: (input.proxyUrl ?? "").trim(),
       nodeId: crypto.randomBytes(8).toString("hex"),
+      mcpToken: generateAccountMcpToken(),
     };
     const record: MuseAccountRecord = {
       id,
       label,
+      ...(transport !== "python-worker" ? { transport } : {}),
+      ...(cdpUrl ? { cdpUrl } : {}),
+      ...(transport === "chrome-cdp" || input.cleanMessageMode !== undefined ? { cleanMessageMode } : {}),
       ...(input.intrusionWatchEnabled === true ? { intrusionWatchEnabled: true } : {}),
       createdAt: now,
       updatedAt: now,
@@ -549,7 +604,10 @@ export class MuseAccountStore {
     accountId: string,
     patch: {
       label?: string | null;
+      transport?: MuseTransportType;
       cookie?: string;
+      cdpUrl?: string | null;
+      cleanMessageMode?: boolean;
       proxyUrl?: string;
       intrusionWatchEnabled?: boolean;
     },
@@ -558,6 +616,7 @@ export class MuseAccountStore {
     cookieChanged: boolean;
     proxyChanged: boolean;
     watchChanged: boolean;
+    transportChanged: boolean;
   } {
     const id = assertValidAccountId(accountId);
     const idx = this.state.accounts.findIndex((a) => a.id === id && !a.deleting);
@@ -566,19 +625,65 @@ export class MuseAccountStore {
     }
     const current = this.state.accounts[idx]!;
     const currentAuth = this.authCache.get(id) ?? normalizeAuthConfig(null);
+    const prevTransport: MuseTransportType = current.transport ?? "python-worker";
+    const nextTransport: MuseTransportType = patch.transport ?? prevTransport;
+    const prevCdpUrl = current.cdpUrl ?? null;
+    const nextCdpUrl =
+      patch.cdpUrl === undefined
+        ? prevCdpUrl
+        : patch.cdpUrl && patch.cdpUrl.trim()
+          ? patch.cdpUrl.trim()
+          : null;
+    if (nextTransport === "chrome-cdp") {
+      if (!nextCdpUrl) {
+        throw new MuseStoreError("CDP URL không được để trống khi dùng Chrome GUI.", 400);
+      }
+      const canonical = canonicalizeCdpUrl(nextCdpUrl);
+      const dup = this.liveAccounts().find(
+        (a) =>
+          a.id !== id &&
+          (a.transport ?? "python-worker") === "chrome-cdp" &&
+          a.cdpUrl &&
+          canonicalizeCdpUrl(a.cdpUrl) === canonical,
+      );
+      if (dup) {
+        throw new MuseStoreError(
+          `CDP URL này đang được dùng bởi tài khoản "${dup.label}". Mỗi tài khoản Chrome GUI cần 1 container/port CDP riêng.`,
+          409,
+        );
+      }
+    }
     const nextCookie = patch.cookie !== undefined ? patch.cookie.trim() : currentAuth.cookie;
+    if (nextTransport === "python-worker" && !nextCookie) {
+      throw new MuseStoreError("Cookie Muse không được để trống khi dùng Python Worker.", 400);
+    }
     const nextProxy = patch.proxyUrl !== undefined ? patch.proxyUrl.trim() : currentAuth.proxyUrl;
     const cookieChanged = patch.cookie !== undefined && nextCookie !== currentAuth.cookie;
     const proxyChanged = patch.proxyUrl !== undefined && nextProxy !== currentAuth.proxyUrl;
+    const transportChanged = nextTransport !== prevTransport || nextCdpUrl !== prevCdpUrl;
+    const nextCleanMode =
+      patch.cleanMessageMode !== undefined
+        ? Boolean(patch.cleanMessageMode)
+        : nextTransport !== prevTransport
+          ? nextTransport === "chrome-cdp"
+          : current.cleanMessageMode;
+    const cleanModeChanged = nextCleanMode !== current.cleanMessageMode;
     const nextWatch =
       patch.intrusionWatchEnabled !== undefined
         ? Boolean(patch.intrusionWatchEnabled)
         : Boolean(current.intrusionWatchEnabled);
     const watchChanged = nextWatch !== Boolean(current.intrusionWatchEnabled);
+    const generatedToken =
+      nextTransport === "chrome-cdp" && !currentAuth.mcpToken
+        ? generateAccountMcpToken()
+        : undefined;
+    const nextMcpToken = currentAuth.mcpToken || generatedToken;
+    const authFileDirty = cookieChanged || proxyChanged || Boolean(generatedToken);
     const nextAuth: MuseAuthConfig = {
       cookie: nextCookie,
       proxyUrl: nextProxy,
       nodeId: currentAuth.nodeId || crypto.randomBytes(8).toString("hex"),
+      ...(nextMcpToken ? { mcpToken: nextMcpToken } : {}),
     };
     const nextLabel =
       patch.label === undefined
@@ -588,10 +693,19 @@ export class MuseAccountStore {
           : id === "default"
             ? "Mặc định"
             : id;
-    const { intrusionWatchEnabled: _prevWatch, ...baseCurrent } = current;
+    const {
+      intrusionWatchEnabled: _prevWatch,
+      transport: _prevT,
+      cdpUrl: _prevCdp,
+      cleanMessageMode: _prevClean,
+      ...baseCurrent
+    } = current;
     const updated: MuseAccountRecord = {
       ...baseCurrent,
       label: nextLabel,
+      ...(nextTransport !== "python-worker" ? { transport: nextTransport } : {}),
+      ...(nextCdpUrl ? { cdpUrl: nextCdpUrl } : {}),
+      ...(nextCleanMode !== undefined ? { cleanMessageMode: nextCleanMode } : {}),
       ...(nextWatch ? { intrusionWatchEnabled: true } : {}),
       updatedAt: Date.now(),
     };
@@ -602,16 +716,90 @@ export class MuseAccountStore {
       accounts: nextAccounts,
     };
 
-    if (this.configDir && (cookieChanged || proxyChanged)) {
+    if (this.configDir && authFileDirty) {
       atomicWriteFile0600(this.getAuthFilePathInternal(id), `${JSON.stringify(nextAuth)}\n`);
     }
-    if (this.configDir && (nextLabel !== current.label || cookieChanged || proxyChanged || watchChanged)) {
+    if (
+      this.configDir &&
+      (nextLabel !== current.label ||
+        authFileDirty ||
+        watchChanged ||
+        transportChanged ||
+        cleanModeChanged)
+    ) {
       this.persistRegistry(nextState);
     }
 
     this.state = nextState;
     this.authCache.set(id, nextAuth);
-    return { account: { ...updated }, cookieChanged, proxyChanged, watchChanged };
+    return {
+      account: { ...updated },
+      cookieChanged,
+      proxyChanged,
+      watchChanged,
+      transportChanged,
+    };
+  }
+
+  getAccountMcpToken(accountId: string): string | null {
+    const acc = this.getAccount(accountId);
+    if (!acc) return null;
+    const tok = this.authCache.get(acc.id)?.mcpToken?.trim() ?? "";
+    return tok || null;
+  }
+
+  getOrCreateAccountMcpToken(accountId: string): string {
+    const acc = this.resolveAccountForRequest(accountId);
+    if (!acc) throw new MuseAccountNotFoundError(accountId);
+    const currentAuth = this.authCache.get(acc.id) ?? normalizeAuthConfig(null);
+    if (currentAuth.mcpToken && currentAuth.mcpToken.length >= 24) {
+      return currentAuth.mcpToken;
+    }
+    const fresh = generateAccountMcpToken();
+    const nextAuth: MuseAuthConfig = {
+      cookie: currentAuth.cookie,
+      proxyUrl: currentAuth.proxyUrl,
+      nodeId: currentAuth.nodeId || crypto.randomBytes(8).toString("hex"),
+      mcpToken: fresh,
+    };
+    if (this.configDir) {
+      atomicWriteFile0600(this.getAuthFilePathInternal(acc.id), `${JSON.stringify(nextAuth)}\n`);
+    }
+    this.authCache.set(acc.id, nextAuth);
+    return fresh;
+  }
+
+  rotateAccountMcpToken(accountId: string): string {
+    const acc = this.resolveAccountForRequest(accountId);
+    if (!acc) throw new MuseAccountNotFoundError(accountId);
+    const currentAuth = this.authCache.get(acc.id) ?? normalizeAuthConfig(null);
+    const fresh = generateAccountMcpToken();
+    const nextAuth: MuseAuthConfig = {
+      cookie: currentAuth.cookie,
+      proxyUrl: currentAuth.proxyUrl,
+      nodeId: currentAuth.nodeId || crypto.randomBytes(8).toString("hex"),
+      mcpToken: fresh,
+    };
+    if (this.configDir) {
+      atomicWriteFile0600(this.getAuthFilePathInternal(acc.id), `${JSON.stringify(nextAuth)}\n`);
+    }
+    this.authCache.set(acc.id, nextAuth);
+    return fresh;
+  }
+
+  findAccountIdByMcpToken(
+    providedToken: string,
+    equalsFn: (a: string, b: string) => boolean,
+  ): string | null {
+    const candidate = providedToken?.trim() ?? "";
+    if (!candidate) return null;
+    for (const acc of this.liveAccounts()) {
+      const stored = this.authCache.get(acc.id)?.mcpToken?.trim() ?? "";
+      if (stored && equalsFn(candidate, stored)) {
+        return acc.id;
+      }
+    }
+    return null;
   }
 
   updateTierName(accountId: string, tierName: string | null): void {

@@ -33,6 +33,7 @@ import {
 import {
   formatMuseSystemPromptPayload,
   MAX_MUSE_SYSTEM_PROMPT_CHARS,
+  MUSE_CONTEXT_TOOL_NAMES,
   MUSE_CONVERSATION_TOOL_NAMES,
   MUSE_EXT_MCP_TOOL_NAMES,
   MUSE_SKILL_TOOL_NAMES,
@@ -390,6 +391,7 @@ test("tools/list keeps built-in bridge superset & hot-toggles direct + mcp_* cal
     ).json();
     const expectedAll = [
       ...MUSE_TOOL_NAMES,
+      ...MUSE_CONTEXT_TOOL_NAMES,
       ...MUSE_SUBAGENT_TOOL_NAMES,
       ...MUSE_SKILL_TOOL_NAMES,
       ...MUSE_CONVERSATION_TOOL_NAMES,
