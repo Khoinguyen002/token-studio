@@ -5547,6 +5547,17 @@ export class MuseService {
                 ) {
                   lease.admissionState = "active";
                   this.activeLeaseByAccount.set(targetAcc.id, lease);
+                } else if (
+                  requiresAckBeforeAdmission &&
+                  ack.confirmed === false &&
+                  lease.admissionState === "active" &&
+                  lease.inFlightMcpCalls === 0 &&
+                  lease.lastMcpCallFinishedAt === 0
+                ) {
+                  lease.admissionState = "waiting_for_ack";
+                  if (this.activeLeaseByAccount.get(targetAcc.id) === lease) {
+                    this.activeLeaseByAccount.delete(targetAcc.id);
+                  }
                 }
                 // M3: Only finalize outbound intent & message ownership on confirmed ACK
                 if (turnIntent && ack.threadId && ack.confirmed !== false) {

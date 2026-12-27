@@ -30,6 +30,7 @@ const DEFAULT_BG_TASK_COOLDOWN_MS = 5_000;
 const DEFAULT_BG_TASK_MAX_WAIT_MS = 180_000;
 const DEFAULT_PROMOTION_GRACE_MS = 4_000;
 const DEFAULT_POST_DISPATCH_ACK_TIMEOUT_MS = 15_000;
+const DEFAULT_IDLE_RELOAD_MS = 5 * 60_000;
 const DEFAULT_NAV_TIMEOUT_MS = 15_000;
 const DEFAULT_COMPOSE_TIMEOUT_MS = 8_000;
 const DEFAULT_SEND_TIMEOUT_MS = 4_000;
@@ -125,6 +126,7 @@ export interface ChromeCdpMuseTransportOptions {
   bgTaskMaxWaitMs?: number;
   promotionGraceMs?: number;
   postDispatchAckTimeoutMs?: number;
+  idleReloadMs?: number;
   idleReconnectBackoffMs?: number[];
   idleHealthCheckMs?: number;
   clientFactory?: (cdpUrl: string) => CdpClient;
@@ -1539,6 +1541,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
   private readonly bgTaskMaxWaitMs: number;
   private readonly promotionGraceMs: number;
   private readonly postDispatchAckTimeoutMs: number;
+  private readonly idleReloadMs: number;
   private readonly idleReconnectBackoffMs: number[];
   private readonly idleHealthCheckMs: number;
   private readonly clientFactory: (cdpUrl: string) => CdpClient;
@@ -1546,6 +1549,8 @@ export class ChromeCdpMuseTransport implements MuseTransport {
   private idleWatchWanted = false;
   private closed = false;
   private turnRunning = false;
+  private lastActivityAt = Date.now();
+  private needsReloadBeforeNextTurn = false;
   private idleWatchActive = false;
   private idleWatchGen = 0;
   private idleOwnerGen = 0;
@@ -1580,6 +1585,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
     this.promotionGraceMs = opts.promotionGraceMs ?? DEFAULT_PROMOTION_GRACE_MS;
     this.postDispatchAckTimeoutMs =
       opts.postDispatchAckTimeoutMs ?? DEFAULT_POST_DISPATCH_ACK_TIMEOUT_MS;
+    this.idleReloadMs = opts.idleReloadMs ?? DEFAULT_IDLE_RELOAD_MS;
     this.idleReconnectBackoffMs =
       opts.idleReconnectBackoffMs && opts.idleReconnectBackoffMs.length > 0
         ? opts.idleReconnectBackoffMs
@@ -2157,6 +2163,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
     routeKey: string | null;
     msgCount?: number;
     hasStop?: boolean;
+    hasDeliveryError?: boolean;
   }> {
     return client.evaluate(`(() => ({
       url: location.href,
@@ -2171,7 +2178,40 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       routeKey: document.querySelector("[data-hatch-route-key]")?.getAttribute("data-hatch-route-key") || null,
       msgCount: document.querySelectorAll(${JSON.stringify(MUSE_DOM_SELECTORS.messageItem)}).length,
       hasStop: Boolean(document.querySelector(${JSON.stringify(MUSE_DOM_SELECTORS.stopBtn)})),
+      hasDeliveryError: Boolean(document.querySelector('[data-message-item="true"][data-message-role="user"] [role="alert"][data-pel-impression="error_content_impression"]')),
     }))()`);
+  }
+
+  private async reloadCurrentPage(client: CdpClient, signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted();
+    const marker = crypto.randomBytes(6).toString("hex");
+    await client
+      .evaluate(`window.__kstudio_pre_reload_marker = ${JSON.stringify(marker)};`)
+      .catch(() => {});
+    let navSeen = false;
+    const unsub = client.onEvent("Page.frameNavigated", (params) => {
+      const frame = params.frame as { parentId?: string } | undefined;
+      if (frame && !frame.parentId) {
+        navSeen = true;
+      }
+    });
+    try {
+      await client.send("Page.reload", { ignoreCache: false });
+      await this.waitFor(
+        async () => {
+          if (navSeen) return true;
+          const cur = await client
+            .evaluate<string | null>("window.__kstudio_pre_reload_marker ?? null")
+            .catch(() => null);
+          return cur !== marker;
+        },
+        Math.min(2_500, DEFAULT_NAV_TIMEOUT_MS),
+        signal,
+        80,
+      );
+    } finally {
+      unsub();
+    }
   }
 
   private async waitFor(
@@ -2200,14 +2240,23 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       throw new MuseChromeCheckpointError();
     }
 
+    const idleTooLong =
+      this.idleReloadMs > 0 && Date.now() - this.lastActivityAt >= this.idleReloadMs;
+    const shouldFreshReload =
+      this.needsReloadBeforeNextTurn || idleTooLong || Boolean(check.hasDeliveryError);
+
     if (threadId) {
       const targetPath = `/thread/${threadId}`;
-      if (check.path === targetPath && check.hasTextarea) {
+      if (check.path === targetPath && check.hasTextarea && !shouldFreshReload) {
         return;
       }
-      await client.send("Page.navigate", {
-        url: `${MUSE_ORIGIN}/thread/${encodeURIComponent(threadId)}`,
-      });
+      if (check.path === targetPath && shouldFreshReload) {
+        await this.reloadCurrentPage(client, signal);
+      } else {
+        await client.send("Page.navigate", {
+          url: `${MUSE_ORIGIN}/thread/${encodeURIComponent(threadId)}`,
+        });
+      }
       const ready = await this.waitFor(
         async () => {
           const st = await this.readAuthAndRoute(client);
@@ -2229,6 +2278,12 @@ export class ChromeCdpMuseTransport implements MuseTransport {
         }
         throw new MuseThreadNotFoundError(`Không mở được thread Muse "${threadId}" trên Chrome GUI.`);
       }
+      if (check.path === targetPath && shouldFreshReload) {
+        await new Promise((r) => setTimeout(r, 350));
+        signal.throwIfAborted();
+      }
+      this.needsReloadBeforeNextTurn = false;
+      this.lastActivityAt = Date.now();
       return;
     }
 
@@ -2238,10 +2293,39 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       (st.msgCount ?? 0) === 0 &&
       !st.hasStop;
 
-    if (isDraftSettled(check)) {
+    if (isDraftSettled(check) && !shouldFreshReload) {
       return;
     }
-    if ((check.path === "/thread/new" || check.routeKey === "draft") && (check.msgCount ?? 0) > 0 && !check.hasStop) {
+    if (
+      (check.path === "/thread/new" || check.routeKey === "draft") &&
+      (shouldFreshReload || ((check.msgCount ?? 0) > 0 && !check.hasStop))
+    ) {
+      if ((check.msgCount ?? 0) > 0 && !check.hasStop) {
+        await client.send("Page.navigate", { url: `${MUSE_ORIGIN}/thread/new` });
+      } else {
+        await this.reloadCurrentPage(client, signal);
+      }
+      const reloaded = await this.waitFor(
+        async () => {
+          const st = await this.readAuthAndRoute(client);
+          if (!isAllowedMuseUrl(st.url) || isAuthCheckpointUrl(st.url) || st.hasLogin) {
+            throw new MuseChromeCheckpointError();
+          }
+          return isDraftSettled(st);
+        },
+        DEFAULT_NAV_TIMEOUT_MS,
+        signal,
+      );
+      if (!reloaded) {
+        throw new Error("Không làm mới được side-thread (/thread/new) trên Chrome GUI.");
+      }
+      await new Promise((r) => setTimeout(r, 350));
+      signal.throwIfAborted();
+      this.needsReloadBeforeNextTurn = false;
+      this.lastActivityAt = Date.now();
+      return;
+    }
+    if (shouldFreshReload) {
       await client.send("Page.navigate", { url: `${MUSE_ORIGIN}/thread/new` });
       const reloaded = await this.waitFor(
         async () => {
@@ -2259,6 +2343,8 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       }
       await new Promise((r) => setTimeout(r, 350));
       signal.throwIfAborted();
+      this.needsReloadBeforeNextTurn = false;
+      this.lastActivityAt = Date.now();
       return;
     }
     if (!check.hasComposeBtn) {
@@ -2280,7 +2366,9 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       if (btn && btn instanceof HTMLElement) { btn.click(); return true; }
       return false;
     })()`);
+    let usedPageNav = false;
     if (!clickedCompose) {
+      usedPageNav = true;
       await client.send("Page.navigate", { url: `${MUSE_ORIGIN}/thread/new` });
     }
     const composed = await this.waitFor(
@@ -2295,6 +2383,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       signal,
     );
     if (!composed) {
+      usedPageNav = true;
       await client.send("Page.navigate", { url: `${MUSE_ORIGIN}/thread/new` });
       const fallbackReady = await this.waitFor(
         async () => {
@@ -2314,6 +2403,10 @@ export class ChromeCdpMuseTransport implements MuseTransport {
     // Let React finish swapping route composer handlers after / -> /thread/new clears messages
     await new Promise((r) => setTimeout(r, 350));
     signal.throwIfAborted();
+    if (usedPageNav) {
+      this.needsReloadBeforeNextTurn = false;
+      this.lastActivityAt = Date.now();
+    }
   }
 
   private async uploadAttachments(
@@ -3222,6 +3315,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
     let sendInitiated = false;
     let dispatchState: "idle" | "dispatched" | "acked" | "delivery_unknown" = "idle";
     let dispatchAt = 0;
+    let initialDispatchAt = 0;
     let watchdogTriggered = false;
     let watchdogTimer: NodeJS.Timeout | null = null;
     let sentAckKey = "";
@@ -3288,6 +3382,10 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       this.postDispatchAckTimeoutMs >= 5_000
         ? Math.max(this.postDispatchAckTimeoutMs * 4, 48_000)
         : Math.max(this.postDispatchAckTimeoutMs * 4, 1_500);
+    const preAckHardCeilingMs =
+      this.postDispatchAckTimeoutMs >= 5_000
+        ? Math.max(this.postDispatchAckTimeoutMs * 5, 75_000)
+        : Math.max(this.postDispatchAckTimeoutMs * 4, 1_500);
 
     const runWatchdogReconcile = async () => {
       if (watchdogTriggered || done || dispatchState !== "dispatched") return;
@@ -3302,21 +3400,32 @@ export class ChromeCdpMuseTransport implements MuseTransport {
           .catch(() => null);
         if (done) return;
         const fresh = parseAndValidateDomSnapshot(rawFresh, bridgeToken, false);
+        const hardWallExpired =
+          initialDispatchAt > 0 && Date.now() - initialDispatchAt >= preAckHardCeilingMs;
         if (fresh) {
           const freshUsers = fresh.userItems.filter((u) => !preExistingIds.has(u.id));
           const freshAssistants = fresh.assistantItems.filter((a) => !preExistingIds.has(a.id));
+          const hasActiveAsst = freshAssistants.some(isActiveNewAssistant);
           const failedUser = freshUsers.find((u) => Boolean(u.deliveryError));
-          if (failedUser && !fresh.hasStop && !freshAssistants.some(isActiveNewAssistant)) {
+          if (failedUser && !fresh.hasStop && !hasActiveAsst) {
+            this.needsReloadBeforeNextTurn = true;
             finishErr(new Error(formatDeliveryErrorMessage(failedUser.deliveryError!)));
             return;
           }
-          const hasConfirmedNow = freshUsers.some((u) =>
-            matchesConfirmedPrompt(u, expectedPromptFullNorm, expectedPromptHash),
-          );
+          const freshTid =
+            resolvedThreadId ?? fresh.threadId ?? parseThreadIdFromPath(fresh.path);
+          const hasConfirmedNow =
+            freshTid !== null &&
+            freshUsers.some((u) =>
+              matchesConfirmedPrompt(u, expectedPromptFullNorm, expectedPromptHash),
+            );
+          const mcpAct = cb.getMcpActivity?.() ?? { inFlight: 0, lastFinishedAt: 0 };
+          const hasMcpAct = mcpAct.inFlight > 0 || mcpAct.lastFinishedAt > 0;
           if (
-            fresh.hasStop ||
-            freshAssistants.some(isActiveNewAssistant) ||
-            hasConfirmedNow
+            hasConfirmedNow ||
+            hasActiveAsst ||
+            hasMcpAct ||
+            (fresh.hasStop && !hardWallExpired)
           ) {
             dispatchState = "dispatched";
             watchdogTriggered = false;
@@ -3324,6 +3433,11 @@ export class ChromeCdpMuseTransport implements MuseTransport {
             evaluateSnapshot(fresh, false);
             return;
           }
+        }
+        this.needsReloadBeforeNextTurn = true;
+        if (fresh?.hasStop) {
+          await this.clickStopAndWait(client).catch(() => {});
+          if (done) return;
         }
         const cleared = await this.clearUnsentDraft(client, {
           expectedThreadId: req.threadId ?? null,
@@ -3345,21 +3459,35 @@ export class ChromeCdpMuseTransport implements MuseTransport {
         const afterAssistants = afterSnap
           ? afterSnap.assistantItems.filter((a) => !preExistingIds.has(a.id))
           : [];
+        const afterHasActiveAsst = afterAssistants.some(isActiveNewAssistant);
         const afterFailedUser = afterUsers.find((u) => Boolean(u.deliveryError));
-        if (afterFailedUser && !afterSnap?.hasStop && !afterAssistants.some(isActiveNewAssistant)) {
+        if (afterFailedUser && !afterSnap?.hasStop && !afterHasActiveAsst) {
+          this.needsReloadBeforeNextTurn = true;
           finishErr(new Error(formatDeliveryErrorMessage(afterFailedUser.deliveryError!)));
           return;
         }
-        const afterConfirmed = afterUsers.some((u) =>
-          matchesConfirmedPrompt(u, expectedPromptFullNorm, expectedPromptHash),
-        );
+        const afterTid =
+          resolvedThreadId ?? afterSnap?.threadId ?? (afterSnap ? parseThreadIdFromPath(afterSnap.path) : null);
+        const afterConfirmed =
+          afterTid !== null &&
+          afterUsers.some((u) =>
+            matchesConfirmedPrompt(u, expectedPromptFullNorm, expectedPromptHash),
+          );
+        const afterMcpAct = cb.getMcpActivity?.() ?? { inFlight: 0, lastFinishedAt: 0 };
+        const afterHasMcpAct = afterMcpAct.inFlight > 0 || afterMcpAct.lastFinishedAt > 0;
+        const afterHardWallExpired =
+          initialDispatchAt > 0 && Date.now() - initialDispatchAt >= preAckHardCeilingMs;
         if (
           afterSnap &&
-          (afterSnap.hasStop || afterAssistants.some(isActiveNewAssistant) || afterConfirmed)
+          (afterHasActiveAsst ||
+            afterConfirmed ||
+            afterHasMcpAct ||
+            (afterSnap.hasStop && !afterHardWallExpired))
         ) {
           dispatchState = "dispatched";
           watchdogTriggered = false;
           dispatchAt = Date.now();
+          this.needsReloadBeforeNextTurn = false;
           evaluateSnapshot(afterSnap, false);
           return;
         }
@@ -3367,6 +3495,12 @@ export class ChromeCdpMuseTransport implements MuseTransport {
           finishErr(
             new Error(
               "Muse không phản hồi sau khi bấm gửi (có thể kết nối Noise WS đang gián đoạn / 502). Draft chưa gửi đã được dọn sạch — bạn có thể gửi lại.",
+            ),
+          );
+        } else if (fresh?.hasStop && hardWallExpired) {
+          finishErr(
+            new Error(
+              "Trạng thái gửi tin nhắn sang Muse không xác định (hết thời gian chờ xác nhận dù nút Stop vẫn treo — kết nối Noise/proxy có thể đã gián đoạn). Hãy kiểm tra thread trên Muse trước khi gửi lại để tránh gửi trùng.",
             ),
           );
         } else {
@@ -3377,6 +3511,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
           );
         }
       } catch {
+        this.needsReloadBeforeNextTurn = true;
         if (!done) {
           finishErr(
             new Error(
@@ -3395,7 +3530,9 @@ export class ChromeCdpMuseTransport implements MuseTransport {
         if (confirmedUserAck && resolvedThreadId !== null) return;
         const nowTick = Date.now();
         const wallElapsed = dispatchAt > 0 ? nowTick - dispatchAt : 0;
-        const wallExpired = wallElapsed >= maxPreAckWallMs;
+        const hardElapsed = initialDispatchAt > 0 ? nowTick - initialDispatchAt : 0;
+        const wallExpired =
+          wallElapsed >= maxPreAckWallMs || hardElapsed >= preAckHardCeilingMs;
         if (!wallExpired) {
           if (latestSnap?.hasStop) return;
           const hasActiveAssistant = Boolean(
@@ -3500,23 +3637,63 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       }
 
       const newUsers = userItems.filter((u) => !preExistingIds.has(u.id));
-      if (newUsers.length > 0 && sendInitiated && !done && dispatchState !== "acked") {
+      const hasAnyNewAssistant = assistantItems.some(
+        (a) => !preExistingIds.has(a.id) && isActiveNewAssistant(a),
+      );
+      const mcpActNow = cb.getMcpActivity?.();
+      const hasMcpActNow = Boolean(
+        mcpActNow && (mcpActNow.inFlight > 0 || mcpActNow.lastFinishedAt > 0),
+      );
+      if (newUsers.length > 0 && sendInitiated && !done) {
         const failedSelf = newUsers.find(
           (u) =>
             Boolean(u.deliveryError) &&
             (u.id === sentUserMsgId ||
-              matchesExpectedPrompt(u.textPreview, expectedPromptNorm) ||
-              newUsers.length === 1),
+              (dispatchState !== "acked" &&
+                (matchesExpectedPrompt(u.textPreview, expectedPromptNorm) ||
+                  newUsers.length === 1))),
         );
         if (
           failedSelf &&
           !snap.hasStop &&
-          !assistantItems.some((a) => !preExistingIds.has(a.id) && isActiveNewAssistant(a))
+          !hasAnyNewAssistant &&
+          !(dispatchState === "acked" && hasMcpActNow)
         ) {
+          confirmedUserAck = false;
+          confirmedMsgId = null;
+          confirmedOnThreadId = null;
+          sentAckKey = "";
           dispatchState = "delivery_unknown";
           watchdogTriggered = true;
+          this.needsReloadBeforeNextTurn = true;
+          if (resolvedThreadId && sentUserMsgId) {
+            cb.onUserMessageAck?.({
+              threadId: resolvedThreadId,
+              messageId: sentUserMsgId,
+              vmId: "chrome-cdp",
+              confirmed: false,
+            });
+          }
           finishErr(new Error(formatDeliveryErrorMessage(failedSelf.deliveryError!)));
           return;
+        }
+        if (dispatchState === "acked" && sentUserMsgId && !hasAnyNewAssistant && !hasMcpActNow) {
+          const selfBubble = newUsers.find((u) => u.id === sentUserMsgId);
+          if (selfBubble?.busy === true) {
+            dispatchState = "dispatched";
+            confirmedUserAck = false;
+            confirmedMsgId = null;
+            confirmedOnThreadId = null;
+            sentAckKey = resolvedThreadId ? `${resolvedThreadId}:${sentUserMsgId}:u` : "";
+            if (resolvedThreadId) {
+              cb.onUserMessageAck?.({
+                threadId: resolvedThreadId,
+                messageId: sentUserMsgId,
+                vmId: "chrome-cdp",
+                confirmed: false,
+              });
+            }
+          }
         }
       }
       if (newUsers.length > 0) {
@@ -3629,7 +3806,9 @@ export class ChromeCdpMuseTransport implements MuseTransport {
 
       // H7/H8/R2-H3: Watchdog also fires from snapshot ticks if threshold or wall ceiling elapsed
       const wallElapsedSnap = dispatchAt > 0 ? now - dispatchAt : 0;
-      const wallExpiredSnap = wallElapsedSnap >= maxPreAckWallMs;
+      const hardElapsedSnap = initialDispatchAt > 0 ? now - initialDispatchAt : 0;
+      const wallExpiredSnap =
+        wallElapsedSnap >= maxPreAckWallMs || hardElapsedSnap >= preAckHardCeilingMs;
       if (
         sendInitiated &&
         dispatchState === "dispatched" &&
@@ -3637,7 +3816,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
         !watchdogTriggered &&
         (wallExpiredSnap ||
           (!snap.hasStop &&
-            !assistantItems.some((a) => !preExistingIds.has(a.id) && isActiveNewAssistant(a)) &&
+            !hasAnyNewAssistant &&
             Math.max(dispatchAt, stopDisappearedAt) > 0 &&
             now - Math.max(dispatchAt, stopDisappearedAt) >= this.postDispatchAckTimeoutMs))
       ) {
@@ -3887,7 +4066,11 @@ export class ChromeCdpMuseTransport implements MuseTransport {
         onBeforeClickSend: () => {
           sendInitiated = true;
           dispatchState = "dispatched";
-          dispatchAt = Date.now();
+          const nowSend = Date.now();
+          dispatchAt = nowSend;
+          if (initialDispatchAt === 0) {
+            initialDispatchAt = nowSend;
+          }
           startWatchdogTimer();
           cb.onSendStarted?.({ threadId: resolvedThreadId, vmId: "chrome-cdp" });
         },
@@ -3950,6 +4133,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       await client.send("Runtime.removeBinding", { name: DOM_BINDING_NAME }).catch(() => {});
     }
     } finally {
+      this.lastActivityAt = Date.now();
       this.resumeIdleWatchAfterTurn();
     }
   }

@@ -2653,22 +2653,56 @@ export class AgentSessionManager {
       startedAt,
     });
 
-    // Auto-title on first turn when the title is still a default OR was derived
-    // from the prompt itself (older FE bundles / API clients send the truncated
-    // prompt as the title at creation). A genuinely custom name is left alone.
-    const cleanedPrompt = params.prompt.replace(/\s+/g, " ").trim();
-    const truncatedPrompt =
-      cleanedPrompt.length > 60 ? `${cleanedPrompt.slice(0, 60)}…` : cleanedPrompt;
+    // Auto-title on the first effective user turn (or retry after all earlier user
+    // turns failed/aborted) when the title is still a default or a prompt-derived
+    // placeholder. A genuinely custom name or title set prior to error is left alone.
+    const formatPromptPlaceholder = (raw: string): string => {
+      const c = raw.replace(/\s+/g, " ").trim();
+      return c.length > 60 ? `${c.slice(0, 60)}…` : c;
+    };
+    const truncatedPrompt = formatPromptPlaceholder(params.prompt);
+    let isEffectiveFirstUserTurn = false;
+    let priorPromptPlaceholders: Set<string> | null = null;
+    if (trigger === "user" && session.sessionType !== "sub" && !session.titleLocked) {
+      if (storedTurn.seq === 1) {
+        isEffectiveFirstUserTurn = true;
+      } else {
+        const priorTurns = (getPriorDetail()?.turns ?? []).filter(
+          (t) => t.id !== turnId && t.seq < storedTurn.seq,
+        );
+        const hasPriorNonFailedUserTurn = priorTurns.some(
+          (t) =>
+            (t.trigger ?? "user") === "user" &&
+            t.status !== "error" &&
+            t.status !== "aborted",
+        );
+        isEffectiveFirstUserTurn = !hasPriorNonFailedUserTurn;
+        if (isEffectiveFirstUserTurn) {
+          priorPromptPlaceholders = new Set(
+            priorTurns
+              .filter((t) => (t.trigger ?? "user") === "user")
+              .map((t) => formatPromptPlaceholder(t.prompt))
+              .filter(Boolean),
+          );
+        }
+      }
+    }
     const titleIsAuto =
       !session.titleLocked &&
       (DEFAULT_UNTITLED.has(session.title) ||
         session.title.startsWith("Session ") ||
-        (truncatedPrompt.length > 0 && session.title === truncatedPrompt));
+        (truncatedPrompt.length > 0 && session.title === truncatedPrompt) ||
+        Boolean(priorPromptPlaceholders?.has(session.title)));
     let codexTitlePlaceholder: string | undefined;
     let claudeTitlePlaceholder: string | undefined;
     let openAiCompatTitlePlaceholder: string | undefined;
     let museTitlePlaceholder: string | undefined;
-    if (trigger === "user" && storedTurn.seq === 1 && titleIsAuto && session.sessionType !== "sub") {
+    if (
+      trigger === "user" &&
+      isEffectiveFirstUserTurn &&
+      titleIsAuto &&
+      session.sessionType !== "sub"
+    ) {
       const autoTitle = truncatedPrompt || session.title;
       this.repo.updateSession(session.id, { title: autoTitle, lastMessageAt: startedAt });
       this.broadcast({

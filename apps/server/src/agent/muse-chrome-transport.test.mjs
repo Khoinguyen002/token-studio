@@ -5870,3 +5870,604 @@ test("Delivery not confirmed alert: bridge extraction excludes alert from prompt
   assert.ok(rStale.elapsedMs < 1800, `expected fast reload + fail-fast, took ${rStale.elapsedMs}ms`);
 });
 
+test("Auto-reload tab on idle timeout, after Delivery not confirmed, and when DOM already has delivery error", async () => {
+  const tid = "99999999-1111-4222-8333-444444444444";
+  let curPath = `/thread/${tid}`;
+  let curUrl = `https://muse.ai${curPath}`;
+  let bridgeToken = "";
+  let lastEmit = null;
+  let reloadCalls = 0;
+  let preReloadMarker = null;
+  let domHasDeliveryError = false;
+  let failNextSend = false;
+  let sent = false;
+  let latestSnap = null;
+
+  const makeSnap = (over = {}) => ({
+    bridgeToken,
+    url: curUrl,
+    path: curPath,
+    threadId: tid,
+    routeKey: "thread",
+    slotState: "closed",
+    hasStop: false,
+    hasLogin: false,
+    connStatus: "",
+    unreadCount: 0,
+    userItems: [],
+    assistantItems: [],
+    sidebarRows: [],
+    switcherUnread: false,
+    ...over,
+  });
+
+  const srv = await createFakeCdpServer({
+    getUrl: () => curUrl,
+    onCommand: (method, params, { emit }) => {
+      lastEmit = emit;
+      if (method === "Page.reload") {
+        reloadCalls += 1;
+        preReloadMarker = null;
+        domHasDeliveryError = false;
+        setTimeout(() => emit("Page.frameNavigated", { frame: { url: curUrl } }), 20);
+        return {};
+      }
+      if (method === "Runtime.evaluate") {
+        const expr = params.expression || "";
+        const mm = expr.match(/window\.__kstudio_pre_reload_marker = "([a-f0-9]+)"/);
+        if (mm) {
+          preReloadMarker = mm[1];
+          return { result: { value: true } };
+        }
+        if (expr.includes("window.__kstudio_pre_reload_marker ?? null")) {
+          return { result: { value: preReloadMarker } };
+        }
+        if (expr.includes("shellReady") && expr.includes("hasComposeBtn")) {
+          return {
+            result: {
+              value: {
+                url: curUrl,
+                path: curPath,
+                hasLogin: false,
+                shellReady: true,
+                hasTextarea: true,
+                hasComposeBtn: true,
+                routeKey: "thread",
+                msgCount: 0,
+                hasStop: false,
+                hasDeliveryError: domHasDeliveryError,
+              },
+            },
+          };
+        }
+        if (expr.includes("__kstudio_muse_bridge_cleanup") && !expr.includes("if (typeof window.__kstudio_muse_bridge_cleanup === 'function')")) {
+          const tm = expr.match(/"bridgeToken":"([a-f0-9]+)"/);
+          if (tm) bridgeToken = tm[1];
+          latestSnap = makeSnap();
+          return { result: { value: latestSnap } };
+        }
+        if (expr.includes("HTMLTextAreaElement.prototype")) {
+          sent = false;
+          return { result: { value: { ok: true, msgCount: 0 } } };
+        }
+        if (expr.includes("__kstudio_wait_send_ready")) return { result: { value: true } };
+        if (expr.includes("__kstudio_check_send_accepted")) {
+          return {
+            result: {
+              value: sent
+                ? { status: "accepted" }
+                : { status: "pending", taMissing: false, msgCount: 0, msgCountIncreased: false, slotOpen: true, sendEnabled: true, draftMatches: true, hasRect: true, x: 100, y: 100 },
+            },
+          };
+        }
+        if (expr.includes("chat_send_message") && expr.includes(".click()")) {
+          sent = true;
+          const shouldFail = failNextSend;
+          failNextSend = false;
+          setTimeout(() => {
+            if (shouldFail) {
+              latestSnap = makeSnap({
+                userItems: [{ id: "u-err-r", busy: false, textPreview: "ping", textLen: 4, deliveryError: "Delivery not confirmed" }],
+              });
+            } else {
+              latestSnap = makeSnap({
+                userItems: [{ id: "u-ok-r", busy: false, textPreview: "ping", textLen: 4 }],
+                assistantItems: [{ id: "a-ok-r", turnId: null, busy: false, streaming: false, markdown: "pong", imageSrcs: [] }],
+              });
+            }
+            lastEmit?.("Runtime.bindingCalled", {
+              name: "__kstudio_dom_event",
+              payload: JSON.stringify(latestSnap),
+            });
+          }, 30);
+          return { result: { value: true } };
+        }
+        if (expr.includes("__kstudio_muse_snapshot")) return { result: { value: latestSnap ?? makeSnap() } };
+        return { result: { value: { url: curUrl, title: "Chat — Muse" } } };
+      }
+      return {};
+    },
+  });
+
+  try {
+    // (i) Idle timeout triggers Page.reload on existing thread
+    const tIdle = new ChromeCdpMuseTransport({
+      cdpUrl: srv.cdpUrl,
+      accountId: "acc-reload-idle",
+      settleQuietMs: 50,
+      idleReloadMs: 80,
+      postDispatchAckTimeoutMs: 500,
+    });
+    try {
+      await tIdle.runTurn({ threadId: tid, prompt: "ping", signal: AbortSignal.timeout(4000) }, {});
+      assert.equal(reloadCalls, 0);
+      await delay(120);
+      await tIdle.runTurn({ threadId: tid, prompt: "ping", signal: AbortSignal.timeout(4000) }, {});
+      assert.equal(reloadCalls, 1, "should reload after idleReloadMs");
+    } finally {
+      await tIdle.close();
+    }
+
+    // (ii) Delivery not confirmed marks needsReloadBeforeNextTurn even when idleReloadMs is long
+    reloadCalls = 0;
+    const tAfterErr = new ChromeCdpMuseTransport({
+      cdpUrl: srv.cdpUrl,
+      accountId: "acc-reload-err",
+      settleQuietMs: 50,
+      idleReloadMs: 60_000,
+      postDispatchAckTimeoutMs: 500,
+    });
+    try {
+      failNextSend = true;
+      const err1 = await tAfterErr
+        .runTurn({ threadId: tid, prompt: "ping", signal: AbortSignal.timeout(4000) }, {})
+        .then(() => null, (e) => e);
+      assert.match(String(err1), /Delivery not confirmed/i);
+      assert.equal(reloadCalls, 0);
+      await tAfterErr.runTurn({ threadId: tid, prompt: "ping", signal: AbortSignal.timeout(4000) }, {});
+      assert.equal(reloadCalls, 1, "next turn after deliveryError must reload");
+    } finally {
+      await tAfterErr.close();
+    }
+
+    // (iii) Fresh transport instance reloads if DOM already hasDeliveryError
+    reloadCalls = 0;
+    domHasDeliveryError = true;
+    const tDom = new ChromeCdpMuseTransport({
+      cdpUrl: srv.cdpUrl,
+      accountId: "acc-reload-dom",
+      settleQuietMs: 50,
+      idleReloadMs: 60_000,
+      postDispatchAckTimeoutMs: 500,
+    });
+    try {
+      await tDom.runTurn({ threadId: tid, prompt: "ping", signal: AbortSignal.timeout(4000) }, {});
+      assert.equal(reloadCalls, 1, "fresh transport must reload when DOM already shows delivery error");
+    } finally {
+      await tDom.close();
+    }
+  } finally {
+    await srv.close();
+  }
+});
+
+test("Watchdog hard ceiling stops infinite hasStop resets, clicks Stop, and forces reload on next turn", async () => {
+  const tid = "99999999-2222-4333-8444-555555555555";
+  const curUrl = `https://muse.ai/thread/${tid}`;
+  let bridgeToken = "";
+  let stopClicks = 0;
+  let reloadCalls = 0;
+  let preReloadMarker = null;
+  let stuckStop = true;
+  let lastEmit = null;
+  let sent = false;
+  let latestSnap = null;
+
+  const makeSnap = (over = {}) => ({
+    bridgeToken,
+    url: curUrl,
+    path: `/thread/${tid}`,
+    threadId: tid,
+    routeKey: "thread",
+    slotState: "closed",
+    hasStop: stuckStop,
+    hasLogin: false,
+    connStatus: "",
+    unreadCount: 0,
+    userItems: stuckStop
+      ? [{ id: "u-stuck", busy: true, textPreview: "stuck prompt", textLen: 12 }]
+      : [],
+    assistantItems: [],
+    sidebarRows: [],
+    switcherUnread: false,
+    ...over,
+  });
+
+  const srv = await createFakeCdpServer({
+    getUrl: () => curUrl,
+    onCommand: (method, params, { emit }) => {
+      lastEmit = emit;
+      if (method === "Page.reload") {
+        reloadCalls += 1;
+        preReloadMarker = null;
+        stuckStop = false;
+        setTimeout(() => emit("Page.frameNavigated", { frame: { url: curUrl } }), 20);
+        return {};
+      }
+      if (method === "Runtime.evaluate") {
+        const expr = params.expression || "";
+        const mm = expr.match(/window\.__kstudio_pre_reload_marker = "([a-f0-9]+)"/);
+        if (mm) {
+          preReloadMarker = mm[1];
+          return { result: { value: true } };
+        }
+        if (expr.includes("window.__kstudio_pre_reload_marker ?? null")) {
+          return { result: { value: preReloadMarker } };
+        }
+        if (expr.includes("shellReady") && expr.includes("hasComposeBtn")) {
+          return {
+            result: {
+              value: {
+                url: curUrl,
+                path: `/thread/${tid}`,
+                hasLogin: false,
+                shellReady: true,
+                hasTextarea: true,
+                hasComposeBtn: true,
+                routeKey: "thread",
+                msgCount: 0,
+                hasStop: false,
+              },
+            },
+          };
+        }
+        if (expr.includes("__kstudio_muse_bridge_cleanup") && !expr.includes("if (typeof window.__kstudio_muse_bridge_cleanup === 'function')")) {
+          const tm = expr.match(/"bridgeToken":"([a-f0-9]+)"/);
+          if (tm) bridgeToken = tm[1];
+          latestSnap = makeSnap({ hasStop: false, userItems: [] });
+          return { result: { value: latestSnap } };
+        }
+        if (expr.includes("HTMLTextAreaElement.prototype")) {
+          sent = false;
+          return { result: { value: { ok: true, msgCount: 0 } } };
+        }
+        if (expr.includes("__kstudio_wait_send_ready")) return { result: { value: true } };
+        if (expr.includes("__kstudio_check_send_accepted")) {
+          return {
+            result: {
+              value: sent
+                ? { status: "accepted" }
+                : { status: "pending", taMissing: false, msgCount: 0, msgCountIncreased: false, slotOpen: true, sendEnabled: true, draftMatches: true, hasRect: true, x: 100, y: 100 },
+            },
+          };
+        }
+        if (expr.includes("chat_stop_response") && expr.includes(".click()")) {
+          stopClicks += 1;
+          stuckStop = false;
+          latestSnap = makeSnap({ hasStop: false, userItems: [] });
+          return { result: { value: true } };
+        }
+        if (expr.includes("chat_stop_response")) {
+          return { result: { value: stuckStop } };
+        }
+        if (expr.includes("chat_send_message") && expr.includes(".click()")) {
+          sent = true;
+          setTimeout(() => {
+            latestSnap = stuckStop
+              ? makeSnap()
+              : makeSnap({
+                  hasStop: false,
+                  userItems: [{ id: "u-ok", busy: false, textPreview: "stuck prompt", textLen: 12 }],
+                  assistantItems: [{ id: "a-ok", turnId: null, busy: false, streaming: false, markdown: "recovered", imageSrcs: [] }],
+                });
+            lastEmit?.("Runtime.bindingCalled", {
+              name: "__kstudio_dom_event",
+              payload: JSON.stringify(latestSnap),
+            });
+          }, 30);
+          return { result: { value: true } };
+        }
+        if (expr.includes("__kstudio_muse_snapshot")) return { result: { value: latestSnap ?? makeSnap() } };
+        return { result: { value: { url: curUrl, title: "Chat — Muse" } } };
+      }
+      return {};
+    },
+  });
+
+  const t = new ChromeCdpMuseTransport({
+    cdpUrl: srv.cdpUrl,
+    accountId: "acc-hard-ceiling",
+    settleQuietMs: 50,
+    idleReloadMs: 60_000,
+    postDispatchAckTimeoutMs: 180,
+  });
+  try {
+    const t0 = Date.now();
+    const err = await t
+      .runTurn({ threadId: tid, prompt: "stuck prompt", signal: AbortSignal.timeout(5000) }, {})
+      .then(() => null, (e) => e);
+    const elapsed = Date.now() - t0;
+    assert.ok(err, "expected hard ceiling timeout error");
+    assert.match(String(err), /không xác định.*tránh gửi trùng/i);
+    assert.ok(elapsed < 3500, `hard ceiling took too long: ${elapsed}ms`);
+    assert.ok(stopClicks >= 1, "should click Stop when hard ceiling hits with hasStop stuck");
+
+    const okRes = await t.runTurn({ threadId: tid, prompt: "stuck prompt", signal: AbortSignal.timeout(4000) }, {});
+    assert.equal(reloadCalls, 1, "next turn after hard ceiling must reload");
+    assert.equal(okRes.text, "recovered");
+  } finally {
+    await t.close();
+    await srv.close();
+  }
+});
+
+test("Post-optimistic-ack deliveryError & aria-busy demotion revoke confirmation and MCP lease admission", async () => {
+  const tid = "99999999-3333-4444-8555-666666666666";
+  const curUrl = `https://muse.ai/thread/${tid}`;
+  let mode = "dnc"; // "dnc" | "busy" | "lease"
+  let bridgeToken = "";
+  let reloadCalls = 0;
+  let preReloadMarker = null;
+  let lastEmit = null;
+  let latestSnap = null;
+  let sentCount = 0;
+  let sent = false;
+
+  const makeSnap = (over = {}) => ({
+    bridgeToken,
+    url: curUrl,
+    path: `/thread/${tid}`,
+    threadId: tid,
+    routeKey: "thread",
+    slotState: "closed",
+    hasStop: false,
+    hasLogin: false,
+    connStatus: "",
+    unreadCount: 0,
+    userItems: [],
+    assistantItems: [],
+    sidebarRows: [],
+    switcherUnread: false,
+    ...over,
+  });
+
+  const srv = await createFakeCdpServer({
+    getUrl: () => curUrl,
+    onCommand: (method, params, { emit }) => {
+      lastEmit = emit;
+      if (method === "Page.reload") {
+        reloadCalls += 1;
+        preReloadMarker = null;
+        setTimeout(() => emit("Page.frameNavigated", { frame: { url: curUrl } }), 20);
+        return {};
+      }
+      if (method === "Runtime.evaluate") {
+        const expr = params.expression || "";
+        const mm = expr.match(/window\.__kstudio_pre_reload_marker = "([a-f0-9]+)"/);
+        if (mm) {
+          preReloadMarker = mm[1];
+          return { result: { value: true } };
+        }
+        if (expr.includes("window.__kstudio_pre_reload_marker ?? null")) {
+          return { result: { value: preReloadMarker } };
+        }
+        if (expr.includes("shellReady") && expr.includes("hasComposeBtn")) {
+          return {
+            result: {
+              value: {
+                url: curUrl,
+                path: `/thread/${tid}`,
+                hasLogin: false,
+                shellReady: true,
+                hasTextarea: true,
+                hasComposeBtn: true,
+                routeKey: "thread",
+                msgCount: 0,
+                hasStop: false,
+              },
+            },
+          };
+        }
+        if (expr.includes("__kstudio_muse_bridge_cleanup") && !expr.includes("if (typeof window.__kstudio_muse_bridge_cleanup === 'function')")) {
+          const tm = expr.match(/"bridgeToken":"([a-f0-9]+)"/);
+          if (tm) bridgeToken = tm[1];
+          latestSnap = makeSnap();
+          return { result: { value: latestSnap } };
+        }
+        if (expr.includes("HTMLTextAreaElement.prototype")) {
+          sent = false;
+          return { result: { value: { ok: true, msgCount: 0 } } };
+        }
+        if (expr.includes("__kstudio_wait_send_ready")) return { result: { value: true } };
+        if (expr.includes("__kstudio_check_send_accepted")) {
+          return {
+            result: {
+              value: sent
+                ? { status: "accepted" }
+                : { status: "pending", taMissing: false, msgCount: 0, msgCountIncreased: false, slotOpen: true, sendEnabled: true, draftMatches: true, hasRect: true, x: 100, y: 100 },
+            },
+          };
+        }
+        if (expr.includes("chat_stop_response") && expr.includes(".click()")) {
+          if (latestSnap?.hasStop) latestSnap = { ...latestSnap, hasStop: false };
+          return { result: { value: true } };
+        }
+        if (expr.includes("chat_stop_response")) {
+          return { result: { value: Boolean(latestSnap?.hasStop) } };
+        }
+        if (expr.includes("chat_send_message") && expr.includes(".click()")) {
+          sent = true;
+          sentCount += 1;
+          const runNum = sentCount;
+          if (mode === "dnc" && runNum === 1) {
+            setTimeout(() => {
+              latestSnap = makeSnap({
+                userItems: [{ id: "u-opt-1", busy: false, textPreview: "post ack test", textLen: 13 }],
+              });
+              lastEmit?.("Runtime.bindingCalled", { name: "__kstudio_dom_event", payload: JSON.stringify(latestSnap) });
+            }, 30);
+            setTimeout(() => {
+              latestSnap = makeSnap({
+                hasStop: false,
+                userItems: [{ id: "u-opt-1", busy: false, textPreview: "post ack test", textLen: 13, deliveryError: "Delivery not confirmed" }],
+              });
+              lastEmit?.("Runtime.bindingCalled", { name: "__kstudio_dom_event", payload: JSON.stringify(latestSnap) });
+            }, 90);
+          } else if (mode === "dnc" && runNum === 2) {
+            setTimeout(() => {
+              latestSnap = makeSnap({
+                userItems: [{ id: "u-ok-2", busy: false, textPreview: "post ack test", textLen: 13 }],
+                assistantItems: [{ id: "a-ok-2", turnId: null, busy: false, streaming: false, markdown: "done", imageSrcs: [] }],
+              });
+              lastEmit?.("Runtime.bindingCalled", { name: "__kstudio_dom_event", payload: JSON.stringify(latestSnap) });
+            }, 30);
+          } else if (mode === "busy" || mode === "lease") {
+            setTimeout(() => {
+              latestSnap = makeSnap({
+                userItems: [{ id: "u-busy-1", busy: false, textPreview: "post ack test", textLen: 13 }],
+              });
+              lastEmit?.("Runtime.bindingCalled", { name: "__kstudio_dom_event", payload: JSON.stringify(latestSnap) });
+            }, 30);
+            setTimeout(() => {
+              latestSnap = makeSnap({
+                hasStop: true,
+                userItems: [{ id: "u-busy-1", busy: true, textPreview: "post ack test", textLen: 13 }],
+              });
+              lastEmit?.("Runtime.bindingCalled", { name: "__kstudio_dom_event", payload: JSON.stringify(latestSnap) });
+            }, 90);
+          }
+          return { result: { value: true } };
+        }
+        if (expr.includes("__kstudio_muse_snapshot")) return { result: { value: latestSnap ?? makeSnap() } };
+        return { result: { value: { url: curUrl, title: "Chat — Muse" } } };
+      }
+      return {};
+    },
+  });
+
+  try {
+    // Part C(i): post-optimistic-ack Delivery not confirmed revokes confirmation & triggers reload next turn
+    const acksDnc = [];
+    const tDnc = new ChromeCdpMuseTransport({
+      cdpUrl: srv.cdpUrl,
+      accountId: "acc-post-dnc",
+      settleQuietMs: 50,
+      idleReloadMs: 60_000,
+      postDispatchAckTimeoutMs: 500,
+    });
+    try {
+      const err = await tDnc
+        .runTurn(
+          { threadId: tid, prompt: "post ack test", signal: AbortSignal.timeout(4000) },
+          { onUserMessageAck: (a) => acksDnc.push(a) },
+        )
+        .then(() => null, (e) => e);
+      assert.match(String(err), /Delivery not confirmed/i);
+      assert.equal(acksDnc.some((a) => a.confirmed === true), true);
+      assert.equal(acksDnc[acksDnc.length - 1].confirmed, false);
+      await tDnc.runTurn({ threadId: tid, prompt: "post ack test", signal: AbortSignal.timeout(4000) }, {});
+      assert.equal(reloadCalls, 1, "post-ack deliveryError must schedule reload for next turn");
+    } finally {
+      await tDnc.close();
+    }
+
+    // Part C(ii): aria-busy flip after optimistic ack demotes confirmation & watchdog cuts cleanly
+    mode = "busy";
+    const acksBusy = [];
+    const tBusy = new ChromeCdpMuseTransport({
+      cdpUrl: srv.cdpUrl,
+      accountId: "acc-post-busy",
+      settleQuietMs: 50,
+      idleReloadMs: 60_000,
+      postDispatchAckTimeoutMs: 180,
+    });
+    try {
+      const err = await tBusy
+        .runTurn(
+          { threadId: tid, prompt: "post ack test", signal: AbortSignal.timeout(5000) },
+          { onUserMessageAck: (a) => acksBusy.push(a) },
+        )
+        .then(() => null, (e) => e);
+      assert.match(String(err), /không xác định.*tránh gửi trùng/i);
+      assert.equal(acksBusy.some((a) => a.confirmed === true), true);
+      assert.equal(acksBusy[acksBusy.length - 1].confirmed, false);
+    } finally {
+      await tBusy.close();
+    }
+
+    // Part D: MuseService revokes MCP admission on confirmed: false before any MCP call
+    mode = "lease";
+    const dir = mkdtempSync(path.join(tmpdir(), "ts-muse-revoke-"));
+    const db = openStudioDatabase(path.join(dir, "studio.db"));
+    const service = new MuseService({
+      configDir: dir,
+      db,
+      token: GLOBAL_TOKEN,
+      allowedHostSet: new Set([HOST]),
+      sf: { fsRequest: async () => ({ ok: false, error: "unused" }) },
+      transportFactory: (accId) =>
+        new ChromeCdpMuseTransport({
+          cdpUrl: srv.cdpUrl,
+          accountId: accId,
+          settleQuietMs: 50,
+          idleReloadMs: 60_000,
+          postDispatchAckTimeoutMs: 5000,
+        }),
+    });
+    const app = new Hono();
+    service.registerApiRoutes(app);
+    app.all("/muse-mcp", (c) => service.handleMcpRequest(c));
+    const mcpCall = (token, body) =>
+      app.request("/muse-mcp", {
+        method: "POST",
+        headers: { host: HOST, "content-type": "application/json", authorization: `Bearer ${token}` },
+        body: JSON.stringify(body),
+      });
+    try {
+      const created = await (
+        await app.request("/api/muse/accounts", {
+          method: "POST",
+          headers: { host: HOST, "content-type": "application/json" },
+          body: JSON.stringify({ label: "RevokeTest", transport: "chrome-cdp", cdpUrl: srv.cdpUrl }),
+        })
+      ).json();
+      const accId = created.account.id;
+      const tok = (
+        await (await app.request(`/api/muse/accounts/${accId}/token/reveal`, { method: "POST", headers: { host: HOST } })).json()
+      ).token;
+      const ctrl = new AbortController();
+      const turnPromise = service.runTurn({
+        sessionId: "s-rev-1",
+        turnId: "t-rev-1",
+        accountId: accId,
+        externalSessionId: tid,
+        node: "vps",
+        base: "proj",
+        projectId: "p-rev",
+        projectName: "Revoke",
+        prompt: "post ack test",
+        writable: false,
+        fullSystemPromptContext: "Rule",
+        sf: { fsRequest: async () => ({ ok: false, error: "unused" }) },
+        emit: () => {},
+        signal: ctrl.signal,
+      });
+      await delay(180);
+      const denied = await (
+        await mcpCall(tok, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "studio_get_context", arguments: {} } })
+      ).json();
+      assert.equal(denied.result.isError, true);
+      assert.match(denied.result.content[0].text, /No active K Studio/i);
+      ctrl.abort();
+      await turnPromise.catch(() => {});
+    } finally {
+      await service.close?.();
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  } finally {
+    await srv.close();
+  }
+});
+
+
