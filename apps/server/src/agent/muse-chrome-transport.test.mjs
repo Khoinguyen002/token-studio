@@ -12,8 +12,10 @@ import {
   ChromeCdpMuseTransport,
   MUSE_DOM_SELECTORS,
   MuseChromeCheckpointError,
+  computeStableDelta,
 } from "../../dist/agent/muse-chrome-transport.js";
 import { MuseService, MuseThreadNotFoundError } from "../../dist/agent/muse.js";
+import { resolveMuseMcpContext } from "../../dist/extensions/manager.js";
 
 const HOST = "agent.dounus.id.vn";
 const GLOBAL_TOKEN = "global_legacy_muse_token_0123456789abcdef";
@@ -1606,7 +1608,8 @@ test("H1/M5/M6/M7/L2: writable handshake, partial include ETag, busy PATCH 409, 
       signal: new AbortController().signal,
     });
 
-    // L2: missing onSessionTitle returns error
+    // L2/Fix #3: missing onSessionTitle returns applied: false (reason: title_already_set) for valid titles,
+    // while empty/invalid titles and subagent turns still return isError: true.
     turnHook = async () => {
       const noCb = await (
         await mcpCall(tok, {
@@ -1616,7 +1619,22 @@ test("H1/M5/M6/M7/L2: writable handshake, partial include ETag, busy PATCH 409, 
           params: { name: "studio_set_title", arguments: { title: "NoCb" } },
         })
       ).json();
-      assert.equal(noCb.result.isError, true);
+      assert.equal(noCb.result.isError, false);
+      const parsedNoCb = JSON.parse(noCb.result.content[0].text);
+      assert.equal(parsedNoCb.ok, true);
+      assert.equal(parsedNoCb.applied, false);
+      assert.equal(parsedNoCb.reason, "title_already_set");
+      assert.equal(parsedNoCb.title, "NoCb");
+
+      const emptyTitle = await (
+        await mcpCall(tok, {
+          jsonrpc: "2.0",
+          id: 91,
+          method: "tools/call",
+          params: { name: "studio_set_title", arguments: { title: "   " } },
+        })
+      ).json();
+      assert.equal(emptyTitle.result.isError, true);
       return { threadId: "t-w-2", text: "ok" };
     };
     await service.runTurn({
@@ -1629,6 +1647,34 @@ test("H1/M5/M6/M7/L2: writable handshake, partial include ETag, busy PATCH 409, 
       projectName: "WriteProj",
       prompt: "no cb",
       writable: false,
+      sf: { fsRequest: async () => ({ ok: false, error: "unused" }) },
+      emit: () => {},
+      signal: new AbortController().signal,
+    });
+
+    turnHook = async () => {
+      const subRes = await (
+        await mcpCall(tok, {
+          jsonrpc: "2.0",
+          id: 92,
+          method: "tools/call",
+          params: { name: "studio_set_title", arguments: { title: "SubTitle" } },
+        })
+      ).json();
+      assert.equal(subRes.result.isError, true);
+      return { threadId: "t-w-sub", text: "ok" };
+    };
+    await service.runTurn({
+      sessionId: "s-w-sub",
+      turnId: "turn-w-sub",
+      accountId: accId,
+      node: "vps",
+      base: "proj",
+      projectId: "proj-w",
+      projectName: "WriteProj",
+      prompt: "sub title",
+      writable: false,
+      isSubagent: true,
       sf: { fsRequest: async () => ({ ok: false, error: "unused" }) },
       emit: () => {},
       signal: new AbortController().signal,
@@ -3167,5 +3213,459 @@ test("N1/H2/H5/L2: Stop-before-ACK waits without retry, new-thread redirect reje
       await transport.close();
       await srv.close();
     }
+  }
+});
+
+test("Fix #1A: serializeCodeBlock preserves mixed .chl-line and unhighlighted streaming nodes without double newlines", async () => {
+  let capturedSnap = null;
+  const srv = await createFakeCdpServer({
+    onCommand: (method, params) => {
+      if (
+        method === "Runtime.evaluate" &&
+        params.expression.includes("__kstudio_muse_bridge_cleanup") &&
+        !params.expression.includes("if (typeof window.__kstudio_muse_bridge_cleanup === 'function')")
+      ) {
+        const el = (tag, attrs = {}, children = [], textVal = "") => {
+          const node = {
+            nodeType: 1,
+            tagName: tag.toUpperCase(),
+            attributes: { ...attrs },
+            className: attrs.class || "",
+            childNodes: [...children],
+            get children() {
+              return this.childNodes.filter((c) => c.nodeType === 1);
+            },
+            nextElementSibling: null,
+            previousElementSibling: null,
+            parentElement: null,
+            hasAttribute: (k) => k in node.attributes,
+            getAttribute: (k) => (k in node.attributes ? node.attributes[k] : null),
+            setAttribute: (k, v) => {
+              node.attributes[k] = String(v);
+              if (k === "class") node.className = String(v);
+            },
+            contains(other) {
+              let cur = other;
+              while (cur) {
+                if (cur === this) return true;
+                cur = cur.parentElement;
+              }
+              return false;
+            },
+            get textContent() {
+              if (textVal) return textVal;
+              return this.childNodes.map((c) => c.textContent ?? c.nodeValue ?? "").join("");
+            },
+            get innerText() {
+              return this.textContent;
+            },
+            closest: () => null,
+            remove() {
+              const p = this.parentElement;
+              if (!p) return;
+              p.childNodes = p.childNodes.filter((c) => c !== this);
+              p._relink?.();
+              this.parentElement = null;
+            },
+            _relink() {
+              const els = this.children;
+              for (let i = 0; i < els.length; i++) {
+                els[i].parentElement = this;
+                els[i].previousElementSibling = els[i - 1] ?? null;
+                els[i].nextElementSibling = els[i + 1] ?? null;
+              }
+            },
+            cloneNode() {
+              return el(
+                tag,
+                { ...this.attributes },
+                this.childNodes.map((c) =>
+                  c.nodeType === 3 ? { nodeType: 3, nodeValue: c.nodeValue } : c.cloneNode(),
+                ),
+                textVal,
+              );
+            },
+            querySelectorAll(sel) {
+              const out = [];
+              const walk = (n) => {
+                for (const c of n.children || []) {
+                  if (sel === ".chl-line" && (c.className || "").split(/\s+/).includes("chl-line")) out.push(c);
+                  if (sel === "[data-copy-exclude]" && c.hasAttribute("data-copy-exclude")) out.push(c);
+                  if (sel === "[aria-busy]" && c.hasAttribute("aria-busy")) out.push(c);
+                  walk(c);
+                }
+              };
+              walk(node);
+              return out;
+            },
+            querySelector(sel) {
+              const walkFind = (n, pred) => {
+                for (const c of n.children || []) {
+                  if (pred(c)) return c;
+                  const deep = walkFind(c, pred);
+                  if (deep) return deep;
+                }
+                return null;
+              };
+              if (sel === "pre") return walkFind(this, (c) => c.tagName === "PRE");
+              if (sel === "code") return walkFind(this, (c) => c.tagName === "CODE");
+              if (sel === "[data-lang]") return walkFind(this, (c) => c.hasAttribute("data-lang"));
+              if (sel === ":scope > pre") return this.children.find((c) => c.tagName === "PRE") ?? null;
+              if (sel === '[data-hatch-assistant-message-body="true"]') {
+                return walkFind(this, (c) => c.hasAttribute("data-hatch-assistant-message-body"));
+              }
+              if (sel === '[data-hatch-plain-text="true"]') {
+                return walkFind(this, (c) => c.hasAttribute("data-hatch-plain-text"));
+              }
+              return null;
+            },
+          };
+          node._relink();
+          return node;
+        };
+        const txt = (v) => ({ nodeType: 3, nodeValue: v, textContent: v });
+
+        const mixedTs = el("div", { "data-hatch-code-block": "true", "data-lang": "typescript" }, [
+          el("pre", { class: "chl" }, [
+            el("code", {}, [
+              el("span", { class: "chl-line" }, [txt('const name: string = "token-studio";')]),
+              el("span", {}, [txt('const version: string = "0.1.0";')]),
+            ]),
+          ]),
+        ]);
+        const sepJs = el("div", { "data-hatch-code-block": "true", "data-lang": "js" }, [
+          el("pre", { class: "chl" }, [
+            el("code", {}, [
+              el("span", { class: "chl-line" }, [txt("const a = 1;")]),
+              txt("\n"),
+              el("span", { class: "chl-line" }, []),
+              txt("\n"),
+              el("span", { class: "chl-line" }, [txt("const b = 2;")]),
+            ]),
+          ]),
+        ]);
+        const msgMixed = el("div", { "data-message-item": "true", "data-message-role": "assistant", "data-message-id": "a-mixed" }, [
+          el("div", { "data-hatch-assistant-message-body": "true" }, [mixedTs, sepJs]),
+        ]);
+        const sandbox = {
+          window: {},
+          location: { href: "https://muse.ai/thread/mix1", pathname: "/thread/mix1" },
+          URL,
+          document: {
+            body: {},
+            documentElement: {},
+            querySelector: () => null,
+            querySelectorAll: (s) => (s === '[data-message-item="true"]' ? [msgMixed] : []),
+          },
+          MutationObserver: class {
+            observe() {}
+            disconnect() {}
+          },
+          setTimeout,
+          clearTimeout,
+        };
+        capturedSnap = vm.runInNewContext(params.expression, sandbox);
+        return { result: { value: capturedSnap } };
+      }
+      if (method === "Runtime.evaluate" && params.expression.includes("__kstudio_muse_snapshot")) {
+        return { result: { value: capturedSnap } };
+      }
+      if (method === "Runtime.evaluate" && !params.expression.includes("shellReady") && params.expression.includes("Boolean(document.querySelector") && params.expression.includes("hatch-composer-stop-button")) {
+        return { result: { value: false } };
+      }
+      return { result: { value: { url: "https://muse.ai/thread/mix1", path: "/thread/mix1", hasLogin: false, shellReady: true, hasTextarea: true, hasComposeBtn: false, routeKey: "thread", msgCount: 0, hasStop: false } } };
+    },
+  });
+
+  const transport = new ChromeCdpMuseTransport({ cdpUrl: srv.cdpUrl, accountId: "acc-mixed-code", settleQuietMs: 50 });
+  try {
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 100);
+    await assert.rejects(() => transport.runTurn({ threadId: "mix1", prompt: "test", signal: ac.signal }, {}));
+    const item = capturedSnap.assistantItems.find((a) => a.id === "a-mixed");
+    assert.ok(
+      item.markdown.includes(
+        '```typescript\nconst name: string = "token-studio";\nconst version: string = "0.1.0";\n```',
+      ),
+      `unexpected ts markdown: ${JSON.stringify(item.markdown)}`,
+    );
+    assert.ok(
+      item.markdown.includes("```js\nconst a = 1;\n\nconst b = 2;\n```"),
+      `unexpected js markdown: ${JSON.stringify(item.markdown)}`,
+    );
+  } finally {
+    await transport.close();
+    await srv.close();
+  }
+});
+
+test("Fix #1B/1C: computeStableDelta holds back trailing fences, hydrates data-lang, and keeps settled divergence balanced", () => {
+  // Helper: verify every fenced code block in markdown is closed
+  const countOpenFences = (md) => {
+    let open = null;
+    for (const line of md.split("\n")) {
+      if (!open) {
+        const m = line.match(/^[ ]{0,3}(`{3,}|~{3,})(.*)$/);
+        if (m && !(m[1][0] === "`" && m[2].includes("`"))) open = m[1];
+      } else {
+        const re = open[0] === "`" ? /^[ ]{0,3}(`{3,})[ \t]*$/ : /^[ ]{0,3}(~{3,})[ \t]*$/;
+        const cm = line.match(re);
+        if (cm && cm[1].length >= open.length) open = null;
+      }
+    }
+    return open ? 1 : 0;
+  };
+
+  // Case 1: exact live smoke-test sequence (prose -> ts 1 line -> ts 2 lines -> ts 2 lines + bash -> settled)
+  {
+    const prose = "1. pkg: token-studio";
+    const ts1 = `${prose}\n\n\`\`\`typescript\nconst name: string = "token-studio";\n\`\`\``;
+    const ts2 = `${prose}\n\n\`\`\`typescript\nconst name: string = "token-studio";\nconst version: string = "0.1.0";\n\`\`\``;
+    const full = `${ts2}\n\n\`\`\`bash\necho "token-studio@0.1.0"\n\`\`\``;
+
+    let emitted = "";
+    const deltas = [];
+    for (const [snap, settled] of [
+      [prose, false],
+      [ts1, false],
+      [ts2, false],
+      [full, false],
+      [full, true],
+    ]) {
+      const r = computeStableDelta(emitted, snap, settled);
+      if (r.delta) deltas.push(r.delta);
+      emitted = r.nextEmitted;
+      if (snap === ts1 || snap === ts2) {
+        assert.equal(emitted, prose, "trailing fence must be held back while streaming");
+      }
+      if (snap === full && !settled) {
+        assert.equal(emitted, ts2, "complete ts block emits cleanly once bash follows (not clipped by tailMatch)");
+      }
+    }
+    assert.equal(deltas.join(""), full);
+    assert.equal(countOpenFences(deltas.join("")), 0);
+  }
+
+  // Case 2: raw unclosed fence held back while !isSettled
+  {
+    const r1 = computeStableDelta("", "```ts\nconst a = 1;", false);
+    assert.equal(r1.delta, "");
+    assert.equal(r1.nextEmitted, "");
+    const r2 = computeStableDelta(r1.nextEmitted, "```ts\nconst a = 1;\n```\n\nDone", false);
+    assert.equal(r2.delta, "```ts\nconst a = 1;\n```\n\nDone");
+  }
+
+  // Case 3: data-lang hydration (``` -> ```typescript) while !isSettled never emits broken fragments
+  {
+    const r1 = computeStableDelta("Intro", "Intro\n\n```\nconst x = 1;\n```", false);
+    assert.equal(r1.delta, "");
+    assert.equal(r1.nextEmitted, "Intro");
+    const r2 = computeStableDelta(r1.nextEmitted, "Intro\n\n```typescript\nconst x = 1;\n```", false);
+    assert.equal(r2.delta, "");
+    const r3 = computeStableDelta(r2.nextEmitted, "Intro\n\n```typescript\nconst x = 1;\n```", true);
+    assert.equal(r3.delta, "\n\n```typescript\nconst x = 1;\n```");
+    assert.equal(r3.nextEmitted, "Intro\n\n```typescript\nconst x = 1;\n```");
+  }
+
+  // Case 4: settled divergence inside earlier fence backs up to opening ```typescript fence
+  {
+    const emitted = '```typescript\nconst name: string = "token-studio";\n```\n\n```bash\necho "token-studio@0.1.0"\n```';
+    const full = '```typescript\nconst name: string = "token-studio";\nconst version: string = "0.1.0";\n```\n\n```bash\necho "token-studio@0.1.0"\n```';
+    const r = computeStableDelta(emitted, full, true);
+    const merged = emitted + r.delta;
+    assert.equal(countOpenFences(merged), 0);
+    assert.ok(r.delta.startsWith("\n\n```typescript\n"), `expected slice backup to opening fence, got: ${JSON.stringify(r.delta)}`);
+    assert.doesNotMatch(merged, /```bash(?:(?!```)[\s\S])*?const version/);
+  }
+
+  // Case 5: defensive closing when emitted already had an unclosed fence and diverges at settle
+  {
+    const emitted = "```typescript\nconst a = 1;";
+    const full = "```typescript\nconst a = 1;\nconst b = 2;\n```";
+    // When full startsWith emitted, it simply finishes the open fence; test true divergence below:
+    const fullDiv = "```typescript\nconst a = 2;\n```";
+    const r = computeStableDelta(emitted, fullDiv, true);
+    const merged = emitted + r.delta;
+    assert.equal(countOpenFences(merged), 0);
+    assert.ok(r.delta.startsWith("\n```\n\n```typescript\n"), `expected defensive close + reopen, got: ${JSON.stringify(r.delta)}`);
+    assert.equal(computeStableDelta(emitted, full, true).delta, "\nconst b = 2;\n```");
+  }
+
+  // Case 6: plain prose divergence still emits "\n\nearth!"
+  {
+    const r = computeStableDelta("Hello world", "Hello earth!", true);
+    assert.equal(r.delta, "\n\nearth!");
+    assert.equal(r.nextEmitted, "Hello earth!");
+  }
+});
+
+test("Fix #2: studio_get_context strips all remaining resolveMuseMcpContext leaseToken hints in cleanMessageMode", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "ts-muse-fix2-"));
+  let turnHook = null;
+  const service = new MuseService({
+    configDir: dir,
+    token: GLOBAL_TOKEN,
+    allowedHostSet: new Set([HOST]),
+    sf: { fsRequest: async () => ({ ok: false, error: "unused" }) },
+    transportFactory: () => ({
+      async test() {
+        return { ok: true, vmIdPrefix: "chrome-cdp", latencyMs: 1, error: null };
+      },
+      async runTurn(req, cb) {
+        if (turnHook) return turnHook(req, cb);
+        return { threadId: "t-fix2", text: "ok" };
+      },
+      close() {},
+    }),
+  });
+  const app = new Hono();
+  service.registerApiRoutes(app);
+  app.all("/muse-mcp", (c) => service.handleMcpRequest(c));
+
+  try {
+    const mcpCtx = await resolveMuseMcpContext({
+      prompt: "inspect tools",
+      projectTarget: { kind: "remote", nodeId: "node-1", projectPath: "demo" },
+      nodeId: "node-1",
+      stored: {},
+      sfClient: { fsRequest: async () => ({ ok: false, error: "ENOENT" }) },
+      conversationsAvailable: true,
+      todoAvailable: true,
+      widgetsAvailable: true,
+      tasksAvailable: true,
+      extMcpAvailable: true,
+      writable: true,
+      isSubagent: false,
+    });
+    assert.match(mcpCtx.mcpContext, /always pass `leaseToken`/i);
+    assert.match(mcpCtx.mcpContext, /always passing `leaseToken`/i);
+    assert.match(mcpCtx.mcpContext, /with `leaseToken`/i);
+    assert.match(mcpCtx.mcpContext, /and `leaseToken`/i);
+
+    const sampleSkills = [
+      "Load rules (with `leaseToken`).",
+      "Keep leaseTokenFactory and leaseToken.value intact.",
+      "```ts",
+      "const x = leaseToken;",
+      "```",
+    ].join("\n");
+    const sampleTodos =
+      'Update via `todo_write` on connector `k-studio` (`mode="merge"`, with `leaseToken`) without dropping open items.';
+
+    const accRes = await (
+      await app.request("/api/muse/accounts", {
+        method: "POST",
+        headers: { host: HOST, "content-type": "application/json" },
+        body: JSON.stringify({ label: "Clean Fix2", transport: "chrome-cdp", cdpUrl: "http://127.0.0.1:9242" }),
+      })
+    ).json();
+    const accId = accRes.account.id;
+    const tok = (
+      await (await app.request(`/api/muse/accounts/${accId}/token/reveal`, { method: "POST", headers: { host: HOST } })).json()
+    ).token;
+
+    let cleanVersion = "";
+    turnHook = async () => {
+      const res = await (
+        await app.request("/muse-mcp", {
+          method: "POST",
+          headers: { host: HOST, "content-type": "application/json", authorization: `Bearer ${tok}` },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "studio_get_context", arguments: {} } }),
+        })
+      ).json();
+      const rawText = res.result.content[0].text;
+      const parsed = JSON.parse(rawText);
+      cleanVersion = parsed.contextVersion;
+
+      assert.doesNotMatch(parsed.mcpContext, /leaseToken/i);
+      assert.doesNotMatch(parsed.todos, /leaseToken/i);
+      assert.ok(parsed.mcpContext.includes("(omit `includeLlmTrace` unless debugging)"));
+      assert.ok(
+        parsed.mcpContext.includes('Use `mcp_call_tool` with `server: "studio_tasks"` for read-only inspection only'),
+      );
+      assert.equal(
+        parsed.workspaceSkills,
+        [
+          "Load rules.",
+          "Keep leaseTokenFactory and leaseToken.value intact.",
+          "```ts",
+          "const x = leaseToken;",
+          "```",
+        ].join("\n"),
+      );
+      assert.equal(
+        parsed.todos,
+        'Update via `todo_write` on connector `k-studio` (`mode="merge"`) without dropping open items.',
+      );
+      return { threadId: "t-fix2", text: "ok" };
+    };
+    await service.runTurn({
+      sessionId: "s-fix2-clean",
+      turnId: "turn-fix2-1",
+      accountId: accId,
+      node: "vps",
+      base: "proj",
+      projectId: "proj-fix2",
+      projectName: "Fix2Proj",
+      prompt: "ctx clean",
+      fullWorkspaceSkillsContext: sampleSkills,
+      fullMcpContext: mcpCtx.mcpContext,
+      todosContext: sampleTodos,
+      writable: true,
+      sf: { fsRequest: async () => ({ ok: false, error: "unused" }) },
+      emit: () => {},
+      signal: new AbortController().signal,
+    });
+
+    // Non-clean mode preserves hints verbatim and produces a different contextVersion
+    await app.request(`/api/muse/accounts/${accId}`, {
+      method: "PATCH",
+      headers: { host: HOST, "content-type": "application/json" },
+      body: JSON.stringify({ cleanMessageMode: false }),
+    });
+    let nonCleanVersion = "";
+    turnHook = async (req) => {
+      const m = req.prompt.match(/leaseToken:\s*([a-f0-9]+)/i);
+      assert.ok(m, "expected leaseToken in non-clean prompt");
+      const res = await (
+        await app.request("/muse-mcp", {
+          method: "POST",
+          headers: { host: HOST, "content-type": "application/json", authorization: `Bearer ${tok}` },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: { name: "studio_get_context", arguments: { leaseToken: m[1] } },
+          }),
+        })
+      ).json();
+      const parsed = JSON.parse(res.result.content[0].text);
+      nonCleanVersion = parsed.contextVersion;
+      assert.equal(parsed.mcpContext, mcpCtx.mcpContext);
+      assert.equal(parsed.workspaceSkills, sampleSkills);
+      assert.equal(parsed.todos, sampleTodos);
+      return { threadId: "t-fix2", text: "ok" };
+    };
+    await service.runTurn({
+      sessionId: "s-fix2-raw",
+      turnId: "turn-fix2-2",
+      accountId: accId,
+      node: "vps",
+      base: "proj",
+      projectId: "proj-fix2",
+      projectName: "Fix2Proj",
+      prompt: "ctx raw",
+      fullWorkspaceSkillsContext: sampleSkills,
+      fullMcpContext: mcpCtx.mcpContext,
+      todosContext: sampleTodos,
+      writable: true,
+      sf: { fsRequest: async () => ({ ok: false, error: "unused" }) },
+      emit: () => {},
+      signal: new AbortController().signal,
+    });
+    assert.notEqual(cleanVersion, nonCleanVersion);
+  } finally {
+    await service.shutdown?.();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

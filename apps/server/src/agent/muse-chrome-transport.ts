@@ -398,17 +398,64 @@ function buildBridgeInstallScript(bindingName: string, bridgeToken: string): str
       return prevLang || "";
     };
 
+    const isChlLineEl = (el) => {
+      if (!el || el.nodeType !== 1) return false;
+      if (el.classList && typeof el.classList.contains === "function" && el.classList.contains("chl-line")) {
+        return true;
+      }
+      const cls =
+        typeof el.getAttribute === "function"
+          ? String(el.getAttribute("class") || "")
+          : String(el.className || "");
+      return /(?:^|\\s)chl-line(?:\\s|$)/.test(cls);
+    };
+
     const serializeCodeBlock = (preEl, containerEl) => {
       const codeEl = preEl.querySelector("code") || preEl;
       const lineEls = codeEl.querySelectorAll(".chl-line");
       let codeText = "";
       if (lineEls.length > 0) {
-        codeText = Array.from(lineEls)
-          .map((l) => {
-            const t = (l.textContent || "").replace(/\\r\\n/g, "\\n");
-            return t.endsWith("\\n") ? t : t + "\\n";
-          })
-          .join("");
+        const parts = [];
+        let prevEndedWithChlNewline = false;
+        const walkCode = (n) => {
+          if (!n) return;
+          if (n.nodeType === 3) {
+            let t = String(n.nodeValue || "").replace(/\\r\\n/g, "\\n");
+            if (prevEndedWithChlNewline && t.startsWith("\\n")) {
+              t = t.slice(1);
+            }
+            prevEndedWithChlNewline = false;
+            if (t) parts.push(t);
+            return;
+          }
+          if (n.nodeType !== 1) return;
+          if (typeof n.hasAttribute === "function" && n.hasAttribute("data-copy-exclude")) return;
+          const tag = String(n.tagName || "").toLowerCase();
+          if (tag === "button" || tag === "svg" || tag === "style" || tag === "script") return;
+          if (isChlLineEl(n)) {
+            const t = String(n.textContent || "").replace(/\\r\\n/g, "\\n");
+            if (t.endsWith("\\n")) {
+              parts.push(t);
+              prevEndedWithChlNewline = false;
+            } else {
+              parts.push(t + "\\n");
+              prevEndedWithChlNewline = true;
+            }
+            return;
+          }
+          if (n.childNodes && n.childNodes.length > 0) {
+            for (const ch of Array.from(n.childNodes)) walkCode(ch);
+          } else if (n.textContent) {
+            let t = String(n.textContent).replace(/\\r\\n/g, "\\n");
+            if (prevEndedWithChlNewline && t.startsWith("\\n")) {
+              t = t.slice(1);
+            }
+            prevEndedWithChlNewline = false;
+            if (t) parts.push(t);
+          }
+        };
+        walkCode(codeEl);
+        codeText = parts.join("");
       } else {
         codeText = (codeEl.textContent || "").replace(/\\r\\n/g, "\\n");
       }
@@ -805,7 +852,61 @@ function parseThreadIdFromPath(pathname: string): string | null {
   return null;
 }
 
-function computeStableDelta(
+interface FencedCodeBlockSpan {
+  startOffset: number;
+  endOffset: number;
+  fence: string;
+  closed: boolean;
+}
+
+function scanFencedCodeBlocks(text: string): FencedCodeBlockSpan[] {
+  const spans: FencedCodeBlockSpan[] = [];
+  let open: { startOffset: number; fence: string; char: string; len: number } | null = null;
+  let pos = 0;
+  while (pos < text.length) {
+    const nlIdx = text.indexOf("\n", pos);
+    const lineEnd = nlIdx === -1 ? text.length : nlIdx + 1;
+    const rawLine = nlIdx === -1 ? text.slice(pos) : text.slice(pos, nlIdx);
+    const lineNoCr = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    if (!open) {
+      const m = lineNoCr.match(/^[ ]{0,3}(`{3,}|~{3,})(.*)$/);
+      if (m) {
+        const fence = m[1]!;
+        const info = m[2] ?? "";
+        if (!(fence[0] === "`" && info.includes("`"))) {
+          open = { startOffset: pos, fence, char: fence[0]!, len: fence.length };
+        }
+      }
+    } else {
+      const closeRe =
+        open.char === "`"
+          ? /^[ ]{0,3}(`{3,})[ \t]*$/
+          : /^[ ]{0,3}(~{3,})[ \t]*$/;
+      const cm = lineNoCr.match(closeRe);
+      if (cm && cm[1]!.length >= open.len) {
+        spans.push({
+          startOffset: open.startOffset,
+          endOffset: lineEnd,
+          fence: open.fence,
+          closed: true,
+        });
+        open = null;
+      }
+    }
+    pos = lineEnd;
+  }
+  if (open) {
+    spans.push({
+      startOffset: open.startOffset,
+      endOffset: text.length,
+      fence: open.fence,
+      closed: false,
+    });
+  }
+  return spans;
+}
+
+export function computeStableDelta(
   emitted: string,
   full: string,
   isSettled: boolean,
@@ -817,15 +918,45 @@ function computeStableDelta(
     let lcp = 0;
     const minLen = Math.min(emitted.length, full.length);
     while (lcp < minLen && emitted.charCodeAt(lcp) === full.charCodeAt(lcp)) lcp += 1;
-    const tail = full.slice(lcp);
+    const emittedOpen = scanFencedCodeBlocks(emitted).find((b) => !b.closed);
+    const fullFences = scanFencedCodeBlocks(full);
+    const enclosing = fullFences.find((b) => lcp > b.startOffset && lcp < b.endOffset);
+    const sliceStart = enclosing ? enclosing.startOffset : lcp;
+    const tail = full.slice(sliceStart);
+    if (emittedOpen) {
+      const closeLine = `${emitted.endsWith("\n") ? "" : "\n"}${emittedOpen.fence}`;
+      if (!tail.trim()) return { nextEmitted: full, delta: closeLine };
+      return { nextEmitted: full, delta: `${closeLine}\n\n${tail}` };
+    }
     if (!tail.trim()) return { nextEmitted: emitted, delta: "" };
     return { nextEmitted: full, delta: `\n\n${tail}` };
   }
   let target = full;
   if (!isSettled) {
-    const tailMatch = target.match(/([*`\[~\\]{1,4})$/);
-    if (tailMatch?.[1] && target.length - tailMatch[1].length >= emitted.length) {
-      target = target.slice(0, target.length - tailMatch[1].length);
+    const fences = scanFencedCodeBlocks(target);
+    const lastFence = fences[fences.length - 1];
+    if (lastFence && (!lastFence.closed || target.slice(lastFence.endOffset).trim() === "")) {
+      let safeCut = lastFence.startOffset;
+      while (safeCut > emitted.length && /[ \t\r\n]/.test(target[safeCut - 1]!)) {
+        safeCut -= 1;
+      }
+      if (safeCut >= emitted.length) {
+        target = target.slice(0, safeCut);
+      }
+    }
+    const targetFences = scanFencedCodeBlocks(target);
+    const lastTargetFence = targetFences[targetFences.length - 1];
+    const endsAtClosedFence = Boolean(
+      lastTargetFence && lastTargetFence.closed && target.slice(lastTargetFence.endOffset).trim() === "",
+    );
+    if (!endsAtClosedFence) {
+      const tailMatch = target.match(/([*`\[~\\]{1,4})$/);
+      if (tailMatch?.[1]) {
+        const candidate = target.slice(0, target.length - tailMatch[1].length);
+        if (candidate.length >= emitted.length && !scanFencedCodeBlocks(candidate).some((b) => !b.closed)) {
+          target = candidate;
+        }
+      }
     }
   }
   if (target.length <= emitted.length) return { nextEmitted: emitted, delta: "" };

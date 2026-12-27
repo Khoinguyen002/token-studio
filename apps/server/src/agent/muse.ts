@@ -2634,7 +2634,27 @@ function stripLeaseTokenHintsForCleanMode(text: string): string {
         "",
       )
       .replace(/[ \t]*\([ \t]*with[ \t]+(?:`leaseToken`|leaseToken\b)[ \t]*\.?[ \t]*\)/gi, "")
-      .replace(/[ \t]*\([ \t]*luôn kèm[ \t]+(?:`leaseToken`|leaseToken\b)[ \t]*\.?[ \t]*\)/gi, "");
+      .replace(/[ \t]*\([ \t]*luôn kèm[ \t]+(?:`leaseToken`|leaseToken\b)[ \t]*\.?[ \t]*\)/gi, "")
+      .replace(
+        /\([ \t]*always[ \t]+pass(?:ing)?[ \t]+(?:`leaseToken`|leaseToken\b)[ \t]*;[ \t]*/gi,
+        "(",
+      )
+      .replace(
+        /;[ \t]*always[ \t]+pass(?:ing)?[ \t]+(?:`leaseToken`|leaseToken\b)(?=[ \t]*\))/gi,
+        "",
+      )
+      .replace(
+        /[ \t]*\([ \t]*always[ \t]+pass(?:ing)?[ \t]+(?:`leaseToken`|leaseToken\b)[ \t]*\.?[ \t]*\)/gi,
+        "",
+      )
+      .replace(
+        /,[ \t]*always[ \t]+pass(?:ing)?[ \t]+(?:`leaseToken`|leaseToken\b)(?=[ \t]*(?:\)|,|;|:|$|\.(?:[ \t\r\n]|$)))/gi,
+        "",
+      )
+      .replace(
+        /[ \t]+and[ \t]+(?:`leaseToken`|leaseToken\b)(?=(?:[ \t]*(?:\)|,|;|:|$|\.(?:[ \t\r\n]|$))|[ \t]+(?:for|to|when|on|in)\b))/gi,
+        "",
+      );
     return cleaned.replace(
       new RegExp(`${marker}(\\d+)${marker}`, "g"),
       (_m, idxStr: string) => saved[Number(idxStr)] ?? "",
@@ -5106,6 +5126,7 @@ export class MuseService {
             writable: lease.writable,
             sandboxExec: lease.sandboxExec,
             isSubagent: lease.isSubagent,
+            cleanMessageMode: isCleanMode,
             modeInstruction: fullModeInstruction,
             systemPrompt: sanitizedFullSystemPrompt,
             workspaceSkills: sanitizedFullWorkspaceSkills,
@@ -7442,9 +7463,6 @@ export class MuseService {
         if (lease.isSubagent) {
           return errOut("studio_set_title is unavailable in subagent sessions.");
         }
-        if (!lease.onSessionTitle) {
-          return errOut("Session title updates are unavailable for this turn.");
-        }
         const rawTitle = typeof rawArgs.title === "string" ? rawArgs.title : "";
         const cleanedTitle = redactMuseText(rawTitle, this.redactContext)
           .text.replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]+/g, " ")
@@ -7460,6 +7478,14 @@ export class MuseService {
           if (entry.value && entry.value.length >= 6 && sanitized.includes(entry.value)) {
             return errOut("Title blocked by Muse secret guard.");
           }
+        }
+        if (!lease.onSessionTitle) {
+          return mcpToolOk({
+            ok: true,
+            applied: false,
+            title: sanitized,
+            reason: "title_already_set",
+          });
         }
         let applied: boolean | void;
         try {
