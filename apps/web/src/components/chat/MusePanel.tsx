@@ -36,7 +36,13 @@ import {
 import { ModalShell } from "../ModalShell";
 import type { NotifyFn } from "../ToastViewport";
 import { Button } from "../ui/Button";
-import { museRemainingPct, formatMuseRemaining } from "./muse-quota";
+import {
+  formatMuseRemaining,
+  museRemainingPct,
+  museUnconfiguredQuotaHint,
+  reconcileMuseQuotaState,
+  resolveVisibleMuseQuota,
+} from "./muse-quota";
 
 type BridgeApproval = NonNullable<
   Awaited<ReturnType<typeof api.museApprovals>>["approval"]
@@ -69,6 +75,8 @@ export function MuseQuotaBox({
   loading,
   error,
   authConfigured = true,
+  transport,
+  quarantined = false,
   onRefresh,
   compact = false,
   label,
@@ -77,6 +85,8 @@ export function MuseQuotaBox({
   loading: boolean;
   error?: string | null;
   authConfigured?: boolean;
+  transport?: "python-worker" | "chrome-cdp";
+  quarantined?: boolean;
   onRefresh: () => void;
   compact?: boolean;
   label?: string;
@@ -116,9 +126,9 @@ export function MuseQuotaBox({
           type="button"
           onClick={(e) => {
             e.stopPropagation();
-            onRefresh();
+            if (!quarantined) onRefresh();
           }}
-          disabled={loading || !authConfigured}
+          disabled={loading || !authConfigured || quarantined}
           title="Làm mới hạn mức Muse"
           aria-label="Làm mới hạn mức Muse"
           className="p-0.5 rounded text-zinc-500 hover:text-zinc-200 disabled:opacity-40"
@@ -128,7 +138,11 @@ export function MuseQuotaBox({
       </div>
 
       {!authConfigured ? (
-        <div className="text-[11px] text-zinc-500">Nạp Cookie để xem hạn mức.</div>
+        <div className="text-[11px] text-zinc-500">{museUnconfiguredQuotaHint(transport)}</div>
+      ) : quarantined ? (
+        <div className="text-[11px] text-rose-300/90">
+          Tài khoản đang bị khóa cách ly — tạm ẩn hạn mức.
+        </div>
       ) : quota ? (
         <div className="space-y-2">
           <div className="space-y-1">
@@ -521,10 +535,25 @@ export function MuseSettingsCard({
     Record<string, { rotateMcpToken: boolean; rebaseline: boolean }>
   >({});
   const quotaReqSeqRef = useRef<Record<string, number>>({});
+  const quotaByIdRef = useRef<Record<string, MuseQuotaSnapshot | null>>({});
+  quotaByIdRef.current = quotaById;
+  const quotaErrorByIdRef = useRef<Record<string, string | null>>({});
+  quotaErrorByIdRef.current = quotaErrorById;
+  const quotaLoadingByIdRef = useRef<Record<string, boolean>>({});
+  quotaLoadingByIdRef.current = quotaLoadingById;
+  const mountedRef = useRef(true);
   const accountsGenRef = useRef(0);
   const statusReqSeqRef = useRef(0);
   const statusRef = useRef<MuseStatusPayload | null>(null);
   statusRef.current = status;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      accountsGenRef.current += 1;
+    };
+  }, []);
 
   const onStatusChangeRef = useRef(onStatusChange);
   onStatusChangeRef.current = onStatusChange;
@@ -547,27 +576,33 @@ export function MuseSettingsCard({
     setConfirmDeleteId(null);
   };
 
-  const applyStatusSnapshot = (next: MuseStatusPayload, bumpGen = false) => {
+  const applyStatusSnapshot = (
+    next: MuseStatusPayload,
+    bumpGen = false,
+    forceResetIds?: readonly string[],
+  ) => {
     if (bumpGen) accountsGenRef.current += 1;
     statusReqSeqRef.current += 1;
-    statusRef.current = next;
-    setStatus(next);
+    const prevAccounts = statusRef.current?.accounts ?? [];
+    const reconciled = reconcileMuseQuotaState<MuseQuotaSnapshot>({
+      prevAccounts,
+      nextAccounts: next.accounts,
+      prevQuotaById: quotaByIdRef.current,
+      prevErrorById: quotaErrorByIdRef.current,
+      prevLoadingById: quotaLoadingByIdRef.current,
+      reqSeqById: quotaReqSeqRef.current,
+      forceResetIds,
+    });
     const aliveIds = new Set(next.accounts.map((a) => a.id));
-    setQuotaById((prev) => {
-      const merged: Record<string, MuseQuotaSnapshot | null> = {};
-      for (const acc of next.accounts) {
-        merged[acc.id] = acc.quota ?? prev[acc.id] ?? null;
-      }
-      return merged;
-    });
-    setQuotaErrorById((prev) => {
-      const merged: Record<string, string | null> = {};
-      for (const acc of next.accounts) {
-        if (prev[acc.id] !== undefined) merged[acc.id] = prev[acc.id] ?? null;
-        else if (acc.quotaError) merged[acc.id] = acc.quotaError;
-      }
-      return merged;
-    });
+    statusRef.current = next;
+    quotaReqSeqRef.current = reconciled.reqSeqById;
+    quotaByIdRef.current = reconciled.quotaById;
+    quotaErrorByIdRef.current = reconciled.errorById;
+    quotaLoadingByIdRef.current = reconciled.loadingById;
+    setStatus(next);
+    setQuotaById(reconciled.quotaById);
+    setQuotaErrorById(reconciled.errorById);
+    setQuotaLoadingById(reconciled.loadingById);
     setTestResultsById((prev) => {
       const out: Record<string, { ok: boolean; text: string }> = {};
       for (const [k, v] of Object.entries(prev)) {
@@ -580,13 +615,14 @@ export function MuseSettingsCard({
   const loadAccountQuota = async (accountId: string, force = false) => {
     const seq = (quotaReqSeqRef.current[accountId] ?? 0) + 1;
     quotaReqSeqRef.current[accountId] = seq;
-    const gen = accountsGenRef.current;
 
     setQuotaLoadingById((prev) => ({ ...prev, [accountId]: true }));
     setQuotaErrorById((prev) => ({ ...prev, [accountId]: null }));
     try {
       const res = await api.museQuota(force, { accountId });
-      if (quotaReqSeqRef.current[accountId] !== seq || accountsGenRef.current !== gen) return;
+      if (!mountedRef.current || quotaReqSeqRef.current[accountId] !== seq) {
+        return;
+      }
       if (res.quota) {
         setQuotaById((prev) => ({ ...prev, [accountId]: res.quota }));
       }
@@ -595,22 +631,23 @@ export function MuseSettingsCard({
         [accountId]: res.ok ? null : res.error || "Không tải được hạn mức Muse.",
       }));
     } catch (err) {
-      if (quotaReqSeqRef.current[accountId] !== seq || accountsGenRef.current !== gen) return;
+      if (!mountedRef.current || quotaReqSeqRef.current[accountId] !== seq) {
+        return;
+      }
       setQuotaErrorById((prev) => ({
         ...prev,
         [accountId]: err instanceof Error ? err.message : "Không tải được hạn mức Muse.",
       }));
     } finally {
-      if (quotaReqSeqRef.current[accountId] === seq && accountsGenRef.current === gen) {
+      if (mountedRef.current && quotaReqSeqRef.current[accountId] === seq) {
         setQuotaLoadingById((prev) => ({ ...prev, [accountId]: false }));
       }
     }
   };
 
   const loadAllQuotas = async (force = false) => {
-    const gen = accountsGenRef.current;
     const configured = (status?.accounts ?? []).filter(
-      (a) => a.authConfigured && a.transport !== "chrome-cdp",
+      (a) => a.authConfigured && !a.watch?.quarantined,
     );
     if (configured.length === 0) return;
     setQuotaLoadingById((prev) => {
@@ -626,7 +663,7 @@ export function MuseSettingsCard({
     }
     try {
       const res = await api.museQuota(force, { all: true });
-      if (accountsGenRef.current !== gen) return;
+      if (!mountedRef.current) return;
       if (res.quotas) {
         setQuotaById((prev) => {
           const next = { ...prev };
@@ -646,7 +683,7 @@ export function MuseSettingsCard({
         });
       }
     } catch (err) {
-      if (accountsGenRef.current !== gen) return;
+      if (!mountedRef.current) return;
       const msg = err instanceof Error ? err.message : "Không tải được hạn mức Muse.";
       setQuotaErrorById((prev) => {
         const next = { ...prev };
@@ -657,13 +694,15 @@ export function MuseSettingsCard({
         return next;
       });
     } finally {
-      setQuotaLoadingById((prev) => {
-        const next = { ...prev };
-        for (const a of configured) {
-          if (quotaReqSeqRef.current[a.id] === seqSnapshot[a.id]) next[a.id] = false;
-        }
-        return next;
-      });
+      if (mountedRef.current) {
+        setQuotaLoadingById((prev) => {
+          const next = { ...prev };
+          for (const a of configured) {
+            if (quotaReqSeqRef.current[a.id] === seqSnapshot[a.id]) next[a.id] = false;
+          }
+          return next;
+        });
+      }
     }
   };
 
@@ -672,28 +711,27 @@ export function MuseSettingsCard({
     setLoading(true);
     try {
       const next = await api.museStatus();
-      if (statusReqSeqRef.current !== seq) return;
+      if (!mountedRef.current || statusReqSeqRef.current !== seq) return;
       applyStatusSnapshot(next, false);
-      if (fetchQuotas && next.accounts.some((a) => a.authConfigured && a.transport !== "chrome-cdp")) {
-        const gen = accountsGenRef.current;
+      const configured = next.accounts.filter(
+        (a) => a.authConfigured && !a.watch?.quarantined,
+      );
+      if (fetchQuotas && configured.length > 0) {
         const seqSnapshot: Record<string, number> = {};
-        const configured = next.accounts.filter(
-          (a) => a.authConfigured && a.transport !== "chrome-cdp",
-        );
         setQuotaLoadingById((prev) => {
           const map = { ...prev };
           for (const a of configured) map[a.id] = true;
           return map;
         });
         for (const a of configured) {
-          const seq = (quotaReqSeqRef.current[a.id] ?? 0) + 1;
-          quotaReqSeqRef.current[a.id] = seq;
-          seqSnapshot[a.id] = seq;
+          const qSeq = (quotaReqSeqRef.current[a.id] ?? 0) + 1;
+          quotaReqSeqRef.current[a.id] = qSeq;
+          seqSnapshot[a.id] = qSeq;
         }
         api
           .museQuota(false, { all: true })
           .then((res) => {
-            if (accountsGenRef.current !== gen || !res.quotas) return;
+            if (!mountedRef.current || !res.quotas) return;
             setQuotaById((prev) => {
               const map = { ...prev };
               for (const [id, q] of Object.entries(res.quotas!)) {
@@ -715,22 +753,25 @@ export function MuseSettingsCard({
             // keep individual error state empty on background fetch
           })
           .finally(() => {
-            setQuotaLoadingById((prev) => {
-              const map = { ...prev };
-              for (const a of configured) {
-                if (quotaReqSeqRef.current[a.id] === seqSnapshot[a.id]) map[a.id] = false;
-              }
-              return map;
-            });
+            if (mountedRef.current) {
+              setQuotaLoadingById((prev) => {
+                const map = { ...prev };
+                for (const a of configured) {
+                  if (quotaReqSeqRef.current[a.id] === seqSnapshot[a.id]) map[a.id] = false;
+                }
+                return map;
+              });
+            }
           });
       }
     } catch (err) {
+      if (!mountedRef.current) return;
       onNotify(
         err instanceof Error ? err.message : "Không tải được trạng thái Muse.",
         "error",
       );
     } finally {
-      setLoading(false);
+      if (mountedRef.current) setLoading(false);
     }
   };
 
@@ -775,12 +816,16 @@ export function MuseSettingsCard({
                         ? a.intrusionWatchEnabled
                         : Boolean(detail.watch?.enabled),
                     watch: detail.watch,
+                    ...(detail.watch?.quarantined ? { quota: null, quotaError: null } : {}),
                   }
                 : a,
             ),
           };
-          statusRef.current = nextStatus;
-          setStatus(nextStatus);
+          applyStatusSnapshot(
+            nextStatus,
+            false,
+            detail.watch?.quarantined ? [detail.accountId] : undefined,
+          );
           if (shouldInvalidate) {
             setAuditById((prev) => {
               if (!(detail.accountId in prev)) return prev;
@@ -794,6 +839,22 @@ export function MuseSettingsCard({
           }
         }
       } else if (detail.type === "audit_alert") {
+        if (detail.quarantined && statusRef.current) {
+          const nextStatus: MuseStatusPayload = {
+            ...statusRef.current,
+            accounts: statusRef.current.accounts.map((a) =>
+              a.id === detail.accountId
+                ? {
+                    ...a,
+                    quota: null,
+                    quotaError: null,
+                    watch: a.watch ? { ...a.watch, quarantined: true } : a.watch,
+                  }
+                : a,
+            ),
+          };
+          applyStatusSnapshot(nextStatus, false, [detail.accountId]);
+        }
         setAuditById((prev) => {
           if (!(detail.accountId in prev)) return prev;
           const next = { ...prev };
@@ -845,6 +906,9 @@ export function MuseSettingsCard({
           applyStatusSnapshot(res.status, true);
           resetForm({ kind: "closed" });
           onNotify(`Đã thêm tài khoản Muse Chrome GUI "${res.account?.label ?? ""}".`, "success");
+          if (res.account?.id && res.account.authConfigured && !res.account.watch?.quarantined) {
+            void loadAccountQuota(res.account.id, true);
+          }
         } catch (err) {
           onNotify(err instanceof Error ? err.message : "Không thêm được tài khoản Muse.", "error");
         } finally {
@@ -934,18 +998,31 @@ export function MuseSettingsCard({
     setBusyKey(`edit:${targetId}`);
     try {
       const res = await api.museUpdateAccount(targetId, body);
-      applyStatusSnapshot(res.status, true);
+      const transportOrAuthChanged = Boolean(
+        body.cookie ||
+          body.transport !== undefined ||
+          body.cdpUrl !== undefined ||
+          (transportInput !== "chrome-cdp" && proxyDirty),
+      );
+      applyStatusSnapshot(res.status, true, transportOrAuthChanged ? [targetId] : undefined);
       resetForm({ kind: "closed" });
       if (body.cookie && (res.account?.transport ?? "python-worker") !== "chrome-cdp") {
-        setQuotaById((prev) => ({ ...prev, [targetId]: null }));
-        setQuotaErrorById((prev) => ({ ...prev, [targetId]: null }));
         onNotify(
           "Đã cập nhật cookie (mode 0600). Các thread Muse cũ của tài khoản này sẽ tự handover ở lượt sau.",
           "success",
         );
-        void loadAccountQuota(targetId, true);
+        if (!res.account?.watch?.quarantined) {
+          void loadAccountQuota(targetId, true);
+        }
       } else {
         onNotify("Đã cập nhật tài khoản Muse.", "success");
+        if (
+          transportOrAuthChanged &&
+          res.account?.authConfigured &&
+          !res.account?.watch?.quarantined
+        ) {
+          void loadAccountQuota(targetId, true);
+        }
       }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "Không lưu được thay đổi.", "error");
@@ -1772,21 +1849,31 @@ export function MuseSettingsCard({
                     </div>
                   )}
 
-                  {acc.transport !== "chrome-cdp" ? (
-                    <MuseQuotaBox
-                      quota={quotaById[acc.id] ?? acc.quota ?? null}
-                      loading={Boolean(quotaLoadingById[acc.id])}
-                      error={quotaErrorById[acc.id] ?? acc.quotaError ?? null}
-                      authConfigured={acc.authConfigured}
-                      onRefresh={() => void loadAccountQuota(acc.id, true)}
-                      label={accounts.length > 1 ? acc.label : undefined}
-                    />
-                  ) : (
-                    <div className="rounded-lg border border-white/[0.06] bg-agy-code/50 px-2.5 py-2 text-[10.5px] text-zinc-400">
-                      Chế độ Chrome GUI dùng DOM stream realtime qua CDP (không poll Noise-XX quota).{" "}
-                      {acc.cleanMessageMode
-                        ? "Tin nhắn gửi sang Muse sạch 100% — pull context qua studio_get_context."
-                        : ""}
+                  {(() => {
+                    const visQuota = resolveVisibleMuseQuota<MuseQuotaSnapshot>(
+                      acc,
+                      quotaById,
+                      quotaErrorById,
+                      quotaLoadingById,
+                    );
+                    return (
+                      <MuseQuotaBox
+                        quota={visQuota.quota}
+                        loading={visQuota.loading}
+                        error={visQuota.error}
+                        authConfigured={acc.authConfigured}
+                        transport={acc.transport}
+                        quarantined={visQuota.quarantined}
+                        onRefresh={() => {
+                          if (!visQuota.quarantined) void loadAccountQuota(acc.id, true);
+                        }}
+                        label={accounts.length > 1 ? acc.label : undefined}
+                      />
+                    );
+                  })()}
+                  {acc.transport === "chrome-cdp" && acc.cleanMessageMode && (
+                    <div className="rounded-lg border border-white/[0.06] bg-agy-code/50 px-2.5 py-1.5 text-[10.5px] text-zinc-400">
+                      Chrome GUI DOM stream qua CDP (quota cache 10 phút). Tin nhắn sạch — pull context qua studio_get_context.
                     </div>
                   )}
 

@@ -12,8 +12,10 @@ import {
   ChromeCdpMuseTransport,
   MUSE_DOM_SELECTORS,
   MuseChromeCheckpointError,
+  MuseQuotaParseError,
   computeStableDelta,
   detectSidebarIntrusion,
+  parseMuseSubscriptionActionResponse,
 } from "../../dist/agent/muse-chrome-transport.js";
 import { MuseService, MuseThreadNotFoundError } from "../../dist/agent/muse.js";
 import { MuseAuditStore } from "../../dist/agent/muse-watcher.js";
@@ -703,6 +705,29 @@ test("End-to-end MuseService chrome-cdp: clean prompt, per-account MCP auth, zer
       async test() {
         return { ok: true, vmIdPrefix: "chrome-cdp", latencyMs: 1, error: null };
       },
+      async quota() {
+        return {
+          ok: true,
+          quota: {
+            tierId: "free",
+            tierName: "Muse Free",
+            isPaid: false,
+            percentUsed: 3,
+            quotaStatus: "SUFFICIENT",
+            resetsAt: 1798787802,
+            usageLabel: "Free plan",
+            usageValueLabel: "3% used",
+            topupLabel: "Additional tokens",
+            topupValueLabel: "0% used (4B tokens left)",
+            topupBalance: 160000000,
+            topupTotal: 160000000,
+            topupPercentUsed: 0,
+            renewsAt: null,
+            fetchedAt: Date.now(),
+          },
+          error: null,
+        };
+      },
       async runTurn(req, cb) {
         capturedByAcc.set(accId, req.prompt);
         const fn = turnHookByAcc.get(accId);
@@ -777,10 +802,14 @@ test("End-to-end MuseService chrome-cdp: clean prompt, per-account MCP auth, zer
     assert.ok(secrets.some((s) => s.value === tokA));
     assert.ok(secrets.some((s) => s.value === tokB));
 
-    // Quota returns clean unsupported message without cookie
+    // Quota works via Chrome GUI transport without cookie and caches on second call
     const quotaA = await service.getQuota(true, accA);
-    assert.equal(quotaA.ok, false);
-    assert.match(quotaA.error ?? "", /Chrome GUI/i);
+    assert.equal(quotaA.ok, true);
+    assert.equal(quotaA.cached, false);
+    assert.equal(quotaA.quota?.percentUsed, 3);
+    const quotaACached = await service.getQuota(false, accA);
+    assert.equal(quotaACached.ok, true);
+    assert.equal(quotaACached.cached, true);
 
     // Idle call with tokA rejected
     const idleCall = await (
@@ -6469,5 +6498,1089 @@ test("Post-optimistic-ack deliveryError & aria-busy demotion revoke confirmation
     await srv.close();
   }
 });
+
+test("ChromeCdpMuseTransport.quota(): RSC parser, actionId cache/rediscover, 401/checkpoint fail-fast, and MuseService 10m cache", async () => {
+  const sampleRsc = (pct, tierName = "Muse Free", topupBal = 120, topupTot = 200) =>
+    [
+      '0:["$@1",["build",null]]',
+      `1:${JSON.stringify({
+        success: true,
+        subscription: {
+          tier: { tierId: "tier_free", name: tierName, isPaid: false },
+          usage: { percentUsed: pct, quotaStatus: "SUFFICIENT", resetsAt: 1798787802 },
+          agreement: { currentPeriodEndTime: 1799000000 },
+          usageRowLabel: "Free plan",
+          usageRowValueLabel: `${pct}% used`,
+          topupRowLabel: "Additional tokens",
+          topupRowValueLabel: "40% used",
+          topupBalance: topupBal,
+          topupTotal: topupTot,
+        },
+      })}`,
+    ].join("\n");
+
+  // 1. Pure parser tests
+  const parsed = parseMuseSubscriptionActionResponse(sampleRsc(15.5, "Muse Pro", 120, 200));
+  assert.equal(parsed.tierId, "tier_free");
+  assert.equal(parsed.tierName, "Muse Pro");
+  assert.equal(parsed.percentUsed, 15.5);
+  assert.equal(parsed.quotaStatus, "SUFFICIENT");
+  assert.equal(parsed.resetsAt, 1798787802);
+  assert.equal(parsed.renewsAt, 1799000000);
+  assert.equal(parsed.topupPercentUsed, 40);
+  assert.equal(parsed.topupBalance, 120);
+  assert.equal(parsed.topupTotal, 200);
+  assert.ok(parsed.fetchedAt > 0);
+  assert.throws(() => parseMuseSubscriptionActionResponse("garbage"), /không hợp lệ/i);
+  assert.throws(
+    () => parseMuseSubscriptionActionResponse('1:{"success":true,"subscription":{"usage":{}}}'),
+    /percentUsed/i,
+  );
+
+  // 2. Real in-browser quota script executed in vm via fake CDP server
+  const oldAid = "a".repeat(42);
+  const newAid = "b".repeat(42);
+  let activeAid = oldAid;
+  let currentHref = "https://muse.ai/";
+  let currentOrigin = "https://muse.ai";
+  let hasLoginBtn = false;
+  let forcePostStatus = null; // null | 401 | 403 | 404 | 429 | 500 | "loggedOut"
+  let chunkFetches = 0;
+  let postCalls = [];
+  let currentPct = 21;
+
+  const srv = await createFakeCdpServer({
+    getUrl: () => currentHref,
+    onCommand: async (method, params) => {
+      if (method === "Runtime.evaluate") {
+        const expr = params.expression || "";
+        if (expr.includes("fetchSubscriptionAction")) {
+          const fakeFetch = async (url, init = {}) => {
+            if (String(url).includes("/_next/static/")) {
+              chunkFetches += 1;
+              return {
+                ok: true,
+                status: 200,
+                text: async () => `createServerReference("${activeAid}", callServer, void 0, findSourceMapURL, "fetchSubscriptionAction")`,
+              };
+            }
+            const sentAid = init.headers?.["Next-Action"] ?? "";
+            postCalls.push(sentAid);
+            if (forcePostStatus === "loggedOut") {
+              return { status: 200, url: "https://muse.ai/", text: async () => '{"prelude":{"user":{"kind":"loggedOut"}}}' };
+            }
+            if (typeof forcePostStatus === "number") {
+              const st = forcePostStatus;
+              if (st === 404 && activeAid !== newAid) activeAid = newAid;
+              return { status: st, url: "https://muse.ai/", text: async () => "" };
+            }
+            if (sentAid !== activeAid) {
+              return { status: 404, url: "https://muse.ai/", text: async () => "" };
+            }
+            return { status: 200, url: "https://muse.ai/", text: async () => sampleRsc(currentPct) };
+          };
+          const val = await vm.runInNewContext(expr, {
+            location: { href: currentHref, origin: currentOrigin },
+            document: {
+              querySelectorAll: (sel) => {
+                if (sel === "script[src]") {
+                  return [{ src: "https://muse.ai/_next/static/chunks/sub.js" }];
+                }
+                if (sel === "button, a" && hasLoginBtn) {
+                  return [{ textContent: "Log in" }];
+                }
+                return [];
+              },
+            },
+            fetch: fakeFetch,
+            URL,
+            AbortController,
+            setTimeout,
+            clearTimeout,
+          });
+          return { result: { value: val } };
+        }
+        return { result: { value: { url: currentHref, title: "Muse" } } };
+      }
+      return {};
+    },
+  });
+
+  const t = new ChromeCdpMuseTransport({ cdpUrl: srv.cdpUrl, accountId: "acc-q-test" });
+  try {
+    // 2a. First call discovers actionId & fetches quota
+    const q1 = await t.quota();
+    assert.equal(q1.ok, true);
+    assert.equal(q1.quota?.percentUsed, 21);
+    assert.equal(chunkFetches, 1);
+    assert.deepEqual(postCalls, [oldAid]);
+
+    // 2b. Second call reuses cached actionId (0 script scans!)
+    currentPct = 25;
+    const q2 = await t.quota();
+    assert.equal(q2.ok, true);
+    assert.equal(q2.quota?.percentUsed, 25);
+    assert.equal(chunkFetches, 1, "must reuse cached actionId without re-scanning chunks");
+    assert.deepEqual(postCalls, [oldAid, oldAid]);
+
+    // 2c. Stale build (404) rediscovers actionId ONCE and succeeds
+    activeAid = newAid;
+    postCalls = [];
+    const q3 = await t.quota();
+    assert.equal(q3.ok, true);
+    assert.equal(q3.quota?.percentUsed, 25);
+    assert.equal(chunkFetches, 2);
+    assert.deepEqual(postCalls, [oldAid, newAid]);
+
+    // 2d. 401 returns auth error immediately WITHOUT retrying/rediscovering
+    forcePostStatus = 401;
+    postCalls = [];
+    const q401 = await t.quota();
+    assert.equal(q401.ok, false);
+    assert.match(q401.error ?? "", /đăng nhập|hết hạn/i);
+    assert.equal(chunkFetches, 2, "must not rediscover chunks on 401");
+    assert.deepEqual(postCalls, [newAid]);
+
+    // 2e. loggedOut response fails fast with zero retries (actionId was cleared by 401 so rediscover runs once to post)
+    forcePostStatus = "loggedOut";
+    postCalls = [];
+    const qOut = await t.quota();
+    assert.equal(qOut.ok, false);
+    assert.match(qOut.error ?? "", /đăng nhập|hết hạn/i);
+    assert.equal(postCalls.length, 1);
+
+    // 2f. Checkpoint URL & login CTA block request completely (0 posts)
+    forcePostStatus = null;
+    currentHref = "https://auth.meta.com/checkpoints/123";
+    currentOrigin = "https://auth.meta.com";
+    postCalls = [];
+    const qCp = await t.quota();
+    assert.equal(qCp.ok, false);
+    assert.match(qCp.error ?? "", /đăng nhập|hết hạn/i);
+    assert.equal(postCalls.length, 0);
+
+    currentHref = "https://muse.ai/";
+    currentOrigin = "https://muse.ai";
+    hasLoginBtn = true;
+    const qLogin = await t.quota();
+    assert.equal(qLogin.ok, false);
+    assert.equal(postCalls.length, 0);
+    hasLoginBtn = false;
+
+    // 3. MuseService.getQuota() on real chrome-cdp account (no cookie): cache hit, tierName update, force refresh & stale on error
+    const dir = mkdtempSync(path.join(tmpdir(), "ts-muse-cdp-quota-"));
+    const db = openStudioDatabase(path.join(dir, "studio.db"));
+    const service = new MuseService({
+      configDir: dir,
+      db,
+      token: GLOBAL_TOKEN,
+      allowedHostSet: new Set([HOST]),
+      sf: { fsRequest: async () => ({ ok: false, error: "unused" }) },
+    });
+    const app = new Hono();
+    service.registerApiRoutes(app);
+    try {
+      const created = await (
+        await app.request("/api/muse/accounts", {
+          method: "POST",
+          headers: { host: HOST, "content-type": "application/json" },
+          body: JSON.stringify({ label: "ChromeQuota", transport: "chrome-cdp", cdpUrl: srv.cdpUrl }),
+        })
+      ).json();
+      const accId = created.account.id;
+      currentPct = 42;
+      const r1 = await service.getQuota(false, accId);
+      assert.equal(r1.ok, true);
+      assert.equal(r1.cached, false);
+      assert.equal(r1.quota?.percentUsed, 42);
+      const statusAfter = await (await app.request("/api/muse/status", { headers: { host: HOST } })).json();
+      assert.equal(statusAfter.accounts.find((a) => a.id === accId)?.tierName, "Muse Free");
+
+      // Second call hits 10m cache
+      currentPct = 77;
+      const r2 = await service.getQuota(false, accId);
+      assert.equal(r2.ok, true);
+      assert.equal(r2.cached, true);
+      assert.equal(r2.quota?.percentUsed, 42);
+
+      // Force refresh fetches new value
+      const r3 = await service.getQuota(true, accId);
+      assert.equal(r3.ok, true);
+      assert.equal(r3.cached, false);
+      assert.equal(r3.quota?.percentUsed, 77);
+
+      // Transient HTTP 500 preserves stale quota (77)
+      forcePostStatus = 500;
+      const r4 = await service.getQuota(true, accId);
+      assert.equal(r4.ok, false);
+      assert.equal(r4.quota?.percentUsed, 77);
+      assert.match(r4.error ?? "", /HTTP 500/);
+    } finally {
+      await service.closeAll();
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  } finally {
+    await t.close();
+    await srv.close();
+  }
+});
+
+test("ChromeCdpMuseTransport.quota() hardening: L1 parser, H3 fail-fast/redirect/timeout, M1/M3 errors, and H2 lifecycle races", async () => {
+  const sampleRsc = (pct, tierName = "Muse Free", extraSub = {}) =>
+    [
+      '0:["$@1",["build",null]]',
+      `1:${JSON.stringify({
+        success: true,
+        subscription: {
+          tier: { tierId: "tier_free", name: tierName, isPaid: false },
+          usage: { percentUsed: pct, quotaStatus: "SUFFICIENT", resetsAt: 1798787802 },
+          agreement: { currentPeriodEndTime: 1799000000 },
+          usageRowLabel: "Free plan",
+          usageRowValueLabel: `${pct}% used`,
+          ...extraSub,
+        },
+      })}`,
+    ].join("\n");
+
+  // --- L1: Strict parser schema/size/HTML checks ---
+  const escaped = parseMuseSubscriptionActionResponse(
+    '1:{"success":true,"subscription":{"tier":{"isPaid":"false","name":"Free"},"usage":{"percentUsed":-12,"resetsAt":0},"agreement":{"currentPeriodEndTime":-1},"usageRowLabel":"Free \\"plan\\"","topupBalance":0,"topupTotal":0}}',
+  );
+  assert.equal(escaped.isPaid, false, 'string "false" must not coerce to true');
+  assert.equal(escaped.percentUsed, 0);
+  assert.equal(escaped.resetsAt, null);
+  assert.equal(escaped.renewsAt, null);
+  assert.equal(escaped.topupPercentUsed, null);
+  assert.equal(escaped.usageLabel, 'Free "plan"');
+
+  const clamped = parseMuseSubscriptionActionResponse(
+    sampleRsc(150, "Max", { topupBalance: 10, topupTotal: -5 }),
+  );
+  assert.equal(clamped.percentUsed, 100);
+  assert.equal(clamped.topupPercentUsed, null);
+
+  assert.throws(
+    () => parseMuseSubscriptionActionResponse(`${sampleRsc(10)}\n${sampleRsc(20)}`),
+    (err) => err instanceof MuseQuotaParseError && err.code === "invalid_schema",
+  );
+  assert.throws(
+    () => parseMuseSubscriptionActionResponse(`<!doctype html><html><body>Hi</body></html>`),
+    (err) => err instanceof MuseQuotaParseError && err.code === "invalid_response",
+  );
+  assert.throws(
+    () => parseMuseSubscriptionActionResponse("x".repeat(256 * 1024 + 1)),
+    (err) => err instanceof MuseQuotaParseError && err.code === "payload_too_large",
+  );
+  // Multi-byte UTF-8 under .length limit but over 256 KiB byte limit
+  assert.throws(
+    () => parseMuseSubscriptionActionResponse("é".repeat(140 * 1024)),
+    (err) => err instanceof MuseQuotaParseError && err.code === "payload_too_large",
+  );
+  assert.throws(
+    () => parseMuseSubscriptionActionResponse('1:{"success":true,"subscription":{"usage":[]}}'),
+    (err) => err instanceof MuseQuotaParseError && err.code === "missing_percent_used",
+  );
+
+  // --- H3 / M1 / M3: Browser discovery fail-fast, redirect, timeout, stale ID, HTML 200, error sanitization ---
+  const aidA = "a".repeat(42);
+  const aidB = "b".repeat(42);
+  let scriptsList = [];
+  let chunkHandler = async () => ({ ok: true, status: 200, url: "https://muse.ai/_next/static/chunks/a.js", text: async () => `ref("${aidA}",null,"fetchSubscriptionAction")` });
+  let postHandler = async () => ({ ok: true, status: 200, url: "https://muse.ai/", headers: { get: () => "text/x-component" }, text: async () => sampleRsc(33) });
+  let chunkUrls = [];
+  let postCalls = [];
+  let throwRawError = null;
+  let evalHook = null;
+  const sharedWindow = {};
+
+  const srv = await createFakeCdpServer({
+    getUrl: () => "https://muse.ai/",
+    onCommand: async (method, params) => {
+      if (method === "Runtime.evaluate") {
+        const expr = params.expression || "";
+        if (expr.includes("__kstudio_quota_cancels") && !expr.includes("fetchSubscriptionAction")) {
+          vm.runInNewContext(expr, { window: sharedWindow });
+          return { result: { value: undefined } };
+        }
+        if (expr.includes("fetchSubscriptionAction")) {
+          if (throwRawError) {
+            throw new Error(throwRawError);
+          }
+          if (evalHook) {
+            const hookVal = await evalHook();
+            if (hookVal !== undefined) return { result: { value: hookVal } };
+          }
+          const val = await vm.runInNewContext(expr, {
+            window: sharedWindow,
+            location: { href: "https://muse.ai/", origin: "https://muse.ai" },
+            document: {
+              querySelectorAll: (sel) => {
+                if (sel === "script[src]") return scriptsList.map((src) => ({ src }));
+                return [];
+              },
+            },
+            fetch: async (url, init = {}) => {
+              const s = String(url);
+              if (s.includes("/_next/static/")) {
+                chunkUrls.push(s);
+                return chunkHandler(s, init);
+              }
+              postCalls.push({ aid: init.headers?.["Next-Action"] ?? "", redirect: init.redirect });
+              return postHandler(init);
+            },
+            URL,
+            AbortController,
+            TextDecoder,
+            setTimeout,
+            clearTimeout,
+          });
+          return { result: { value: val } };
+        }
+        return { result: { value: { url: "https://muse.ai/", title: "Muse" } } };
+      }
+      return {};
+    },
+  });
+
+  const t = new ChromeCdpMuseTransport({
+    cdpUrl: srv.cdpUrl,
+    accountId: "acc-q-harden",
+    quotaTimeoutMs: 80,
+  });
+
+  try {
+    // Third-party substring, non-.js, and duplicate same-origin URL filtered properly
+    scriptsList = [
+      "https://evil.example/_next/static/chunks/steal.js",
+      "https://muse.ai/_next/static/chunks/style.css",
+      "https://muse.ai/_next/static/chunks/a.js",
+      "https://muse.ai/_next/static/chunks/a.js",
+      "https://muse.ai/_next/static/chunks/b.js",
+    ];
+    chunkHandler = async (u) => {
+      if (u.endsWith("/a.js")) {
+        return { ok: false, status: 404, url: u, text: async () => "" };
+      }
+      return { ok: true, status: 200, url: u, text: async () => `("${aidA}", "fetchSubscriptionAction")` };
+    };
+    const rFilter = await t.quota();
+    assert.equal(rFilter.ok, true);
+    assert.deepEqual(chunkUrls, [
+      "https://muse.ai/_next/static/chunks/a.js",
+      "https://muse.ai/_next/static/chunks/b.js",
+    ]);
+    assert.equal(postCalls[0].redirect, "error");
+
+    // Chunk 403 / 429 / 500 fail fast on chunk #1 (no scan of chunk #2)
+    for (const status of [403, 429, 500]) {
+      await t.reload();
+      chunkUrls = [];
+      postCalls = [];
+      scriptsList = [
+        "https://muse.ai/_next/static/chunks/first.js",
+        "https://muse.ai/_next/static/chunks/second.js",
+      ];
+      chunkHandler = async (u) => ({ ok: false, status, url: u, text: async () => "" });
+      const rq = await t.quota();
+      assert.equal(rq.ok, false);
+      assert.equal(chunkUrls.length, 1, `status ${status} must fail fast on chunk #1`);
+      assert.equal(postCalls.length, 0);
+    }
+
+    // Chunk redirect (302 / redirected:true / throw) fail fast on chunk #1
+    for (const mode of ["302", "redirected", "throw"]) {
+      await t.reload();
+      chunkUrls = [];
+      postCalls = [];
+      scriptsList = [
+        "https://muse.ai/_next/static/chunks/first.js",
+        "https://muse.ai/_next/static/chunks/second.js",
+      ];
+      chunkHandler = async (u) => {
+        if (mode === "302") return { ok: false, status: 302, url: u, text: async () => "" };
+        if (mode === "redirected") return { ok: true, status: 200, redirected: true, url: "https://other.example/x.js", text: async () => "" };
+        throw new TypeError("Failed to fetch (redirect error)");
+      };
+      const rq = await t.quota();
+      assert.equal(rq.ok, false);
+      assert.equal(chunkUrls.length, 1, `redirect mode ${mode} must fail fast`);
+      assert.equal(postCalls.length, 0);
+    }
+
+    // AbortController timeout on hanging fetch
+    await t.reload();
+    scriptsList = ["https://muse.ai/_next/static/chunks/slow.js"];
+    chunkHandler = (_u, init) =>
+      new Promise((_resolve, reject) => {
+        init.signal?.addEventListener("abort", () => {
+          const err = new Error("Aborted");
+          err.name = "AbortError";
+          reject(err);
+        });
+      });
+    const rTimeout = await t.quota();
+    assert.equal(rTimeout.ok, false);
+    assert.match(rTimeout.error ?? "", /hết thời gian/i);
+
+    // Missing chunk -> no_action_id
+    await t.reload();
+    scriptsList = [];
+    const rNoChunk = await t.quota();
+    assert.equal(rNoChunk.ok, false);
+    assert.match(rNoChunk.error ?? "", /fetchSubscriptionAction/i);
+
+    // Prime cache with aidA, then stale 404 rediscover returning SAME aidA must NOT POST twice
+    scriptsList = ["https://muse.ai/_next/static/chunks/a.js"];
+    chunkUrls = [];
+    postCalls = [];
+    chunkHandler = async (u) => ({
+      ok: true,
+      status: 200,
+      url: u,
+      text: async () => `("${aidA}", "fetchSubscriptionAction")`,
+    });
+    postHandler = async () => ({
+      ok: true,
+      status: 200,
+      url: "https://muse.ai/",
+      headers: { get: () => "text/x-component" },
+      text: async () => sampleRsc(11),
+    });
+    assert.equal((await t.quota()).ok, true);
+    postCalls = [];
+    chunkUrls = [];
+    postHandler = async () => ({ ok: false, status: 404, url: "https://muse.ai/", text: async () => "" });
+    const rSameStale = await t.quota();
+    assert.equal(rSameStale.ok, false);
+    assert.match(rSameStale.error ?? "", /đã cũ/i);
+    assert.equal(postCalls.length, 1, "must NOT re-POST the exact same stale actionId");
+    assert.equal(chunkUrls.length, 1);
+
+    // Prime cache with aidA, then 404 rediscover returns aidB which ALSO 404s -> max 2 POSTs, no loop
+    postHandler = async () => ({
+      ok: true,
+      status: 200,
+      url: "https://muse.ai/",
+      headers: { get: () => "text/x-component" },
+      text: async () => sampleRsc(12),
+    });
+    assert.equal((await t.quota()).ok, true);
+    postCalls = [];
+    chunkUrls = [];
+    chunkHandler = async (u) => ({
+      ok: true,
+      status: 200,
+      url: u,
+      text: async () => `("${aidB}", "fetchSubscriptionAction")`,
+    });
+    postHandler = async () => ({ ok: false, status: 404, url: "https://muse.ai/", text: async () => "" });
+    const rDouble404 = await t.quota();
+    assert.equal(rDouble404.ok, false);
+    assert.match(rDouble404.error ?? "", /HTTP 404/);
+    assert.deepEqual(postCalls.map((p) => p.aid), [aidA, aidB]);
+
+    // Generic HTML 200, Login HTML 200, and redirect to /login
+    postHandler = async () => ({
+      ok: true,
+      status: 200,
+      url: "https://muse.ai/",
+      headers: { get: () => "text/html; charset=utf-8" },
+      text: async () => "<html><body>Maintenance page</body></html>",
+    });
+    const rHtml = await t.quota();
+    assert.equal(rHtml.ok, false);
+    assert.match(rHtml.error ?? "", /định dạng/i);
+
+    postHandler = async () => ({
+      ok: true,
+      status: 200,
+      url: "https://muse.ai/",
+      headers: { get: () => "text/html" },
+      text: async () => "<html><body>Please Log in</body></html>",
+    });
+    const rHtmlAuth = await t.quota();
+    assert.equal(rHtmlAuth.ok, false);
+    assert.match(rHtmlAuth.error ?? "", /đăng nhập/i);
+
+    postHandler = async () => ({
+      ok: true,
+      status: 200,
+      url: "https://muse.ai/login?next=/",
+      headers: { get: () => "text/x-component" },
+      text: async () => sampleRsc(5),
+    });
+    const rLoginRedir = await t.quota();
+    assert.equal(rLoginRedir.ok, false);
+    assert.match(rLoginRedir.error ?? "", /đăng nhập/i);
+
+    // Raw exception containing "percentUsed" must NOT leak raw err.message
+    throwRawError = "SECRET_LEAK_percentUsed_TOKEN_XYZ";
+    const rSan = await t.quota();
+    assert.equal(rSan.ok, false);
+    assert.doesNotMatch(rSan.error ?? "", /SECRET_LEAK|TOKEN_XYZ/);
+    throwRawError = null;
+
+    // --- H2: Lifecycle races (reload mid-flight, close mid-flight, quota after close, turnRunning, serialized ensureClient) ---
+    postHandler = async () => ({
+      ok: true,
+      status: 200,
+      url: "https://muse.ai/",
+      headers: { get: () => "text/x-component" },
+      text: async () => sampleRsc(44),
+    });
+    chunkUrls = [];
+    let reloadTriggered = false;
+    evalHook = async () => {
+      if (!reloadTriggered) {
+        reloadTriggered = true;
+        await t.reload();
+        return { kind: "ok", status: 200, actionId: aidA, body: sampleRsc(44) };
+      }
+      return undefined;
+    };
+    const rReloadMid = await t.quota();
+    assert.equal(rReloadMid.ok, false);
+    assert.match(rReloadMid.error ?? "", /thay đổi hoặc đóng/i);
+    evalHook = null;
+    // Next quota() must rediscover chunk because reload mid-flight did NOT cache actionId
+    chunkUrls = [];
+    const rAfterReload = await t.quota();
+    assert.equal(rAfterReload.ok, true);
+    assert.equal(chunkUrls.length, 1);
+
+    // R2-M4: POST 429 / 503 with hanging body return immediately with structured status
+    for (const status of [429, 503]) {
+      let bodyCancelled = false;
+      postHandler = async () => ({
+        ok: false,
+        status,
+        url: "https://muse.ai/",
+        headers: { get: () => "text/plain" },
+        body: { cancel: async () => { bodyCancelled = true; } },
+        text: () => new Promise(() => {}),
+      });
+      const t0 = Date.now();
+      const rFast = await t.quota();
+      const dt = Date.now() - t0;
+      assert.equal(rFast.ok, false);
+      assert.equal(rFast.httpStatus, status);
+      assert.equal(rFast.isRateLimit, status === 429);
+      assert.equal(bodyCancelled, true);
+      assert.ok(dt < 600, `status ${status} with hanging body must return fast (${dt}ms)`);
+    }
+
+    // R2-L1: Fragment auth URLs (/login#foo, /checkpoints#step1) classified as auth_error
+    for (const authFragUrl of ["https://muse.ai/login#foo", "https://muse.ai/checkpoints#step1"]) {
+      postHandler = async () => ({
+        ok: true,
+        status: 200,
+        url: authFragUrl,
+        headers: { get: () => "text/x-component" },
+        text: async () => sampleRsc(5),
+      });
+      const rFrag = await t.quota();
+      assert.equal(rFrag.ok, false);
+      assert.equal(rFrag.isAuthError, true);
+    }
+
+    // R2-L2: Oversized Content-Length and ReadableStream body cancel early
+    let clCancelled = false;
+    postHandler = async () => ({
+      ok: true,
+      status: 200,
+      url: "https://muse.ai/",
+      headers: { get: (k) => (k.toLowerCase() === "content-length" ? String(300 * 1024) : "text/x-component") },
+      body: { cancel: async () => { clCancelled = true; } },
+      text: async () => { throw new Error("must not call text()"); },
+    });
+    const rClBig = await t.quota();
+    assert.equal(rClBig.ok, false);
+    assert.match(rClBig.error ?? "", /giới hạn kích thước/i);
+    assert.equal(clCancelled, true);
+
+    let streamCancelled = false;
+    let streamReads = 0;
+    postHandler = async () => ({
+      ok: true,
+      status: 200,
+      url: "https://muse.ai/",
+      headers: { get: () => "text/x-component" },
+      body: {
+        getReader: () => ({
+          read: async () => {
+            streamReads += 1;
+            return { done: false, value: new Uint8Array(160 * 1024) };
+          },
+          cancel: async () => {
+            streamCancelled = true;
+          },
+        }),
+      },
+      text: async () => { throw new Error("must not fall back to text()"); },
+    });
+    const rStreamBig = await t.quota();
+    assert.equal(rStreamBig.ok, false);
+    assert.match(rStreamBig.error ?? "", /giới hạn kích thước/i);
+    assert.equal(streamCancelled, true);
+    assert.equal(streamReads, 2);
+
+    // R2-H2: quota() started BEFORE pauseIdleWatchForTurn() is aborted via browser cancel registry before POST
+    await t.reload();
+    scriptsList = ["https://muse.ai/_next/static/chunks/slow-turn.js"];
+    postCalls = [];
+    chunkUrls = [];
+    let chunkAborted = false;
+    chunkHandler = (_u, init) =>
+      new Promise((_resolve, reject) => {
+        init.signal?.addEventListener("abort", () => {
+          chunkAborted = true;
+          const err = new Error("Aborted");
+          err.name = "AbortError";
+          reject(err);
+        });
+      });
+    const pQuotaBeforeTurn = t.quota();
+    await delay(15);
+    await t.pauseIdleWatchForTurn();
+    const rAbortedByTurn = await pQuotaBeforeTurn;
+    assert.equal(rAbortedByTurn.ok, false);
+    assert.equal(chunkAborted, true);
+    assert.equal(postCalls.length, 0);
+    t.resumeIdleWatchAfterTurn();
+
+    // Even if CDP returns { ok, actionId } right after pauseIdleWatchForTurn(), isInvalidated() blocks caching
+    let turnHookFired = false;
+    evalHook = async () => {
+      if (!turnHookFired) {
+        turnHookFired = true;
+        await t.pauseIdleWatchForTurn();
+        return { kind: "ok", status: 200, actionId: aidA, body: sampleRsc(55) };
+      }
+      return undefined;
+    };
+    const rTurnRaceOk = await t.quota();
+    assert.equal(rTurnRaceOk.ok, false);
+    assert.match(rTurnRaceOk.error ?? "", /lượt chat/i);
+    evalHook = null;
+    t.resumeIdleWatchAfterTurn();
+    // Next quota() must still rediscover chunk (nothing cached from rTurnRaceOk)
+    scriptsList = ["https://muse.ai/_next/static/chunks/a.js"];
+    chunkUrls = [];
+    chunkHandler = async (u) => ({ ok: true, status: 200, url: u, text: async () => `("${aidA}", "fetchSubscriptionAction")` });
+    postHandler = async () => ({ ok: true, status: 200, url: "https://muse.ai/", headers: { get: () => "text/x-component" }, text: async () => sampleRsc(44) });
+    assert.equal((await t.quota()).ok, true);
+    assert.equal(chunkUrls.length, 1);
+
+    // R2-M5: Reload barrier blocks quota() admission until old client teardown finishes
+    let barrierEvalCalls = 0;
+    let barrierConn = true;
+    const barrierClient = {
+      isConnected: () => barrierConn,
+      connectToMusePage: async () => { barrierConn = true; return { targetId: "tb", url: "https://muse.ai/", title: "Muse" }; },
+      evaluate: async (expr) => {
+        if (String(expr).includes("fetchSubscriptionAction")) {
+          barrierEvalCalls += 1;
+          return { kind: "ok", status: 200, actionId: aidA, body: sampleRsc(29) };
+        }
+        return "https://muse.ai/";
+      },
+      onEvent: () => () => {},
+      send: async () => ({}),
+      close: async () => {
+        await delay(50);
+        barrierConn = false;
+      },
+    };
+    const tBarrier = new ChromeCdpMuseTransport({
+      cdpUrl: srv.cdpUrl,
+      accountId: "acc-q-barrier",
+      clientFactory: () => barrierClient,
+    });
+    await tBarrier.ensureClient();
+    const pReloadBarrier = tBarrier.reload();
+    const rDuringReload = await tBarrier.quota();
+    assert.equal(rDuringReload.ok, false);
+    assert.match(rDuringReload.error ?? "", /đang tải lại/i);
+    assert.equal(barrierEvalCalls, 0);
+    await pReloadBarrier;
+    const rPostReload = await tBarrier.quota();
+    assert.equal(rPostReload.ok, true);
+    assert.equal(barrierEvalCalls, 1);
+    await tBarrier.close();
+
+    // pauseIdleWatchForTurn blocks quota() with 0 quota evaluate calls
+    await t.pauseIdleWatchForTurn();
+    postCalls = [];
+    const rDuringTurn = await t.quota();
+    assert.equal(rDuringTurn.ok, false);
+    assert.match(rDuringTurn.error ?? "", /lượt chat/i);
+    assert.equal(postCalls.length, 0);
+    t.resumeIdleWatchAfterTurn();
+
+    // close() mid-flight returns ok:false and subsequent quota() performs 0 connects
+    let closeTriggered = false;
+    evalHook = async () => {
+      if (!closeTriggered) {
+        closeTriggered = true;
+        await t.close();
+        return { kind: "ok", status: 200, actionId: aidA, body: sampleRsc(44) };
+      }
+      return undefined;
+    };
+    const rCloseMid = await t.quota();
+    assert.equal(rCloseMid.ok, false);
+    evalHook = null;
+    const rAfterClose = await t.quota();
+    assert.equal(rAfterClose.ok, false);
+    assert.match(rAfterClose.error ?? "", /đã đóng/i);
+
+    // Serialized ensureClient() opens at most 1 connectToMusePage simultaneously
+    let connectCalls = 0;
+    let activeConnects = 0;
+    let maxConcurrentConnects = 0;
+    let isConn = false;
+    const fakeClient = {
+      isConnected: () => isConn,
+      connectToMusePage: async () => {
+        connectCalls += 1;
+        activeConnects += 1;
+        maxConcurrentConnects = Math.max(maxConcurrentConnects, activeConnects);
+        await delay(25);
+        isConn = true;
+        activeConnects -= 1;
+        return { targetId: "t1", url: "https://muse.ai/", title: "Muse" };
+      },
+      evaluate: async () => ({ kind: "no_action_id" }),
+      onEvent: () => () => {},
+      send: async () => ({}),
+      close: async () => { isConn = false; },
+    };
+    const tSerial = new ChromeCdpMuseTransport({
+      cdpUrl: srv.cdpUrl,
+      accountId: "acc-q-serial",
+      clientFactory: () => fakeClient,
+    });
+    await Promise.all([tSerial.ensureClient(), tSerial.ensureClient(), tSerial.test()]);
+    assert.equal(connectCalls, 1);
+    assert.equal(maxConcurrentConnects, 1);
+    await tSerial.close();
+  } finally {
+    await t.close();
+    await srv.close();
+  }
+});
+
+test("MuseService quota: H1 quarantine guard/mid-flight/unlock, exact 10m TTL, concurrent dedup, M4 backoff/429 throttle, PATCH & DELETE", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "ts-muse-q-svc-"));
+  const db = openStudioDatabase(path.join(dir, "studio.db"));
+  const realDateNow = Date.now;
+  let fakeNow = 1_798_000_000_000;
+  Date.now = () => fakeNow;
+
+  let quotaImpl = async () => ({
+    ok: true,
+    quota: {
+      tierId: "free",
+      tierName: "Muse Free",
+      isPaid: false,
+      percentUsed: 15,
+      quotaStatus: "SUFFICIENT",
+      resetsAt: null,
+      usageLabel: "Free",
+      usageValueLabel: "15% used",
+      topupLabel: null,
+      topupValueLabel: null,
+      topupBalance: null,
+      topupTotal: null,
+      topupPercentUsed: null,
+      renewsAt: null,
+      fetchedAt: fakeNow,
+    },
+    error: null,
+  });
+  let quotaCalls = 0;
+
+  const service = new MuseService({
+    configDir: dir,
+    db,
+    token: GLOBAL_TOKEN,
+    allowedHostSet: new Set([HOST]),
+    sf: { fsRequest: async () => ({ ok: false, error: "unused" }) },
+    transportFactory: () => ({
+      isConnected: () => true,
+      test: async () => ({ ok: true, vmIdPrefix: "chrome-cdp", latencyMs: 1, error: null }),
+      quota: async () => {
+        quotaCalls += 1;
+        return quotaImpl();
+      },
+      runTurn: async () => ({ threadId: "t-1", text: "ok" }),
+      cancel: async () => true,
+      reload: async () => {},
+      close: async () => {},
+    }),
+  });
+  const app = new Hono();
+  service.registerApiRoutes(app);
+
+  try {
+    const created = await (
+      await app.request("/api/muse/accounts", {
+        method: "POST",
+        headers: { host: HOST, "content-type": "application/json" },
+        body: JSON.stringify({ label: "SvcQuota", transport: "chrome-cdp", cdpUrl: "http://127.0.0.1:9321" }),
+      })
+    ).json();
+    const accId = created.account.id;
+
+    // 1. Concurrent getQuota() + getAllQuotas() share 1 transport.quota() call
+    let releaseFirst;
+    const gate = new Promise((r) => { releaseFirst = r; });
+    const baseImpl = quotaImpl;
+    quotaImpl = async () => {
+      await gate;
+      return baseImpl();
+    };
+    const pOne = service.getQuota(false, accId);
+    const pAll = service.getAllQuotas(false);
+    await delay(10);
+    releaseFirst();
+    const [rOne, rAll] = await Promise.all([pOne, pAll]);
+    assert.equal(quotaCalls, 1);
+    assert.equal(rOne.ok, true);
+    assert.equal(rAll[accId].ok, true);
+
+    // 2. Exact 10m TTL boundary via fake Date.now
+    quotaImpl = baseImpl;
+    fakeNow += 9 * 60_000 + 59_000;
+    const rHit = await service.getQuota(false, accId);
+    assert.equal(rHit.cached, true);
+    assert.equal(quotaCalls, 1);
+    fakeNow += 2_000; // 10m01s
+    const rMiss = await service.getQuota(false, accId);
+    assert.equal(rMiss.cached, false);
+    assert.equal(quotaCalls, 2);
+
+    // 3. M4 backoff (when cache is expired): 429 -> background blocked 10m, manual throttled 15s
+    fakeNow += 10 * 60_000 + 1_000;
+    quotaImpl = async () => ({ ok: false, quota: null, error: "Muse trả HTTP 429 khi kiểm tra hạn mức." });
+    const r429 = await service.getQuota(false, accId);
+    assert.equal(r429.ok, false);
+    assert.equal(r429.quota?.percentUsed, 15);
+    assert.equal(quotaCalls, 3);
+    assert.equal((await service.getQuota(false, accId)).ok, false);
+    assert.equal(quotaCalls, 3, "background call must respect 429 cooldown");
+    assert.equal((await service.getQuota(true, accId)).ok, false);
+    assert.equal(quotaCalls, 3, "manual force refresh must be throttled for 15s after 429");
+    fakeNow += 16_000;
+    assert.equal((await service.getQuota(true, accId)).ok, false);
+    assert.equal(quotaCalls, 4, "manual refresh allowed after 15s");
+    assert.equal((await service.getQuota(false, accId)).ok, false);
+    assert.equal(quotaCalls, 4, "background call still paused within 10m cooldown");
+
+    // 4. PATCH changing cdpUrl clears cache & cooldown immediately
+    const patchRes = await app.request(`/api/muse/accounts/${accId}`, {
+      method: "PATCH",
+      headers: { host: HOST, "content-type": "application/json" },
+      body: JSON.stringify({ cdpUrl: "http://127.0.0.1:9322" }),
+    });
+    assert.equal(patchRes.status, 200);
+    quotaImpl = async () => ({
+      ok: true,
+      quota: { ...(await baseImpl()).quota, percentUsed: 66, fetchedAt: fakeNow },
+      error: null,
+    });
+    const rAfterPatch = await service.getQuota(false, accId);
+    assert.equal(rAfterPatch.ok, true);
+    assert.equal(rAfterPatch.cached, false);
+    assert.equal(rAfterPatch.quota?.percentUsed, 66);
+
+    // 5. 401 backoff blocks background calls for 10m; 500 backoff is 60s then 180s
+    fakeNow += 10 * 60_000 + 1_000;
+    const before401 = quotaCalls;
+    quotaImpl = async () => ({ ok: false, quota: null, error: "Chrome GUI chưa đăng nhập Muse (401)." });
+    await service.getQuota(false, accId);
+    assert.equal(quotaCalls, before401 + 1);
+    fakeNow += 9 * 60_000;
+    await service.getQuota(false, accId);
+    assert.equal(quotaCalls, before401 + 1, "401 cooldown must hold for 10m");
+    fakeNow += 61_000;
+    // Reset via PATCH transport-free manual success -> then test 500 exponential backoff
+    quotaImpl = async () => ({
+      ok: true,
+      quota: { ...(await baseImpl()).quota, percentUsed: 20, fetchedAt: fakeNow },
+      error: null,
+    });
+    await service.getQuota(true, accId);
+    fakeNow += 10 * 60_000 + 1_000;
+    const before500 = quotaCalls;
+    quotaImpl = async () => ({ ok: false, quota: null, error: "Muse trả HTTP 500 khi kiểm tra hạn mức." });
+    await service.getQuota(false, accId);
+    assert.equal(quotaCalls, before500 + 1);
+    fakeNow += 30_000;
+    await service.getQuota(false, accId);
+    assert.equal(quotaCalls, before500 + 1, "1st 500 cooldown must hold 60s");
+    fakeNow += 31_000;
+    await service.getQuota(false, accId);
+    assert.equal(quotaCalls, before500 + 2, "1st 500 cooldown expired after 60s");
+    fakeNow += 120_000;
+    await service.getQuota(false, accId);
+    assert.equal(quotaCalls, before500 + 2, "2nd 500 cooldown must hold 180s");
+
+    // 6. H1: Quarantine mid-flight discards result, does NOT write cache or tierName
+    let resolveMid;
+    quotaImpl = () => new Promise((r) => { resolveMid = r; });
+    const pMid = service.getQuota(true, accId);
+    await delay(10);
+    service.getWatcher()?.reportExternalIntrusion({
+      accountId: accId,
+      vmId: "chrome-cdp",
+      severity: "critical",
+      kind: "foreign_message",
+      reason: "Test critical intrusion",
+    });
+    resolveMid({
+      ok: true,
+      quota: { ...(await baseImpl()).quota, tierName: "Hijacked Tier", percentUsed: 99, fetchedAt: fakeNow },
+      error: null,
+    });
+    const rMid = await pMid;
+    assert.equal(rMid.ok, false);
+    assert.equal(rMid.quota, null);
+    const summaryQuar = service.listAccountSummaries().find((a) => a.id === accId);
+    assert.equal(summaryQuar?.quota, null);
+    assert.equal(summaryQuar?.quotaError, null);
+    assert.notEqual(summaryQuar?.tierName, "Hijacked Tier");
+
+    // Quarantine before request: 0 network calls on both getQuota & getAllQuotas
+    const callsWhileQuar = quotaCalls;
+    quotaImpl = baseImpl;
+    const rqPre = await service.getQuota(true, accId);
+    const rqAll = await service.getAllQuotas(true);
+    assert.equal(rqPre.ok, false);
+    assert.equal(rqPre.quota, null);
+    assert.equal(rqAll[accId].ok, false);
+    assert.equal(quotaCalls, callsWhileQuar);
+
+    // Unlock restores quota lookup & clears cooldown
+    const unlockRes = await app.request("/api/muse/audit/unlock", {
+      method: "POST",
+      headers: { host: HOST, "content-type": "application/json" },
+      body: JSON.stringify({ accountId: accId }),
+    });
+    assert.equal(unlockRes.status, 200);
+    const rUnlocked = await service.getQuota(false, accId);
+    assert.equal(rUnlocked.ok, true);
+    assert.equal(quotaCalls, callsWhileQuar + 1);
+
+    // 6b. R2-H1: Request A pending -> quarantine -> unlock -> Request B pending -> Request A resolves late
+    let resolveStale;
+    quotaImpl = () => new Promise((r) => { resolveStale = r; });
+    const pStale = service.getQuota(true, accId);
+    await delay(10);
+    const callsAfterStaleStart = quotaCalls;
+    service.getWatcher()?.reportExternalIntrusion({
+      accountId: accId,
+      vmId: "chrome-cdp",
+      severity: "critical",
+      kind: "foreign_message",
+      reason: "R2-H1 intrusion before late response",
+    });
+    const unlockRes2 = await app.request("/api/muse/audit/unlock", {
+      method: "POST",
+      headers: { host: HOST, "content-type": "application/json" },
+      body: JSON.stringify({ accountId: accId }),
+    });
+    assert.equal(unlockRes2.status, 200);
+    let resolveFresh;
+    quotaImpl = () => new Promise((r) => { resolveFresh = r; });
+    const pFresh = service.getQuota(true, accId);
+    const pFreshJoin = service.getQuota(false, accId);
+    await delay(10);
+    assert.equal(quotaCalls, callsAfterStaleStart + 1, "concurrent callers after unlock must share Request B");
+    // Now Request A (pre-quarantine) resolves with stale data
+    resolveStale({
+      ok: true,
+      quota: { ...(await baseImpl()).quota, tierName: "PreQuarantineStale", percentUsed: 88, fetchedAt: fakeNow },
+      error: null,
+    });
+    const rStale = await pStale;
+    assert.equal(rStale.ok, false);
+    assert.equal(rStale.quota, null);
+    assert.notEqual(
+      service.listAccountSummaries().find((a) => a.id === accId)?.tierName,
+      "PreQuarantineStale",
+    );
+    // Request A's finally must NOT clear Request B's quotaInFlight!
+    const pFreshJoin2 = service.getQuota(false, accId);
+    await delay(10);
+    assert.equal(quotaCalls, callsAfterStaleStart + 1, "stale finally must NOT clear active Request B");
+    resolveFresh({
+      ok: true,
+      quota: { ...(await baseImpl()).quota, tierName: "PostUnlockFresh", percentUsed: 19, fetchedAt: fakeNow },
+      error: null,
+    });
+    const [rFresh, rFreshJoin, rFreshJoin2] = await Promise.all([pFresh, pFreshJoin, pFreshJoin2]);
+    assert.equal(rFresh.ok, true);
+    assert.equal(rFresh.quota?.percentUsed, 19);
+    assert.equal(rFreshJoin.quota?.percentUsed, 19);
+    assert.equal(rFreshJoin2.quota?.percentUsed, 19);
+    assert.equal(
+      service.listAccountSummaries().find((a) => a.id === accId)?.tierName,
+      "PostUnlockFresh",
+    );
+
+    // 6c. R2-M4: Structured 429 metadata triggers cooldown & 15s manual throttle even without "429" text
+    fakeNow += 10 * 60_000 + 1_000;
+    const beforeMeta429 = quotaCalls;
+    quotaImpl = async () => ({
+      ok: false,
+      quota: null,
+      error: "upstream busy",
+      httpStatus: 429,
+      isRateLimit: true,
+    });
+    assert.equal((await service.getQuota(false, accId)).ok, false);
+    assert.equal(quotaCalls, beforeMeta429 + 1);
+    assert.equal((await service.getQuota(false, accId)).ok, false);
+    assert.equal(quotaCalls, beforeMeta429 + 1, "structured 429 must activate background cooldown");
+    assert.equal((await service.getQuota(true, accId)).ok, false);
+    assert.equal(quotaCalls, beforeMeta429 + 1, "structured 429 must activate 15s manual throttle");
+    fakeNow += 16_000;
+    assert.equal((await service.getQuota(true, accId)).ok, false);
+    assert.equal(quotaCalls, beforeMeta429 + 2, "manual refresh allowed after 15s");
+
+    // 7. PATCH changing transport clears cache & DELETE cleans up account cleanly
+    const beforeTransportPatch = quotaCalls;
+    quotaImpl = baseImpl;
+    const patchTransportRes = await app.request(`/api/muse/accounts/${accId}`, {
+      method: "PATCH",
+      headers: { host: HOST, "content-type": "application/json" },
+      body: JSON.stringify({
+        transport: "python-worker",
+        cookie: "hatch_sess=test_cookie_value_123456",
+      }),
+    });
+    assert.equal(patchTransportRes.status, 200);
+    assert.equal(service.listAccountSummaries().find((a) => a.id === accId)?.quota, null);
+    const rAfterTransportPatch = await service.getQuota(false, accId);
+    assert.equal(rAfterTransportPatch.ok, true);
+    assert.equal(rAfterTransportPatch.cached, false);
+    assert.equal(quotaCalls, beforeTransportPatch + 1);
+
+    const delRes = await app.request(`/api/muse/accounts/${accId}`, {
+      method: "DELETE",
+      headers: { host: HOST },
+    });
+    assert.equal(delRes.status, 200);
+    assert.equal(service.hasAccount(accId), false);
+  } finally {
+    Date.now = realDateNow;
+    await service.closeAll();
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 
 

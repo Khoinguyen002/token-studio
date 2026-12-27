@@ -132,7 +132,10 @@ const MAX_TRACE_OUTPUT_CHARS = 12_000;
 const MAX_DIFF_RAW_BYTES = 512 * 1024;
 const MAX_GREP_VERIFY_FILES = 50;
 const DEFAULT_CANCEL_ACK_TIMEOUT_MS = 6_000;
-const QUOTA_CACHE_TTL_MS = 5 * 60_000;
+const QUOTA_CACHE_TTL_MS = 10 * 60_000;
+const QUOTA_FAILURE_BACKOFF_MS = [60_000, 180_000, 600_000] as const;
+const QUOTA_AUTH_OR_RATE_LIMIT_COOLDOWN_MS = 10 * 60_000;
+const QUOTA_MANUAL_RATE_LIMIT_COOLDOWN_MS = 15_000;
 const QUOTA_TIMEOUT_MS = 45_000;
 const MAX_MUSE_MEDIA_BYTES = 25 * 1024 * 1024;
 const MAX_MUSE_INBOUND_ATTACHMENTS = 8;
@@ -1299,7 +1302,15 @@ export interface MuseTransport {
   getStageDir?(): string | null;
   reload(): Promise<void>;
   test(): Promise<{ ok: boolean; vmIdPrefix?: string | null; latencyMs?: number; error?: string | null }>;
-  quota?(): Promise<{ ok: boolean; quota?: MuseQuotaSnapshot | null; error?: string | null }>;
+  quota?(): Promise<{
+    ok: boolean;
+    quota?: MuseQuotaSnapshot | null;
+    error?: string | null;
+    httpStatus?: number | null;
+    isAuthError?: boolean;
+    isRateLimit?: boolean;
+  }>;
+  invalidateQuota?(): void;
   setWatcherHandlers?(handlers: MuseWatcherHandlers | null): void;
   startIdleWatch?(): Promise<void>;
   stopIdleWatch?(): Promise<void>;
@@ -2614,6 +2625,10 @@ interface MuseAccountRuntime {
     error: string | null;
   }> | null;
   quotaError: string | null;
+  quotaGeneration: number;
+  quotaCooldownUntil: number;
+  quotaRateLimitUntil: number;
+  quotaConsecutiveFailures: number;
   vmIdPrefix: string | null;
   mutationTail: Promise<void>;
 }
@@ -3005,6 +3020,7 @@ export class MuseService {
           getAccountLabel: (accountId) => this.store.getAccount(accountId)?.label ?? accountId,
           onCriticalQuarantine: (accountId) => {
             this.localQuarantinedAccounts.add(accountId);
+            this.invalidateQuotaOnQuarantine(accountId);
             this.revokeLeases({ accountId });
           },
           ...opts.watcherOptions,
@@ -3202,6 +3218,10 @@ export class MuseService {
         quotaCache: null,
         quotaInFlight: null,
         quotaError: null,
+        quotaGeneration: 1,
+        quotaCooldownUntil: 0,
+        quotaRateLimitUntil: 0,
+        quotaConsecutiveFailures: 0,
         vmIdPrefix: null,
         mutationTail: Promise.resolve(),
       };
@@ -3237,6 +3257,65 @@ export class MuseService {
     } catch {
       // ignore invalid CDP URL at startup
     }
+  }
+
+  private invalidateQuotaOnQuarantine(accountId: string): void {
+    const rt = this.runtimes.get(accountId);
+    if (!rt) return;
+    rt.quotaGeneration += 1;
+    rt.quotaCache = null;
+    rt.quotaInFlight = null;
+    rt.quotaError = null;
+    rt.quotaCooldownUntil = 0;
+    rt.quotaRateLimitUntil = 0;
+    rt.quotaConsecutiveFailures = 0;
+    rt.transport?.invalidateQuota?.();
+  }
+
+  private resetQuotaFailureState(rt: MuseAccountRuntime): void {
+    rt.quotaError = null;
+    rt.quotaCooldownUntil = 0;
+    rt.quotaRateLimitUntil = 0;
+    rt.quotaConsecutiveFailures = 0;
+  }
+
+  private recordQuotaFailure(
+    rt: MuseAccountRuntime,
+    msg: string,
+    meta?: { httpStatus?: number | null; isAuthError?: boolean; isRateLimit?: boolean },
+  ): void {
+    const now = Date.now();
+    rt.quotaError = msg;
+    const isRateLimit =
+      Boolean(meta?.isRateLimit || meta?.httpStatus === 429) ||
+      /\b429\b|rate.?limit|quá nhiều yêu cầu/i.test(msg);
+    const isAuthOrCheckpoint =
+      Boolean(meta?.isAuthError || meta?.httpStatus === 401 || meta?.httpStatus === 403) ||
+      /\b401\b|\b403\b|chưa đăng nhập|hết hạn|checkpoint|loggedout|đăng nhập/i.test(msg);
+    if (isRateLimit) {
+      rt.quotaConsecutiveFailures += 1;
+      rt.quotaCooldownUntil = Math.max(
+        rt.quotaCooldownUntil,
+        now + QUOTA_AUTH_OR_RATE_LIMIT_COOLDOWN_MS,
+      );
+      rt.quotaRateLimitUntil = Math.max(
+        rt.quotaRateLimitUntil,
+        now + QUOTA_MANUAL_RATE_LIMIT_COOLDOWN_MS,
+      );
+      return;
+    }
+    if (isAuthOrCheckpoint) {
+      rt.quotaConsecutiveFailures += 1;
+      rt.quotaCooldownUntil = Math.max(
+        rt.quotaCooldownUntil,
+        now + QUOTA_AUTH_OR_RATE_LIMIT_COOLDOWN_MS,
+      );
+      return;
+    }
+    const idx = Math.min(rt.quotaConsecutiveFailures, QUOTA_FAILURE_BACKOFF_MS.length - 1);
+    const backoffMs = QUOTA_FAILURE_BACKOFF_MS[idx] ?? QUOTA_AUTH_OR_RATE_LIMIT_COOLDOWN_MS;
+    rt.quotaConsecutiveFailures += 1;
+    rt.quotaCooldownUntil = Math.max(rt.quotaCooldownUntil, now + backoffMs);
   }
 
   private handleChromeForeignActivity(
@@ -3296,6 +3375,7 @@ export class MuseService {
 
     // C2: Lock account in memory and revoke all active leases SYNCHRONOUSLY BEFORE persistence!
     this.localQuarantinedAccounts.add(accountId);
+    this.invalidateQuotaOnQuarantine(accountId);
     this.revokeLeases({ accountId });
     this.loggerBus?.warn(
       "agent",
@@ -3436,9 +3516,11 @@ export class MuseService {
       }
       rt.state = targetState;
       rt.generation += 1;
+      rt.quotaGeneration += 1;
       rt.quotaCache = null;
       rt.quotaInFlight = null;
-      rt.quotaError = null;
+      this.resetQuotaFailureState(rt);
+      rt.transport?.invalidateQuota?.();
       rt.vmIdPrefix = null;
       try {
         await this.disposeTransport(rt);
@@ -3497,7 +3579,8 @@ export class MuseService {
     return this.store.listAccounts().map((acc) => {
       const auth = this.store.getAuthConfig(acc.id);
       const rt = this.runtimes.get(acc.id);
-      const quota = rt?.quotaCache?.data ?? null;
+      const quarantined = this.isAccountQuarantined(acc.id);
+      const quota = quarantined ? null : (rt?.quotaCache?.data ?? null);
       return {
         id: acc.id,
         label: acc.label,
@@ -3520,7 +3603,7 @@ export class MuseService {
         tierName: quota?.tierName ?? acc.tierName ?? null,
         vmIdPrefix: rt?.vmIdPrefix ?? null,
         quota,
-        quotaError: rt?.quotaError ?? null,
+        quotaError: quarantined ? null : (rt?.quotaError ?? null),
         intrusionWatchEnabled: Boolean(acc.intrusionWatchEnabled),
         watch: this.watcher
           ? this.watcher.getSummary(acc.id, this.isWatchEnabledForAccount(acc))
@@ -3620,22 +3703,61 @@ export class MuseService {
     if (!acc) {
       return { ok: false, accountId: null, quota: null, cached: false, error: "Chưa cấu hình tài khoản Muse." };
     }
-    if ((acc.transport ?? "python-worker") === "chrome-cdp") {
+    if (this.isAccountQuarantined(acc.id)) {
+      this.invalidateQuotaOnQuarantine(acc.id);
       return {
         ok: false,
         accountId: acc.id,
         quota: null,
         cached: false,
-        error: "Chrome GUI transport không tự poll quota.",
+        error: `Tài khoản Muse "${acc.label}" đang bị khóa cách ly do phát hiện hoạt động lạ. Vào Settings → Muse để kiểm tra và mở khóa.`,
       };
     }
-    const auth = this.store.getAuthConfig(acc.id);
-    if (!auth?.cookie) {
-      return { ok: false, accountId: acc.id, quota: null, cached: false, error: "Chưa cấu hình Cookie Muse." };
+    const isChromeCdp = (acc.transport ?? "python-worker") === "chrome-cdp";
+    if (isChromeCdp) {
+      if (!acc.cdpUrl?.trim()) {
+        return { ok: false, accountId: acc.id, quota: null, cached: false, error: "Chưa cấu hình CDP URL cho Chrome GUI." };
+      }
+    } else {
+      const auth = this.store.getAuthConfig(acc.id);
+      if (!auth?.cookie) {
+        return { ok: false, accountId: acc.id, quota: null, cached: false, error: "Chưa cấu hình Cookie Muse." };
+      }
     }
     const rt = this.getOrCreateRuntime(acc.id);
-    if (!forceRefresh && rt.quotaCache && Date.now() < rt.quotaCache.expiresAt) {
+    const now = Date.now();
+    if (!forceRefresh && rt.quotaCache && now < rt.quotaCache.expiresAt) {
       return { ok: true, accountId: acc.id, quota: rt.quotaCache.data, cached: true, error: null };
+    }
+    if (!forceRefresh && rt.quotaCooldownUntil > now) {
+      return {
+        ok: false,
+        accountId: acc.id,
+        quota: rt.quotaCache?.data ?? null,
+        cached: false,
+        error: rt.quotaError || "Tạm hoãn kiểm tra hạn mức Muse do lỗi gần đây.",
+      };
+    }
+    if (forceRefresh && rt.quotaRateLimitUntil > now) {
+      return {
+        ok: false,
+        accountId: acc.id,
+        quota: rt.quotaCache?.data ?? null,
+        cached: false,
+        error: rt.quotaError || "Muse đang giới hạn tần suất (HTTP 429), vui lòng thử lại sau.",
+      };
+    }
+    if (
+      isChromeCdp &&
+      (rt.semaphore.stats().active > 0 || this.hasActiveLeaseForAccount(acc.id))
+    ) {
+      return {
+        ok: false,
+        accountId: acc.id,
+        quota: rt.quotaCache?.data ?? null,
+        cached: false,
+        error: "Tài khoản Muse đang xử lý lượt chat, tạm hoãn làm mới hạn mức.",
+      };
     }
 
     let op: ReturnType<MuseService["enterOperation"]>;
@@ -3677,26 +3799,54 @@ export class MuseService {
 
     if (!rt.quotaInFlight) {
       const capturedGen = op.gen;
-      rt.quotaInFlight = transport
+      const capturedQuotaGen = rt.quotaGeneration;
+      const isStale = () =>
+        rt.generation !== capturedGen ||
+        rt.quotaGeneration !== capturedQuotaGen ||
+        rt.state !== "ready";
+      const inFlightPromise: NonNullable<MuseAccountRuntime["quotaInFlight"]> = transport
         .quota()
         .then((res) => {
-          if (rt.generation !== capturedGen || rt.state !== "ready") {
+          if (this.isAccountQuarantined(acc.id)) {
+            this.invalidateQuotaOnQuarantine(acc.id);
             return {
               ok: false,
               accountId: acc.id,
               quota: null,
               cached: false,
-              error: "Tài khoản Muse đã thay đổi trong lúc kiểm tra hạn mức.",
+              error: `Tài khoản Muse "${acc.label}" đang bị khóa cách ly do phát hiện hoạt động lạ. Vào Settings → Muse để kiểm tra và mở khóa.`,
+            };
+          }
+          if (isStale()) {
+            return {
+              ok: false,
+              accountId: acc.id,
+              quota: null,
+              cached: false,
+              error: "Tài khoản Muse đã thay đổi hoặc vừa được mở khóa trong lúc kiểm tra hạn mức.",
             };
           }
           if (res.ok && res.quota) {
             rt.quotaCache = { data: res.quota, expiresAt: Date.now() + QUOTA_CACHE_TTL_MS };
-            rt.quotaError = null;
+            this.resetQuotaFailureState(rt);
             this.store.updateTierName(acc.id, res.quota.tierName ?? null);
             return { ok: true, accountId: acc.id, quota: res.quota, cached: false, error: null };
           }
           const msg = this.sanitizeMsg(res.error || "Không lấy được hạn mức Muse.");
-          rt.quotaError = msg;
+          if (/đang xử lý lượt chat|đang tải lại/i.test(msg)) {
+            return {
+              ok: false,
+              accountId: acc.id,
+              quota: rt.quotaCache?.data ?? null,
+              cached: false,
+              error: msg,
+            };
+          }
+          this.recordQuotaFailure(rt, msg, {
+            httpStatus: res.httpStatus,
+            isAuthError: res.isAuthError,
+            isRateLimit: res.isRateLimit,
+          });
           return {
             ok: false,
             accountId: acc.id,
@@ -3706,24 +3856,44 @@ export class MuseService {
           };
         })
         .catch((err) => {
+          if (this.isAccountQuarantined(acc.id)) {
+            this.invalidateQuotaOnQuarantine(acc.id);
+            return {
+              ok: false,
+              accountId: acc.id,
+              quota: null,
+              cached: false,
+              error: `Tài khoản Muse "${acc.label}" đang bị khóa cách ly do phát hiện hoạt động lạ. Vào Settings → Muse để kiểm tra và mở khóa.`,
+            };
+          }
           const msg = this.sanitizeMsg(err instanceof Error ? err.message : String(err));
-          if (rt.generation === capturedGen && rt.state === "ready") {
-            rt.quotaError = msg;
+          if (isStale()) {
+            return {
+              ok: false,
+              accountId: acc.id,
+              quota: null,
+              cached: false,
+              error: "Tài khoản Muse đã thay đổi hoặc vừa được mở khóa trong lúc kiểm tra hạn mức.",
+            };
+          }
+          if (!/đang xử lý lượt chat|đang tải lại/i.test(msg)) {
+            this.recordQuotaFailure(rt, msg);
           }
           return {
             ok: false,
             accountId: acc.id,
-            quota: rt.generation === capturedGen ? (rt.quotaCache?.data ?? null) : null,
+            quota: rt.quotaCache?.data ?? null,
             cached: false,
             error: msg,
           };
         })
         .finally(() => {
-          if (rt.generation === capturedGen) {
+          if (rt.quotaInFlight === inFlightPromise) {
             rt.quotaInFlight = null;
           }
           op.release();
         });
+      rt.quotaInFlight = inFlightPromise;
     } else {
       op.release();
     }
@@ -4509,6 +4679,15 @@ export class MuseService {
               rebaseline: Boolean(parsed.data.rebaseline),
             });
             this.localQuarantinedAccounts.delete(targetAcc.id);
+            {
+              const unlockedRt = this.runtimes.get(targetAcc.id);
+              if (unlockedRt) {
+                unlockedRt.quotaGeneration += 1;
+                unlockedRt.quotaInFlight = null;
+                this.resetQuotaFailureState(unlockedRt);
+                unlockedRt.transport?.invalidateQuota?.();
+              }
+            }
             if (verifiedStatus === "watching") {
               this.watcher.updateExternalWatchStatus(targetAcc.id, "watching", {
                 vmId: "chrome-cdp",
@@ -4534,6 +4713,15 @@ export class MuseService {
               })
             : makeDefaultOffWatchSummary(this.isWatchEnabledForAccount(targetAcc));
           this.localQuarantinedAccounts.delete(targetAcc.id);
+          {
+            const unlockedRt = this.runtimes.get(targetAcc.id);
+            if (unlockedRt) {
+              unlockedRt.quotaGeneration += 1;
+              unlockedRt.quotaInFlight = null;
+              this.resetQuotaFailureState(unlockedRt);
+              unlockedRt.transport?.invalidateQuota?.();
+            }
+          }
         }
         return jsonNoStore(c, {
           ok: true,

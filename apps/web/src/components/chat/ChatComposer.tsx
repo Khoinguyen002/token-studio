@@ -100,6 +100,11 @@ import {
   resolveOpenAiCompatProfileModels,
 } from "../../lib/defaultModel";
 import { MusePanel, MuseQuotaBox, MuseSetupModal, type MuseStatusPayload } from "./MusePanel";
+import {
+  reconcileMuseQuotaState,
+  resolveVisibleMuseQuota,
+  shouldAutoRefreshMuseQuotas,
+} from "./muse-quota";
 import type { MuseQuotaSnapshot } from "../../lib/api";
 import { api, buildApiAssetUrl } from "../../lib/api";
 import { guardClickAfterDismiss } from "../../lib/click-guard";
@@ -729,28 +734,55 @@ export const ChatComposer = memo(function ChatComposer({
   const [museQuotaLoadingById, setMuseQuotaLoadingById] = useState<Record<string, boolean>>({});
   const [museQuotaErrorById, setMuseQuotaErrorById] = useState<Record<string, string | null>>({});
   const museQuotaReqSeqRef = useRef<Record<string, number>>({});
+  const museStatusReqSeqRef = useRef(0);
+  const museStatusRef = useRef<MuseStatusPayload | null>(museStatusProp);
+  museStatusRef.current = museStatus;
+  const museQuotaByIdRef = useRef<Record<string, MuseQuotaSnapshot | null>>({});
+  museQuotaByIdRef.current = museQuotaById;
+  const museQuotaErrorByIdRef = useRef<Record<string, string | null>>({});
+  museQuotaErrorByIdRef.current = museQuotaErrorById;
+  const museQuotaLoadingByIdRef = useRef<Record<string, boolean>>({});
+  museQuotaLoadingByIdRef.current = museQuotaLoadingById;
+  const museMountedRef = useRef(true);
+
+  useEffect(() => {
+    museMountedRef.current = true;
+    return () => {
+      museMountedRef.current = false;
+    };
+  }, []);
+
+  const reconcileLocalMuseStatus = (next: MuseStatusPayload, bumpStatusSeq = true) => {
+    if (bumpStatusSeq) museStatusReqSeqRef.current += 1;
+    const prevAccounts = museStatusRef.current?.accounts ?? [];
+    const reconciled = reconcileMuseQuotaState<MuseQuotaSnapshot>({
+      prevAccounts,
+      nextAccounts: next.accounts ?? [],
+      prevQuotaById: museQuotaByIdRef.current,
+      prevErrorById: museQuotaErrorByIdRef.current,
+      prevLoadingById: museQuotaLoadingByIdRef.current,
+      reqSeqById: museQuotaReqSeqRef.current,
+    });
+    museStatusRef.current = next;
+    museQuotaReqSeqRef.current = reconciled.reqSeqById;
+    museQuotaByIdRef.current = reconciled.quotaById;
+    museQuotaErrorByIdRef.current = reconciled.errorById;
+    museQuotaLoadingByIdRef.current = reconciled.loadingById;
+    setMuseStatus(next);
+    setMuseQuotaById(reconciled.quotaById);
+    setMuseQuotaErrorById(reconciled.errorById);
+    setMuseQuotaLoadingById(reconciled.loadingById);
+    return reconciled.quotaById;
+  };
 
   useEffect(() => {
     if (!museStatusProp) return;
-    setMuseStatus(museStatusProp);
-    setMuseQuotaById((prev) => {
-      const next = { ...prev };
-      for (const acc of museStatusProp.accounts ?? []) {
-        if (acc.quota) next[acc.id] = acc.quota;
-      }
-      return next;
-    });
+    reconcileLocalMuseStatus(museStatusProp, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [museStatusProp]);
 
   const applyLocalMuseStatus = (next: MuseStatusPayload) => {
-    setMuseStatus(next);
-    setMuseQuotaById((prev) => {
-      const merged: Record<string, MuseQuotaSnapshot | null> = {};
-      for (const acc of next.accounts ?? []) {
-        merged[acc.id] = acc.quota ?? prev[acc.id] ?? null;
-      }
-      return merged;
-    });
+    reconcileLocalMuseStatus(next, true);
   };
 
   const refreshMuseQuota = (force = false, targetAccountId?: string) => {
@@ -767,7 +799,7 @@ export const ChatComposer = memo(function ChatComposer({
     api
       .museQuota(force, { accountId: resolvedId })
       .then((res) => {
-        if (museQuotaReqSeqRef.current[resolvedId] !== seq) return;
+        if (!museMountedRef.current || museQuotaReqSeqRef.current[resolvedId] !== seq) return;
         if (res.quota) {
           setMuseQuotaById((prev) => ({ ...prev, [resolvedId]: res.quota }));
         }
@@ -777,14 +809,14 @@ export const ChatComposer = memo(function ChatComposer({
         }));
       })
       .catch((err) => {
-        if (museQuotaReqSeqRef.current[resolvedId] !== seq) return;
+        if (!museMountedRef.current || museQuotaReqSeqRef.current[resolvedId] !== seq) return;
         setMuseQuotaErrorById((prev) => ({
           ...prev,
           [resolvedId]: err instanceof Error ? err.message : "Không tải được hạn mức Muse.",
         }));
       })
       .finally(() => {
-        if (museQuotaReqSeqRef.current[resolvedId] === seq) {
+        if (museMountedRef.current && museQuotaReqSeqRef.current[resolvedId] === seq) {
           setMuseQuotaLoadingById((prev) => ({ ...prev, [resolvedId]: false }));
         }
       });
@@ -795,7 +827,7 @@ export const ChatComposer = memo(function ChatComposer({
     accountsSnapshot?: MuseStatusPayload["accounts"],
   ) => {
     const configured = (accountsSnapshot ?? museStatus?.accounts ?? []).filter(
-      (a) => a.authConfigured,
+      (a) => a.authConfigured && !a.watch?.quarantined,
     );
     if (configured.length === 0) return;
     const seqSnapshot: Record<string, number> = {};
@@ -817,6 +849,7 @@ export const ChatComposer = memo(function ChatComposer({
     api
       .museQuota(force, { all: true })
       .then((res) => {
+        if (!museMountedRef.current) return;
         if (res.quotas) {
           setMuseQuotaById((prev) => {
             const next = { ...prev };
@@ -837,6 +870,7 @@ export const ChatComposer = memo(function ChatComposer({
         }
       })
       .catch((err) => {
+        if (!museMountedRef.current) return;
         const msg = err instanceof Error ? err.message : "Không tải được hạn mức Muse.";
         setMuseQuotaErrorById((prev) => {
           const next = { ...prev };
@@ -848,6 +882,7 @@ export const ChatComposer = memo(function ChatComposer({
         });
       })
       .finally(() => {
+        if (!museMountedRef.current) return;
         setMuseQuotaLoadingById((prev) => {
           const next = { ...prev };
           for (const a of configured) {
@@ -859,35 +894,47 @@ export const ChatComposer = memo(function ChatComposer({
   };
 
   const refreshMuseStatus = (fetchQuotaForAccountId?: string) => {
+    const statusSeq = ++museStatusReqSeqRef.current;
     setMuseStatusLoading(true);
     api
       .museStatus()
       .then((res) => {
-        applyLocalMuseStatus(res);
+        if (!museMountedRef.current || museStatusReqSeqRef.current !== statusSeq) return;
+        const mergedQuotas = reconcileLocalMuseStatus(res, false);
         if (fetchQuotaForAccountId) {
-          if (res.accounts.some((a) => a.id === fetchQuotaForAccountId && a.authConfigured)) {
+          if (
+            res.accounts.some(
+              (a) =>
+                a.id === fetchQuotaForAccountId &&
+                a.authConfigured &&
+                !a.watch?.quarantined,
+            )
+          ) {
             refreshMuseQuota(false, fetchQuotaForAccountId);
           }
           return;
         }
-        const configured = res.accounts.filter((a) => a.authConfigured);
-        if (configured.length === 0) return;
-        const now = Date.now();
-        const needsQuota = configured.some((a) => {
-          const q = a.quota ?? museQuotaById[a.id];
-          return !q || now - q.fetchedAt >= 5 * 60_000;
-        });
-        if (!needsQuota) return;
+        const eligibleToRefresh = shouldAutoRefreshMuseQuotas<MuseQuotaSnapshot>(
+          res.accounts,
+          mergedQuotas,
+          Date.now(),
+        );
+        if (eligibleToRefresh.length === 0) return;
+        const configured = res.accounts.filter((a) => a.authConfigured && !a.watch?.quarantined);
         if (configured.length > 1) {
           refreshAllMuseQuotas(false, configured);
-        } else {
+        } else if (configured.length === 1) {
           refreshMuseQuota(false, configured[0]!.id);
         }
       })
       .catch(() => {
         // keep prior status
       })
-      .finally(() => setMuseStatusLoading(false));
+      .finally(() => {
+        if (museMountedRef.current && museStatusReqSeqRef.current === statusSeq) {
+          setMuseStatusLoading(false);
+        }
+      });
   };
 
   useEffect(() => {
@@ -4403,15 +4450,15 @@ export const ChatComposer = memo(function ChatComposer({
                           : isMuse;
                         const selectedAccId = activeMuseAccountId;
                         const selectedAcc = activeMuseAccount;
-                        const selectedQuota = selectedAccId
-                          ? (museQuotaById[selectedAccId] ?? selectedAcc?.quota ?? null)
-                          : null;
-                        const selectedQuotaLoading = Boolean(
-                          selectedAccId && museQuotaLoadingById[selectedAccId],
+                        const selectedVisible = resolveVisibleMuseQuota<MuseQuotaSnapshot>(
+                          selectedAcc,
+                          museQuotaById,
+                          museQuotaErrorById,
+                          museQuotaLoadingById,
                         );
-                        const selectedQuotaError = selectedAccId
-                          ? (museQuotaErrorById[selectedAccId] ?? selectedAcc?.quotaError ?? null)
-                          : null;
+                        const selectedQuota = selectedVisible.quota;
+                        const selectedQuotaLoading = selectedVisible.loading;
+                        const selectedQuotaError = selectedVisible.error;
                         const anyMuseConfigured =
                           museAccounts.some((a) => a.authConfigured) ||
                           Boolean(museStatus?.authConfigured);
@@ -4547,9 +4594,14 @@ export const ChatComposer = memo(function ChatComposer({
                                   <div className="space-y-1">
                                     {museAccounts.map((acc) => {
                                       const isSelectedAcc = acc.id === selectedAccId;
-                                      const accQuota = museQuotaById[acc.id] ?? acc.quota ?? null;
-                                      const accQuotaError =
-                                        museQuotaErrorById[acc.id] ?? acc.quotaError ?? null;
+                                      const accVisible = resolveVisibleMuseQuota<MuseQuotaSnapshot>(
+                                        acc,
+                                        museQuotaById,
+                                        museQuotaErrorById,
+                                        museQuotaLoadingById,
+                                      );
+                                      const accQuota = accVisible.quota;
+                                      const accQuotaError = accVisible.error;
                                       return (
                                         <button
                                           key={acc.id}
@@ -4581,7 +4633,11 @@ export const ChatComposer = memo(function ChatComposer({
                                                 });
                                               }
                                             }
-                                            if (acc.authConfigured && !museQuotaById[acc.id]) {
+                                            if (
+                                              acc.authConfigured &&
+                                              !accVisible.quarantined &&
+                                              !accQuota
+                                            ) {
                                               refreshMuseQuota(false, acc.id);
                                             }
                                           }}
@@ -4613,7 +4669,7 @@ export const ChatComposer = memo(function ChatComposer({
                                             )}
                                             <MuseAccountQuotaCircle
                                               quota={accQuota}
-                                              loading={Boolean(museQuotaLoadingById[acc.id])}
+                                              loading={accVisible.loading}
                                               error={accQuotaError}
                                               authConfigured={acc.authConfigured}
                                               nowMs={pickerNowMs}
@@ -4638,7 +4694,11 @@ export const ChatComposer = memo(function ChatComposer({
                                 authConfigured={Boolean(
                                   selectedAcc?.authConfigured ?? museStatus?.authConfigured,
                                 )}
-                                onRefresh={() => refreshMuseQuota(true, selectedAccId)}
+                                transport={selectedAcc?.transport}
+                                quarantined={selectedVisible.quarantined}
+                                onRefresh={() => {
+                                  if (!selectedVisible.quarantined) refreshMuseQuota(true, selectedAccId);
+                                }}
                               />
 
                               <div className="mt-2 pt-2.5 border-t border-white/[0.06] px-2 space-y-1.5 text-[11px]">

@@ -12,6 +12,7 @@ import {
   MuseThreadNotFoundError,
   type MuseInboundAttachment,
   type MuseMediaItem,
+  type MuseQuotaSnapshot,
   type MuseTransport,
   type MuseTurnTransportCallbacks,
 } from "./muse.js";
@@ -35,6 +36,9 @@ const DEFAULT_NAV_TIMEOUT_MS = 15_000;
 const DEFAULT_COMPOSE_TIMEOUT_MS = 8_000;
 const DEFAULT_SEND_TIMEOUT_MS = 4_000;
 const DEFAULT_STOP_WAIT_MS = 4_000;
+const DEFAULT_QUOTA_TIMEOUT_MS = 15_000;
+const MAX_QUOTA_RSC_BYTES = 256 * 1024;
+const MAX_QUOTA_CHUNK_BYTES = 8 * 1024 * 1024;
 const HEARTBEAT_MS = 500;
 const BRIDGE_THROTTLE_MS = 30;
 const IDLE_WATCH_THROTTLE_MS = 500;
@@ -88,6 +92,27 @@ export class MuseChromeCheckpointError extends Error {
   }
 }
 
+export class MuseQuotaParseError extends Error {
+  readonly code:
+    | "payload_too_large"
+    | "invalid_response"
+    | "missing_percent_used"
+    | "invalid_schema";
+
+  constructor(
+    code:
+      | "payload_too_large"
+      | "invalid_response"
+      | "missing_percent_used"
+      | "invalid_schema",
+    message: string,
+  ) {
+    super(message);
+    this.name = "MuseQuotaParseError";
+    this.code = code;
+  }
+}
+
 export interface MuseChromeForeignActivityEvent {
   kind:
     | "foreign_message"
@@ -129,6 +154,7 @@ export interface ChromeCdpMuseTransportOptions {
   idleReloadMs?: number;
   idleReconnectBackoffMs?: number[];
   idleHealthCheckMs?: number;
+  quotaTimeoutMs?: number;
   clientFactory?: (cdpUrl: string) => CdpClient;
 }
 
@@ -1524,6 +1550,110 @@ function sha256Short(text: string): string {
   return crypto.createHash("sha256").update(text, "utf8").digest("hex").slice(0, 16);
 }
 
+export function parseMuseSubscriptionActionResponse(bodyText: string): MuseQuotaSnapshot {
+  if (
+    typeof bodyText !== "string" ||
+    bodyText.length > MAX_QUOTA_RSC_BYTES ||
+    Buffer.byteLength(bodyText, "utf8") > MAX_QUOTA_RSC_BYTES
+  ) {
+    throw new MuseQuotaParseError(
+      "payload_too_large",
+      "Phản hồi hạn mức Muse vượt quá giới hạn kích thước cho phép.",
+    );
+  }
+  if (/^\s*<(?:!doctype|html)\b/i.test(bodyText)) {
+    throw new MuseQuotaParseError("invalid_response", "Phản hồi hạn mức Muse không hợp lệ.");
+  }
+  const candidates: Record<string, unknown>[] = [];
+  for (const line of bodyText.split(/\r?\n/)) {
+    const m = line.match(/^[0-9a-f]+:(\{.*\})\s*$/);
+    if (!m) continue;
+    let row: unknown;
+    try {
+      row = JSON.parse(m[1]!);
+    } catch {
+      continue;
+    }
+    if (
+      row &&
+      typeof row === "object" &&
+      !Array.isArray(row) &&
+      (row as Record<string, unknown>).success === true
+    ) {
+      const cand = (row as Record<string, unknown>).subscription;
+      if (cand && typeof cand === "object" && !Array.isArray(cand)) {
+        candidates.push(cand as Record<string, unknown>);
+      }
+    }
+  }
+  if (candidates.length === 0) {
+    throw new MuseQuotaParseError("invalid_response", "Phản hồi hạn mức Muse không hợp lệ.");
+  }
+  if (candidates.length > 1) {
+    throw new MuseQuotaParseError(
+      "invalid_schema",
+      "Phản hồi hạn mức Muse chứa nhiều bản ghi trùng lặp không hợp lệ.",
+    );
+  }
+  const sub = candidates[0]!;
+  if (!sub.usage || typeof sub.usage !== "object" || Array.isArray(sub.usage)) {
+    throw new MuseQuotaParseError(
+      "missing_percent_used",
+      "Thiếu dữ liệu percentUsed trong phản hồi hạn mức Muse.",
+    );
+  }
+  const usage = sub.usage as Record<string, unknown>;
+  const pctRaw = usage.percentUsed;
+  if (typeof pctRaw !== "number" || !Number.isFinite(pctRaw)) {
+    throw new MuseQuotaParseError(
+      "missing_percent_used",
+      "Thiếu dữ liệu percentUsed trong phản hồi hạn mức Muse.",
+    );
+  }
+  const tier =
+    sub.tier && typeof sub.tier === "object" && !Array.isArray(sub.tier)
+      ? (sub.tier as Record<string, unknown>)
+      : {};
+  const agreement =
+    sub.agreement && typeof sub.agreement === "object" && !Array.isArray(sub.agreement)
+      ? (sub.agreement as Record<string, unknown>)
+      : {};
+  const topupBal = sub.topupBalance;
+  const topupTot = sub.topupTotal;
+  const hasTopupBal = typeof topupBal === "number" && Number.isFinite(topupBal) && topupBal >= 0;
+  const hasTopupTot = typeof topupTot === "number" && Number.isFinite(topupTot) && topupTot >= 0;
+  const topupPercentUsed =
+    hasTopupBal && hasTopupTot && topupTot > 0
+      ? Math.round(Math.max(0, Math.min(100, ((topupTot - topupBal) * 100) / topupTot)) * 10) / 10
+      : null;
+  const resetsAt = usage.resetsAt;
+  const renewsAt = agreement.currentPeriodEndTime;
+  const optStr = (v: unknown): string | null => (typeof v === "string" ? v.slice(0, 120) : null);
+  return {
+    tierId: optStr(tier.tierId),
+    tierName: optStr(tier.name),
+    isPaid: tier.isPaid === true,
+    percentUsed: Math.max(0, Math.min(100, pctRaw)),
+    quotaStatus: optStr(usage.quotaStatus),
+    resetsAt:
+      typeof resetsAt === "number" && Number.isFinite(resetsAt) && resetsAt > 0
+        ? Math.trunc(resetsAt)
+        : null,
+    usageLabel: optStr(sub.usageRowLabel),
+    usageValueLabel: optStr(sub.usageRowValueLabel),
+    topupLabel: optStr(sub.topupRowLabel),
+    topupValueLabel: optStr(sub.topupRowValueLabel),
+    topupBalance: hasTopupBal ? Math.trunc(topupBal) : null,
+    topupTotal: hasTopupTot ? Math.trunc(topupTot) : null,
+    topupPercentUsed,
+    renewsAt:
+      typeof renewsAt === "number" && Number.isFinite(renewsAt) && renewsAt > 0
+        ? Math.trunc(renewsAt)
+        : null,
+    fetchedAt: Date.now(),
+  };
+}
+
 export class ChromeCdpMuseTransport implements MuseTransport {
   readonly cdpUrl: string;
   readonly accountId: string;
@@ -1544,13 +1674,27 @@ export class ChromeCdpMuseTransport implements MuseTransport {
   private readonly idleReloadMs: number;
   private readonly idleReconnectBackoffMs: number[];
   private readonly idleHealthCheckMs: number;
+  private readonly quotaTimeoutMs: number;
   private readonly clientFactory: (cdpUrl: string) => CdpClient;
   private client: CdpClient | null = null;
+  private clientOpTail: Promise<void> = Promise.resolve();
+  private lifecycleGen = 0;
+  private quotaEpoch = 0;
+  private reloadDepth = 0;
   private idleWatchWanted = false;
   private closed = false;
   private turnRunning = false;
   private lastActivityAt = Date.now();
   private needsReloadBeforeNextTurn = false;
+  private cachedSubscriptionActionId: string | null = null;
+  private quotaInFlight: Promise<{
+    ok: boolean;
+    quota?: MuseQuotaSnapshot | null;
+    error?: string | null;
+    httpStatus?: number | null;
+    isAuthError?: boolean;
+    isRateLimit?: boolean;
+  }> | null = null;
   private idleWatchActive = false;
   private idleWatchGen = 0;
   private idleOwnerGen = 0;
@@ -1591,6 +1735,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
         ? opts.idleReconnectBackoffMs
         : IDLE_RECONNECT_BACKOFF_MS;
     this.idleHealthCheckMs = opts.idleHealthCheckMs ?? IDLE_HEALTH_CHECK_MS;
+    this.quotaTimeoutMs = opts.quotaTimeoutMs ?? DEFAULT_QUOTA_TIMEOUT_MS;
     this.clientFactory = opts.clientFactory ?? ((url) => new CdpClient({ cdpUrl: url }));
   }
 
@@ -1625,34 +1770,62 @@ export class ChromeCdpMuseTransport implements MuseTransport {
     }
   }
 
+  private withClientLock<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.clientOpTail.then(fn, fn);
+    this.clientOpTail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
   private async ensureClient(opts?: { attachOnly?: boolean }): Promise<CdpClient> {
-    if (!this.client) {
-      this.client = this.clientFactory(this.cdpUrl);
-    }
-    if (this.client.isConnected() && opts?.attachOnly) {
-      // R2-M4: Verify the existing connected tab is still on an allowed Muse origin
-      const rawUrl = await this.client
-        .evaluate<unknown>("location.href")
-        .catch(() => null);
-      const curHref =
-        typeof rawUrl === "string"
-          ? rawUrl
-          : rawUrl && typeof rawUrl === "object" && typeof (rawUrl as { url?: unknown }).url === "string"
-            ? ((rawUrl as { url: string }).url)
-            : "";
-      if (curHref && !isAllowedMuseUrl(curHref) && !isAuthCheckpointUrl(curHref)) {
-        const stale = this.client;
-        this.client = this.clientFactory(this.cdpUrl);
-        await stale.close().catch(() => {});
+    return this.withClientLock(async () => {
+      if (this.closed) {
+        throw new Error("Chrome CDP transport đã đóng.");
       }
-    }
-    if (!this.client.isConnected()) {
-      await this.client.connectToMusePage({
-        museOrigin: MUSE_ORIGIN,
-        attachOnly: opts?.attachOnly,
-      });
-    }
-    return this.client;
+      const gen = this.lifecycleGen;
+      if (!this.client) {
+        this.client = this.clientFactory(this.cdpUrl);
+      }
+      let targetClient = this.client;
+      if (targetClient.isConnected() && opts?.attachOnly) {
+        // R2-M4: Verify the existing connected tab is still on an allowed Muse origin
+        const rawUrl = await targetClient
+          .evaluate<unknown>("location.href")
+          .catch(() => null);
+        if (this.closed || this.lifecycleGen !== gen || this.client !== targetClient) {
+          throw new Error("Chrome CDP transport đã thay đổi hoặc đóng.");
+        }
+        const curHref =
+          typeof rawUrl === "string"
+            ? rawUrl
+            : rawUrl && typeof rawUrl === "object" && typeof (rawUrl as { url?: unknown }).url === "string"
+              ? ((rawUrl as { url: string }).url)
+              : "";
+        if (curHref && !isAllowedMuseUrl(curHref) && !isAuthCheckpointUrl(curHref)) {
+          const stale = targetClient;
+          targetClient = this.clientFactory(this.cdpUrl);
+          this.client = targetClient;
+          await stale.close().catch(() => {});
+          if (this.closed || this.lifecycleGen !== gen || this.client !== targetClient) {
+            await targetClient.close().catch(() => {});
+            throw new Error("Chrome CDP transport đã thay đổi hoặc đóng.");
+          }
+        }
+      }
+      if (!targetClient.isConnected()) {
+        await targetClient.connectToMusePage({
+          museOrigin: MUSE_ORIGIN,
+          attachOnly: opts?.attachOnly,
+        });
+        if (this.closed || this.lifecycleGen !== gen || this.client !== targetClient) {
+          await targetClient.close().catch(() => {});
+          throw new Error("Chrome CDP transport đã thay đổi hoặc đóng.");
+        }
+      }
+      return targetClient;
+    });
   }
 
   private runIdleOp<T>(fn: () => Promise<T>): Promise<T> {
@@ -2067,11 +2240,39 @@ export class ChromeCdpMuseTransport implements MuseTransport {
     await this.verifyAndResetIdleBaseline();
   }
 
+  private async abortActiveBrowserQuotaBestEffort(): Promise<void> {
+    const client = this.client;
+    if (!client || !client.isConnected()) return;
+    await client
+      .evaluate(
+        "(function(){ const r = typeof window !== 'undefined' ? window.__kstudio_quota_cancels : null; if (r) { for (const k of Object.keys(r)) { try { r[k](); } catch {} } } })()",
+        { timeoutMs: 1_200 },
+      )
+      .catch(() => {});
+  }
+
+  invalidateQuota(): void {
+    this.quotaEpoch += 1;
+    this.cachedSubscriptionActionId = null;
+    this.quotaInFlight = null;
+    void this.abortActiveBrowserQuotaBestEffort();
+  }
+
   private async pauseIdleWatchForTurn(): Promise<void> {
+    const prevQuota = this.quotaInFlight;
     this.turnRunning = true;
+    this.quotaEpoch += 1;
     this.idleWatchGen += 1;
+    this.quotaInFlight = null;
     this.clearIdleTimers();
     await this.runIdleOp(async () => {
+      await this.abortActiveBrowserQuotaBestEffort();
+      if (prevQuota) {
+        await Promise.race([
+          prevQuota.catch(() => {}),
+          new Promise<void>((r) => setTimeout(r, 400)),
+        ]);
+      }
       await this.teardownIdleObserver(this.client);
     });
   }
@@ -2085,16 +2286,30 @@ export class ChromeCdpMuseTransport implements MuseTransport {
   }
 
   async reload(): Promise<void> {
+    this.reloadDepth += 1;
+    this.lifecycleGen += 1;
+    this.quotaEpoch += 1;
     this.idleWatchGen += 1;
+    this.cachedSubscriptionActionId = null;
+    this.quotaInFlight = null;
     this.clearIdleTimers();
-    await this.runIdleOp(async () => {
-      await this.teardownIdleObserver(this.client);
-      const old = this.client;
-      this.client = null;
-      if (old) {
-        await old.close().catch(() => {});
-      }
-    });
+    try {
+      await this.runIdleOp(async () => {
+        await this.abortActiveBrowserQuotaBestEffort();
+        await this.teardownIdleObserver(this.client);
+        await this.withClientLock(async () => {
+          const old = this.client;
+          this.client = null;
+          this.cachedSubscriptionActionId = null;
+          this.quotaInFlight = null;
+          if (old) {
+            await old.close().catch(() => {});
+          }
+        });
+      });
+    } finally {
+      this.reloadDepth = Math.max(0, this.reloadDepth - 1);
+    }
     // R2-M1: Never resurrect idle watch if stopIdleWatch() or close() ran during reload
     if (!this.closed && this.idleWatchWanted && !this.turnRunning) {
       void this.runIdleOp(() => this.installIdleWatchInternal());
@@ -2151,6 +2366,540 @@ export class ChromeCdpMuseTransport implements MuseTransport {
         error: err instanceof Error ? err.message : String(err),
       };
     }
+  }
+
+  async quota(): Promise<{
+    ok: boolean;
+    quota?: MuseQuotaSnapshot | null;
+    error?: string | null;
+    httpStatus?: number | null;
+    isAuthError?: boolean;
+    isRateLimit?: boolean;
+  }> {
+    if (this.closed) {
+      return { ok: false, quota: null, error: "Chrome CDP transport đã đóng." };
+    }
+    if (this.reloadDepth > 0) {
+      return {
+        ok: false,
+        quota: null,
+        error: "Chrome CDP transport đang tải lại, tạm hoãn kiểm tra hạn mức.",
+      };
+    }
+    if (this.turnRunning) {
+      return {
+        ok: false,
+        quota: null,
+        error: "Tài khoản Muse đang xử lý lượt chat, tạm hoãn kiểm tra hạn mức.",
+      };
+    }
+    if (this.quotaInFlight) return this.quotaInFlight;
+    const capturedGen = this.lifecycleGen;
+    const capturedQuotaEpoch = this.quotaEpoch;
+    const isInvalidated = () =>
+      this.closed ||
+      this.reloadDepth > 0 ||
+      this.turnRunning ||
+      this.lifecycleGen !== capturedGen ||
+      this.quotaEpoch !== capturedQuotaEpoch;
+    const quotaToken = crypto.randomBytes(8).toString("hex");
+    const run = async (): Promise<{
+      ok: boolean;
+      quota?: MuseQuotaSnapshot | null;
+      error?: string | null;
+      httpStatus?: number | null;
+      isAuthError?: boolean;
+      isRateLimit?: boolean;
+    }> => {
+      try {
+        if (this.turnRunning) {
+          return {
+            ok: false,
+            quota: null,
+            error: "Tài khoản Muse đang xử lý lượt chat, tạm hoãn kiểm tra hạn mức.",
+          };
+        }
+        if (isInvalidated()) {
+          return { ok: false, quota: null, error: "Chrome CDP transport đã thay đổi hoặc đóng." };
+        }
+        const client = await this.ensureClient({ attachOnly: true });
+        if (this.turnRunning) {
+          return {
+            ok: false,
+            quota: null,
+            error: "Tài khoản Muse đang xử lý lượt chat, tạm hoãn kiểm tra hạn mức.",
+          };
+        }
+        if (isInvalidated()) {
+          return { ok: false, quota: null, error: "Chrome CDP transport đã thay đổi hoặc đóng." };
+        }
+        const cachedAid = this.cachedSubscriptionActionId;
+        const timeoutMs = Math.max(50, Math.trunc(this.quotaTimeoutMs));
+        const res = await client.evaluate<{
+          kind:
+            | "ok"
+            | "auth_error"
+            | "no_action_id"
+            | "stale_action_id"
+            | "http_error"
+            | "redirect_error"
+            | "redirect_or_network_error"
+            | "chunk_fetch_error"
+            | "invalid_content_type"
+            | "payload_too_large"
+            | "timeout"
+            | "cancelled";
+          status?: number;
+          actionId?: string;
+          body?: string;
+        }>(
+          `(async () => {
+            const href = String(location.href || "");
+            const origin = String(location.origin || "");
+            const isMuseOrigin = origin === "https://muse.ai" || origin === "https://www.muse.ai";
+            const isAuthUrl = (u) => {
+              const s = String(u || "");
+              try {
+                const parsed = new URL(s, origin);
+                const host = String(parsed.hostname || "").toLowerCase();
+                if (host === "auth.meta.com" || host === "auth.meta.ai" || host === "auth.muse.ai") {
+                  return true;
+                }
+                const p = String(parsed.pathname || "").toLowerCase();
+                return /^\\/(?:checkpoints?|login)(?:\\/|$)/.test(p);
+              } catch {
+                return (
+                  /^https:\\/\\/auth\\.(meta|muse)\\.(ai|com)(?:\\/|[?#]|$)/i.test(s) ||
+                  /\\/(?:checkpoints?|login)(?:\\/|[?#]|$)/i.test(s)
+                );
+              }
+            };
+            const isSameOrigin = (u) => {
+              try {
+                return new URL(String(u || ""), origin).origin === origin;
+              } catch {
+                return false;
+              }
+            };
+            const hasLogin = Array.from(document.querySelectorAll("button, a")).some((el) => {
+              const t = (el.textContent || "").trim();
+              return /^(log in|sign in|create an account)$/i.test(t) || /log in or create an account/i.test(t);
+            });
+            if (!isMuseOrigin || isAuthUrl(href) || hasLogin) {
+              return { kind: "auth_error" };
+            }
+            const maxBytes = ${JSON.stringify(MAX_QUOTA_RSC_BYTES)};
+            const maxChunkBytes = ${JSON.stringify(MAX_QUOTA_CHUNK_BYTES)};
+            const quotaToken = ${JSON.stringify(quotaToken)};
+            const actionRe = /["']([0-9a-f]{40,128})["']\\s*,\\s*[^"'\\n]{0,200}["']fetchSubscriptionAction["']/;
+            const htmlRe = /^\\s*<(?:!doctype|html)\\b/i;
+            const htmlAuthRe = /checkpoints?|log in|sign in|loggedOut|auth\\.meta\\./i;
+            const ctrl = new AbortController();
+            let timedOut = false;
+            let cancelled = false;
+            const reg =
+              typeof window !== "undefined"
+                ? (window.__kstudio_quota_cancels = window.__kstudio_quota_cancels || Object.create(null))
+                : null;
+            if (reg) {
+              reg[quotaToken] = () => {
+                cancelled = true;
+                try { ctrl.abort(); } catch {}
+              };
+            }
+            const timer = setTimeout(() => {
+              timedOut = true;
+              try { ctrl.abort(); } catch {}
+            }, ${JSON.stringify(timeoutMs)});
+            const readTextBounded = async (resp, limitBytes) => {
+              const clRaw =
+                resp && resp.headers && typeof resp.headers.get === "function"
+                  ? resp.headers.get("content-length")
+                  : null;
+              if (clRaw !== null && clRaw !== undefined && String(clRaw).trim() !== "") {
+                const clNum = Number(clRaw);
+                if (Number.isFinite(clNum) && clNum > limitBytes) {
+                  try { await resp.body?.cancel?.(); } catch {}
+                  return { ok: false, kind: "payload_too_large" };
+                }
+              }
+              if (
+                resp &&
+                resp.body &&
+                typeof resp.body.getReader === "function" &&
+                typeof TextDecoder === "function"
+              ) {
+                const reader = resp.body.getReader();
+                const decoder = new TextDecoder("utf-8");
+                let total = 0;
+                let text = "";
+                try {
+                  while (true) {
+                    if (cancelled) {
+                      try { await reader.cancel(); } catch {}
+                      return { ok: false, kind: "cancelled" };
+                    }
+                    if (timedOut) {
+                      try { await reader.cancel(); } catch {}
+                      return { ok: false, kind: "timeout" };
+                    }
+                    const step = await reader.read();
+                    if (step.done) break;
+                    const chunk = step.value;
+                    const size = chunk && typeof chunk.byteLength === "number" ? chunk.byteLength : 0;
+                    total += size;
+                    if (total > limitBytes) {
+                      try { await reader.cancel(); } catch {}
+                      return { ok: false, kind: "payload_too_large" };
+                    }
+                    text += decoder.decode(chunk, { stream: true });
+                  }
+                  text += decoder.decode();
+                  if (text.length > limitBytes) {
+                    return { ok: false, kind: "payload_too_large" };
+                  }
+                  return { ok: true, text };
+                } catch (e) {
+                  try { await reader.cancel(); } catch {}
+                  if (cancelled) return { ok: false, kind: "cancelled" };
+                  if (timedOut || (e && e.name === "AbortError")) return { ok: false, kind: "timeout" };
+                  return { ok: false, kind: "read_error" };
+                }
+              }
+              let body = "";
+              try {
+                body = await resp.text();
+              } catch (e) {
+                if (cancelled) return { ok: false, kind: "cancelled" };
+                if (timedOut || (e && e.name === "AbortError")) return { ok: false, kind: "timeout" };
+                return { ok: false, kind: "read_error" };
+              }
+              if (cancelled) return { ok: false, kind: "cancelled" };
+              if (body.length > limitBytes) {
+                return { ok: false, kind: "payload_too_large" };
+              }
+              return { ok: true, text: body };
+            };
+            const discoverActionId = async (bypassCache) => {
+              const seen = new Set();
+              const scripts = [];
+              for (const el of Array.from(document.querySelectorAll("script[src]"))) {
+                const rawSrc = el && el.src;
+                if (typeof rawSrc !== "string" || !rawSrc) continue;
+                try {
+                  const parsed = new URL(rawSrc, origin);
+                  if (
+                    parsed.origin === origin &&
+                    parsed.pathname.startsWith("/_next/static/") &&
+                    parsed.pathname.endsWith(".js") &&
+                    !seen.has(parsed.href)
+                  ) {
+                    seen.add(parsed.href);
+                    scripts.push(parsed.href);
+                    if (scripts.length >= 240) break;
+                  }
+                } catch {}
+              }
+              if (scripts.length === 0) return { kind: "no_action_id" };
+              for (const url of scripts) {
+                if (cancelled) return { kind: "cancelled" };
+                if (timedOut) return { kind: "timeout" };
+                let r;
+                try {
+                  r = await fetch(url, {
+                    cache: bypassCache ? "no-cache" : "force-cache",
+                    credentials: "same-origin",
+                    redirect: "error",
+                    signal: ctrl.signal,
+                  });
+                } catch (e) {
+                  if (cancelled) return { kind: "cancelled" };
+                  if (timedOut || (e && e.name === "AbortError")) return { kind: "timeout" };
+                  return { kind: "chunk_fetch_error" };
+                }
+                if (cancelled) {
+                  try { await r.body?.cancel?.(); } catch {}
+                  return { kind: "cancelled" };
+                }
+                const rUrl = String(r && r.url ? r.url : "");
+                if (
+                  r.type === "opaqueredirect" ||
+                  r.redirected ||
+                  (r.status >= 300 && r.status < 400) ||
+                  (rUrl && !isSameOrigin(rUrl))
+                ) {
+                  try { await r.body?.cancel?.(); } catch {}
+                  return { kind: isAuthUrl(rUrl) ? "auth_error" : "redirect_error", status: r.status || 0 };
+                }
+                if (r.status === 401 || r.status === 403) {
+                  try { await r.body?.cancel?.(); } catch {}
+                  return { kind: "auth_error", status: r.status };
+                }
+                if (r.status === 429 || r.status >= 500) {
+                  try { await r.body?.cancel?.(); } catch {}
+                  return { kind: "http_error", status: r.status };
+                }
+                if (!r.ok) {
+                  try { await r.body?.cancel?.(); } catch {}
+                  continue;
+                }
+                const readRes = await readTextBounded(r, maxChunkBytes);
+                if (!readRes.ok) {
+                  if (readRes.kind === "cancelled" || readRes.kind === "timeout") {
+                    return { kind: readRes.kind };
+                  }
+                  if (readRes.kind === "payload_too_large") {
+                    return { kind: "payload_too_large" };
+                  }
+                  return { kind: "chunk_fetch_error" };
+                }
+                const m = readRes.text.match(actionRe);
+                if (m && m[1]) return { kind: "ok", actionId: m[1] };
+              }
+              return { kind: "no_action_id" };
+            };
+            const postAction = async (aid) => {
+              if (cancelled) return { kind: "cancelled" };
+              let resp;
+              try {
+                resp = await fetch("/", {
+                  method: "POST",
+                  credentials: "same-origin",
+                  redirect: "error",
+                  signal: ctrl.signal,
+                  headers: {
+                    Accept: "text/x-component",
+                    "Next-Action": aid,
+                    "Content-Type": "text/plain;charset=UTF-8",
+                  },
+                  body: JSON.stringify([{ includeAgreement: true }]),
+                });
+              } catch (e) {
+                if (cancelled) return { kind: "cancelled" };
+                if (timedOut || (e && e.name === "AbortError")) return { kind: "timeout" };
+                return { kind: "redirect_or_network_error" };
+              }
+              if (cancelled) {
+                try { await resp.body?.cancel?.(); } catch {}
+                return { kind: "cancelled" };
+              }
+              const rUrl = String(resp && resp.url ? resp.url : "");
+              if (isAuthUrl(rUrl)) {
+                try { await resp.body?.cancel?.(); } catch {}
+                return { kind: "auth_error", status: resp.status || 0 };
+              }
+              if (
+                resp.type === "opaqueredirect" ||
+                resp.redirected ||
+                (resp.status >= 300 && resp.status < 400) ||
+                (rUrl && !isSameOrigin(rUrl))
+              ) {
+                try { await resp.body?.cancel?.(); } catch {}
+                return { kind: "redirect_error", status: resp.status || 0 };
+              }
+              if (resp.status === 401 || resp.status === 403) {
+                try { await resp.body?.cancel?.(); } catch {}
+                return { kind: "auth_error", status: resp.status };
+              }
+              if (resp.status === 429 || resp.status >= 500) {
+                try { await resp.body?.cancel?.(); } catch {}
+                return { kind: "http_error", status: resp.status };
+              }
+              const readRes = await readTextBounded(resp, maxBytes);
+              if (!readRes.ok) {
+                if (readRes.kind === "cancelled" || readRes.kind === "timeout") {
+                  return { kind: readRes.kind };
+                }
+                if (readRes.kind === "payload_too_large") {
+                  return { kind: "payload_too_large", status: resp.status };
+                }
+                return { kind: "redirect_or_network_error", status: resp.status };
+              }
+              const body = readRes.text;
+              const normBody = body.replace(/\\\\"/g, '"');
+              if (normBody.includes('"kind":"loggedOut"')) {
+                return { kind: "auth_error", status: resp.status };
+              }
+              const ct =
+                resp.headers && typeof resp.headers.get === "function"
+                  ? String(resp.headers.get("content-type") || "").toLowerCase()
+                  : "";
+              if (resp.status === 200 && (ct.includes("text/html") || htmlRe.test(body))) {
+                return {
+                  kind: htmlAuthRe.test(normBody) ? "auth_error" : "invalid_content_type",
+                  status: 200,
+                };
+              }
+              if (resp.status !== 200) {
+                return { kind: "http_error", status: resp.status };
+              }
+              return { kind: "ok", status: 200, actionId: aid, body };
+            };
+            try {
+              let actionId = ${JSON.stringify(cachedAid)};
+              let usedFreshDiscovery = false;
+              if (!actionId) {
+                const disc = await discoverActionId(false);
+                if (disc.kind !== "ok") return disc;
+                actionId = disc.actionId;
+                usedFreshDiscovery = true;
+              }
+              if (cancelled) return { kind: "cancelled" };
+              let out = await postAction(actionId);
+              if (
+                !usedFreshDiscovery &&
+                out.kind === "http_error" &&
+                (out.status === 400 || out.status === 404 || out.status === 409)
+              ) {
+                if (cancelled) return { kind: "cancelled" };
+                const d2 = await discoverActionId(true);
+                if (d2.kind !== "ok") return d2;
+                if (d2.actionId === actionId) {
+                  return { kind: "stale_action_id", status: out.status };
+                }
+                if (cancelled) return { kind: "cancelled" };
+                actionId = d2.actionId;
+                out = await postAction(actionId);
+              }
+              return out;
+            } finally {
+              clearTimeout(timer);
+              if (reg && reg[quotaToken]) delete reg[quotaToken];
+            }
+          })()`,
+          { awaitPromise: true, timeoutMs: timeoutMs + 2_000 },
+        );
+        if (this.turnRunning) {
+          return {
+            ok: false,
+            quota: null,
+            error: "Tài khoản Muse đang xử lý lượt chat, tạm hoãn kiểm tra hạn mức.",
+          };
+        }
+        if (isInvalidated() || res?.kind === "cancelled") {
+          return { ok: false, quota: null, error: "Chrome CDP transport đã thay đổi hoặc đóng." };
+        }
+        if (!res || res.kind === "auth_error") {
+          this.cachedSubscriptionActionId = null;
+          return {
+            ok: false,
+            quota: null,
+            httpStatus: res?.status ?? null,
+            isAuthError: true,
+            error: "Chrome GUI chưa đăng nhập Muse hoặc phiên đã hết hạn (mở VNC kiểm tra).",
+          };
+        }
+        if (res.kind === "no_action_id") {
+          this.cachedSubscriptionActionId = null;
+          return {
+            ok: false,
+            quota: null,
+            error: "Không tìm thấy fetchSubscriptionAction trong trang Muse hiện tại.",
+          };
+        }
+        if (res.kind === "stale_action_id") {
+          this.cachedSubscriptionActionId = null;
+          return {
+            ok: false,
+            quota: null,
+            httpStatus: res.status ?? null,
+            error: "Phiên bản action hạn mức Muse đã cũ — vui lòng tải lại trang Muse trên Chrome GUI.",
+          };
+        }
+        if (res.kind === "timeout") {
+          return {
+            ok: false,
+            quota: null,
+            error: "Hết thời gian chờ khi kiểm tra hạn mức Muse trên Chrome GUI.",
+          };
+        }
+        if (res.kind === "chunk_fetch_error") {
+          return {
+            ok: false,
+            quota: null,
+            error: "Không thể tải script kiểm tra hạn mức trên Chrome GUI.",
+          };
+        }
+        if (res.kind === "redirect_error" || res.kind === "redirect_or_network_error") {
+          this.cachedSubscriptionActionId = null;
+          return {
+            ok: false,
+            quota: null,
+            httpStatus: res.status ?? null,
+            error: "Yêu cầu kiểm tra hạn mức Muse bị chuyển hướng hoặc lỗi mạng bất thường.",
+          };
+        }
+        if (res.kind === "invalid_content_type") {
+          this.cachedSubscriptionActionId = null;
+          return {
+            ok: false,
+            quota: null,
+            httpStatus: res.status ?? 200,
+            error: "Phản hồi hạn mức Muse không đúng định dạng dữ liệu.",
+          };
+        }
+        if (res.kind === "payload_too_large") {
+          return {
+            ok: false,
+            quota: null,
+            httpStatus: res.status ?? null,
+            error: "Phản hồi hạn mức Muse vượt quá giới hạn kích thước cho phép.",
+          };
+        }
+        if (res.kind === "http_error" || res.status !== 200 || typeof res.body !== "string") {
+          const st = res.status ?? 0;
+          if (st === 400 || st === 404 || st === 409) {
+            this.cachedSubscriptionActionId = null;
+          }
+          return {
+            ok: false,
+            quota: null,
+            httpStatus: st || null,
+            isAuthError: st === 401 || st === 403,
+            isRateLimit: st === 429,
+            error: `Muse trả HTTP ${st} khi kiểm tra hạn mức.`,
+          };
+        }
+        const quota = parseMuseSubscriptionActionResponse(res.body);
+        if (
+          !isInvalidated() &&
+          typeof res.actionId === "string" &&
+          /^[0-9a-f]{40,128}$/.test(res.actionId)
+        ) {
+          this.cachedSubscriptionActionId = res.actionId;
+        }
+        return { ok: true, quota, error: null };
+      } catch (err) {
+        if (this.turnRunning) {
+          return {
+            ok: false,
+            quota: null,
+            error: "Tài khoản Muse đang xử lý lượt chat, tạm hoãn kiểm tra hạn mức.",
+          };
+        }
+        if (err instanceof MuseQuotaParseError) {
+          if (!isInvalidated()) {
+            this.cachedSubscriptionActionId = null;
+          }
+          return { ok: false, quota: null, error: err.message };
+        }
+        if (isInvalidated()) {
+          return { ok: false, quota: null, error: "Chrome CDP transport đã thay đổi hoặc đóng." };
+        }
+        return {
+          ok: false,
+          quota: null,
+          error: sanitizeIdleWatchReason(err),
+        };
+      }
+    };
+    const promise = run().finally(() => {
+      if (this.quotaInFlight === promise) {
+        this.quotaInFlight = null;
+      }
+    });
+    this.quotaInFlight = promise;
+    return promise;
   }
 
   private async readAuthAndRoute(client: CdpClient): Promise<{
@@ -4140,12 +4889,24 @@ export class ChromeCdpMuseTransport implements MuseTransport {
 
   async close(): Promise<void> {
     this.closed = true;
-    await this.stopIdleWatch().catch(() => {});
-    const old = this.client;
-    this.client = null;
-    if (old) {
-      await old.close().catch(() => {});
+    this.lifecycleGen += 1;
+    this.quotaEpoch += 1;
+    this.cachedSubscriptionActionId = null;
+    this.quotaInFlight = null;
+    await this.abortActiveBrowserQuotaBestEffort();
+    if (!this.idleWatchActive && this.client && !this.client.isConnected()) {
+      void this.client.close().catch(() => {});
     }
+    await this.stopIdleWatch().catch(() => {});
+    await this.withClientLock(async () => {
+      const old = this.client;
+      this.client = null;
+      this.cachedSubscriptionActionId = null;
+      this.quotaInFlight = null;
+      if (old) {
+        await old.close().catch(() => {});
+      }
+    });
     if (this.stageDir && !this.explicitStageDir) {
       try {
         fs.rmSync(this.stageDir, { recursive: true, force: true });
