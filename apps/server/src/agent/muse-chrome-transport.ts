@@ -25,6 +25,8 @@ const MAX_TOTAL_MEDIA_BYTES_PER_TURN = 50 * 1024 * 1024;
 const MAX_INBOUND_UPLOAD_BYTES = 25 * 1024 * 1024;
 const DEFAULT_SETTLE_QUIET_MS = 900;
 const DEFAULT_MCP_COOLDOWN_MS = 2_000;
+const DEFAULT_BG_TASK_COOLDOWN_MS = 5_000;
+const DEFAULT_BG_TASK_MAX_WAIT_MS = 180_000;
 const DEFAULT_PROMOTION_GRACE_MS = 4_000;
 const DEFAULT_NAV_TIMEOUT_MS = 15_000;
 const DEFAULT_COMPOSE_TIMEOUT_MS = 8_000;
@@ -86,6 +88,8 @@ export interface ChromeCdpMuseTransportOptions {
   onForeignActivity?: (info: MuseChromeForeignActivityEvent) => void;
   settleQuietMs?: number;
   mcpPostToolCooldownMs?: number;
+  bgTaskPostCooldownMs?: number;
+  bgTaskMaxWaitMs?: number;
   promotionGraceMs?: number;
   clientFactory?: (cdpUrl: string) => CdpClient;
 }
@@ -94,6 +98,7 @@ interface DomUserItem {
   id: string;
   busy: boolean;
   textPreview?: string;
+  domIndex?: number;
 }
 
 interface DomAssistantItem {
@@ -101,6 +106,9 @@ interface DomAssistantItem {
   turnId: string | null;
   busy: boolean;
   streaming: boolean;
+  isBgTask?: boolean;
+  bgTaskState?: "working" | "terminal" | null;
+  domIndex?: number;
   markdown: string;
   imageSrcs: string[];
 }
@@ -122,6 +130,22 @@ export interface MuseDomSnapshot {
 
 function isAuthCheckpointUrl(url: string): boolean {
   return isCheckpointUrl(url) || AUTH_META_LOGIN_RE.test(url);
+}
+
+function matchesExpectedPrompt(
+  preview: string | undefined,
+  expectedPromptNorm: string,
+): boolean {
+  if (expectedPromptNorm.length === 0 || typeof preview !== "string") return true;
+  const norm = preview.replace(/\s+/g, " ").trim().slice(0, 120);
+  if (norm.length === 0) return false;
+  if (norm === expectedPromptNorm) return true;
+  if (expectedPromptNorm.length >= 40 && norm.length >= 40) {
+    const pfxExpected = expectedPromptNorm.slice(0, 40);
+    const pfxNorm = norm.slice(0, 40);
+    return norm.startsWith(pfxExpected) || expectedPromptNorm.startsWith(pfxNorm);
+  }
+  return false;
 }
 
 function isAllowedMediaSrc(src: string): boolean {
@@ -154,10 +178,15 @@ function parseAndValidateDomSnapshot(
     if (!item || typeof item !== "object") continue;
     const u = item as Record<string, unknown>;
     if (typeof u.id !== "string") continue;
+    const domIndex =
+      typeof u.domIndex === "number" && Number.isInteger(u.domIndex) && u.domIndex >= 0
+        ? u.domIndex
+        : undefined;
     userItems.push({
       id: u.id,
       busy: Boolean(u.busy),
       ...(typeof u.textPreview === "string" ? { textPreview: u.textPreview.slice(0, 200) } : {}),
+      ...(domIndex !== undefined ? { domIndex } : {}),
     });
   }
   const assistantItems: DomAssistantItem[] = [];
@@ -165,11 +194,22 @@ function parseAndValidateDomSnapshot(
     if (!item || typeof item !== "object") continue;
     const a = item as Record<string, unknown>;
     if (typeof a.id !== "string") continue;
+    const domIndex =
+      typeof a.domIndex === "number" && Number.isInteger(a.domIndex) && a.domIndex >= 0
+        ? a.domIndex
+        : undefined;
+    const bgTaskState =
+      a.bgTaskState === "working" || a.bgTaskState === "terminal" || a.bgTaskState === null
+        ? a.bgTaskState
+        : undefined;
     assistantItems.push({
       id: a.id,
       turnId: typeof a.turnId === "string" ? a.turnId : null,
       busy: Boolean(a.busy),
       streaming: Boolean(a.streaming),
+      ...(typeof a.isBgTask === "boolean" ? { isBgTask: a.isBgTask } : {}),
+      ...(bgTaskState !== undefined ? { bgTaskState } : {}),
+      ...(domIndex !== undefined ? { domIndex } : {}),
       markdown: typeof a.markdown === "string" ? a.markdown : "",
       imageSrcs: Array.isArray(a.imageSrcs)
         ? a.imageSrcs.filter((s): s is string => typeof s === "string")
@@ -206,12 +246,25 @@ function buildBridgeInstallScript(bindingName: string, bridgeToken: string): str
       try { window.__kstudio_muse_bridge_cleanup(); } catch {}
     }
 
+    const KNOWN_CODE_LANGS = new Set([
+      "json","js","javascript","ts","typescript","tsx","jsx","py","python",
+      "sh","bash","zsh","shell","fish","powershell","ps1","cmd","bat","sql",
+      "html","xml","css","scss","less","md","markdown","yaml","yml","toml",
+      "ini","env","diff","patch","go","rust","rs","c","cpp","c++","cs","csharp",
+      "java","kt","kotlin","swift","rb","ruby","php","lua","perl","r","dart",
+      "scala","elixir","erlang","haskell","ocaml","zig","nim","groovy",
+      "dockerfile","docker","makefile","cmake","nginx","graphql","gql","proto",
+      "protobuf","prisma","hcl","terraform","tf","solidity","sol","tex","latex",
+      "csv","tsv","txt","text","plaintext","plain","http","jsonc","json5",
+      "svelte","vue","astro","regex","wasm","asm","llvm","mermaid","dot","log",
+      "output","console",
+    ]);
+
     const extractLangFromHeader = (node) => {
       if (!node || node.nodeType !== 1) return "";
-      const txt = (node.textContent || "").trim();
+      const txt = (node.textContent || "").trim().toLowerCase();
       if (!txt || txt.length > 24) return "";
-      if (/^[a-z0-9_+#.-]+$/i.test(txt)) return txt.toLowerCase();
-      return "";
+      return KNOWN_CODE_LANGS.has(txt) ? txt : "";
     };
 
     const sanitizeHref = (raw) => {
@@ -236,7 +289,116 @@ function buildBridgeInstallScript(bindingName: string, bridgeToken: string): str
       return "\`".repeat(maxRun + 1);
     };
 
-    const serializeCodeBlock = (preEl) => {
+    const normalizeLangToken = (raw) => {
+      if (!raw || typeof raw !== "string") return "";
+      const txt = raw.trim();
+      if (!txt || txt.length > 24) return "";
+      return /^[a-z0-9_+#.-]+$/i.test(txt) ? txt.toLowerCase() : "";
+    };
+
+    const nodeContains = (parent, child) => {
+      if (!parent || !child) return false;
+      if (parent === child) return true;
+      if (typeof parent.contains === "function") return Boolean(parent.contains(child));
+      let cur = child.parentElement || null;
+      for (let i = 0; i < 32 && cur; i++) {
+        if (cur === parent) return true;
+        cur = cur.parentElement || null;
+      }
+      return false;
+    };
+
+    const collectDescendantPres = (root) => {
+      const out = [];
+      const walk = (n) => {
+        if (!n || !n.children) return;
+        for (const c of n.children) {
+          if (c.nodeType === 1 && c.tagName && c.tagName.toLowerCase() === "pre") {
+            out.push(c);
+          }
+          walk(c);
+        }
+      };
+      walk(root);
+      return out;
+    };
+
+    const collectCodeWrappers = (root) => {
+      const out = [];
+      const walk = (n) => {
+        if (!n || n.nodeType !== 1) return;
+        if (n.hasAttribute && (n.hasAttribute("data-hatch-code-block") || isCodeWrapper(n))) {
+          out.push(n);
+        }
+        for (const c of n.children || []) walk(c);
+      };
+      walk(root);
+      return out;
+    };
+
+    const isMetadataSibling = (c) => {
+      if (!c || c.nodeType !== 1) return true;
+      const tag = (c.tagName || "").toLowerCase();
+      if (tag === "button" || tag === "svg" || tag === "style" || tag === "script") return true;
+      if (c.hasAttribute && c.hasAttribute("data-copy-exclude")) return true;
+      const raw = (c.textContent || "").trim();
+      if (!raw) return true;
+      if (c.hasAttribute && c.hasAttribute("data-lang")) return true;
+      const cleanedLower = raw.replace(/\\bcopy\\b/gi, "").trim().toLowerCase();
+      return cleanedLower.length > 0 && KNOWN_CODE_LANGS.has(cleanedLower);
+    };
+
+    const resolveCodeLang = (preEl, containerEl) => {
+      const codeEl = preEl.querySelector("code") || preEl;
+      const codeCls = (codeEl.className || "").toString();
+      const langMatch = codeCls.match(/language-([a-z0-9_+#.-]+)/i);
+      if (langMatch) return langMatch[1].toLowerCase();
+
+      let cur = preEl;
+      const maxHops = containerEl ? 16 : 8;
+      for (let i = 0; i < maxHops && cur; i++) {
+        const attrLang =
+          typeof cur.getAttribute === "function" ? normalizeLangToken(cur.getAttribute("data-lang")) : "";
+        if (attrLang) return attrLang;
+        if (containerEl && cur === containerEl) break;
+        cur = cur.parentElement;
+      }
+
+      if (containerEl && typeof containerEl.getAttribute === "function") {
+        const cLang = normalizeLangToken(containerEl.getAttribute("data-lang"));
+        if (cLang) return cLang;
+      }
+      if (containerEl && typeof containerEl.querySelector === "function") {
+        const langNode = containerEl.querySelector("[data-lang]");
+        if (langNode && typeof langNode.getAttribute === "function") {
+          const nestedLang = normalizeLangToken(langNode.getAttribute("data-lang"));
+          if (nestedLang) return nestedLang;
+        }
+      }
+      if (containerEl && containerEl.children) {
+        for (const ch of containerEl.children) {
+          if (nodeContains(ch, preEl)) continue;
+          const hLang =
+            extractLangFromHeader(ch) ||
+            normalizeLangToken((ch.textContent || "").replace(/\\bcopy\\b/gi, "").trim());
+          if (hLang) return hLang;
+        }
+      }
+      const readSibLang = (sib) => {
+        if (!sib || sib.nodeType !== 1) return "";
+        const attr =
+          typeof sib.getAttribute === "function" ? normalizeLangToken(sib.getAttribute("data-lang")) : "";
+        if (attr) return attr;
+        return extractLangFromHeader(sib);
+      };
+      let prevLang = readSibLang(preEl.previousElementSibling);
+      if (!prevLang && preEl.parentElement && preEl.parentElement.previousElementSibling) {
+        prevLang = readSibLang(preEl.parentElement.previousElementSibling);
+      }
+      return prevLang || "";
+    };
+
+    const serializeCodeBlock = (preEl, containerEl) => {
       const codeEl = preEl.querySelector("code") || preEl;
       const lineEls = codeEl.querySelectorAll(".chl-line");
       let codeText = "";
@@ -251,18 +413,7 @@ function buildBridgeInstallScript(bindingName: string, bridgeToken: string): str
         codeText = (codeEl.textContent || "").replace(/\\r\\n/g, "\\n");
       }
       codeText = codeText.replace(/\\n$/, "");
-      let lang = "";
-      const codeCls = (codeEl.className || "").toString();
-      const langMatch = codeCls.match(/language-([a-z0-9_+#.-]+)/i);
-      if (langMatch) {
-        lang = langMatch[1].toLowerCase();
-      } else {
-        const prev = preEl.previousElementSibling;
-        lang = extractLangFromHeader(prev);
-        if (!lang && preEl.parentElement && preEl.parentElement.previousElementSibling) {
-          lang = extractLangFromHeader(preEl.parentElement.previousElementSibling);
-        }
-      }
+      const lang = resolveCodeLang(preEl, containerEl);
       const fence = computeFence(codeText);
       return fence + lang + "\\n" + codeText + "\\n" + fence;
     };
@@ -272,11 +423,36 @@ function buildBridgeInstallScript(bindingName: string, bridgeToken: string): str
       const pre = el.querySelector(":scope > pre");
       if (!pre) return false;
       const nonPreChildren = Array.from(el.children).filter((c) => c !== pre);
-      return nonPreChildren.every((c) => {
-        if (c.hasAttribute("data-copy-exclude")) return true;
-        const t = (c.textContent || "").replace(/\\bcopy\\b/gi, "").trim();
-        return t.length <= 24 && /^[a-z0-9_+#.-]*$/i.test(t);
-      });
+      if (!nonPreChildren.every(isMetadataSibling)) return false;
+      const directTextNodes = Array.from(el.childNodes || []).filter((n) => n && n.nodeType === 3);
+      for (const tn of directTextNodes) {
+        const cleaned = String(tn.nodeValue || "").replace(/\\bcopy\\b/gi, "").trim().toLowerCase();
+        if (cleaned && !KNOWN_CODE_LANGS.has(cleaned)) return false;
+      }
+      return true;
+    };
+
+    const isHatchCodeBlockWrapper = (el) => {
+      if (isCodeWrapper(el)) return true;
+      if (!el || el.nodeType !== 1 || !el.hasAttribute || !el.hasAttribute("data-hatch-code-block")) {
+        return false;
+      }
+      const pres = collectDescendantPres(el);
+      if (pres.length !== 1) return false;
+      let cur = pres[0];
+      for (let hops = 0; hops < 16 && cur && cur !== el; hops++) {
+        const p = cur.parentElement;
+        if (!p) break;
+        const sibs = Array.from(p.children || []).filter((c) => c !== cur);
+        if (!sibs.every(isMetadataSibling)) return false;
+        const directTextNodes = Array.from(p.childNodes || []).filter((n) => n && n.nodeType === 3);
+        for (const tn of directTextNodes) {
+          const cleaned = String(tn.nodeValue || "").replace(/\\bcopy\\b/gi, "").trim().toLowerCase();
+          if (cleaned && !KNOWN_CODE_LANGS.has(cleaned)) return false;
+        }
+        cur = p;
+      }
+      return cur === el;
     };
 
     const serializeInline = (node) => {
@@ -361,10 +537,10 @@ function buildBridgeInstallScript(bindingName: string, bridgeToken: string): str
       if (tag === "button" || tag === "svg" || tag === "style" || tag === "script") return "";
       if (tag === "hr") return "\\n\\n---\\n\\n";
       if (tag === "br") return "\\n";
-      if (tag === "pre") return "\\n\\n" + serializeCodeBlock(node) + "\\n\\n";
-      if (isCodeWrapper(node)) {
-        const pre = node.querySelector(":scope > pre");
-        return "\\n\\n" + serializeCodeBlock(pre) + "\\n\\n";
+      if (tag === "pre") return "\\n\\n" + serializeCodeBlock(node, null) + "\\n\\n";
+      if (isHatchCodeBlockWrapper(node)) {
+        const pres = collectDescendantPres(node);
+        if (pres.length === 1) return "\\n\\n" + serializeCodeBlock(pres[0], node) + "\\n\\n";
       }
       if (tag === "table") return "\\n\\n" + serializeTable(node) + "\\n\\n";
       if (/^h[1-6]$/.test(tag)) {
@@ -381,10 +557,18 @@ function buildBridgeInstallScript(bindingName: string, bridgeToken: string): str
         const items = Array.from(node.children).filter((c) => c.tagName && c.tagName.toLowerCase() === "li");
         const lines = items.map((li, idx) => {
           const marker = tag === "ol" ? (idx + 1) + ". " : "- ";
+          const itemIndent = listIndent + " ".repeat(marker.length);
           const sub = Array.from(li.childNodes).map((c) => {
             const ct = c.nodeType === 1 ? c.tagName.toLowerCase() : "";
-            if (ct === "ul" || ct === "ol") return "\\n" + serializeBlocks(c, listIndent + "  ").trimEnd();
-            if (ct === "pre" || (c.nodeType === 1 && isCodeWrapper(c))) return serializeBlocks(c, listIndent);
+            if (ct === "ul" || ct === "ol") return "\\n" + serializeBlocks(c, itemIndent).trimEnd();
+            if (
+              ct === "pre" ||
+              (c.nodeType === 1 && (isHatchCodeBlockWrapper(c) || (c.hasAttribute && c.hasAttribute("data-hatch-code-block"))))
+            ) {
+              const blockMd = serializeBlocks(c, itemIndent).trim();
+              if (!blockMd) return "";
+              return "\\n" + blockMd.split("\\n").map((l) => (l ? itemIndent + l : "")).join("\\n");
+            }
             return serializeInline(c);
           }).join("").trim();
           return listIndent + marker + sub;
@@ -398,7 +582,10 @@ function buildBridgeInstallScript(bindingName: string, bridgeToken: string): str
       if (tag === "code" || tag === "strong" || tag === "b" || tag === "em" || tag === "i" || tag === "s" || tag === "del" || tag === "a") {
         return serializeInline(node);
       }
-      if (node.nextElementSibling && (node.nextElementSibling.tagName.toLowerCase() === "pre" || isCodeWrapper(node.nextElementSibling))) {
+      if (
+        node.nextElementSibling &&
+        (node.nextElementSibling.tagName.toLowerCase() === "pre" || isHatchCodeBlockWrapper(node.nextElementSibling))
+      ) {
         if (extractLangFromHeader(node)) return "";
       }
       const hasBlockChild = Array.from(node.children).some((c) => {
@@ -415,6 +602,17 @@ function buildBridgeInstallScript(bindingName: string, bridgeToken: string): str
       const bodyEl = msgEl.querySelector(SEL.assistantBody);
       if (bodyEl) {
         const clone = bodyEl.cloneNode(true);
+        // Preserve code block language metadata for every <pre> before stripping [data-copy-exclude] controls (L1)
+        for (const wrap of collectCodeWrappers(clone)) {
+          const pres = collectDescendantPres(wrap);
+          const containerForPre = pres.length === 1 ? wrap : null;
+          for (const pre of pres) {
+            if (typeof pre.setAttribute === "function" && (!pre.getAttribute || !pre.getAttribute("data-lang"))) {
+              const lang = resolveCodeLang(pre, containerForPre);
+              if (lang) pre.setAttribute("data-lang", lang);
+            }
+          }
+        }
         clone.querySelectorAll("[data-copy-exclude]").forEach((n) => n.remove());
         let md = collapseOutsideFences(serializeBlocks(clone, ""));
         if (!md) {
@@ -438,9 +636,35 @@ function buildBridgeInstallScript(bindingName: string, bridgeToken: string): str
       return srcs;
     };
 
-    const isItemBusy = (el) => {
+    const isAriaBusy = (el) => {
       if (el.getAttribute("aria-busy") === "true") return true;
       return Array.from(el.querySelectorAll("[aria-busy]")).some((n) => n.getAttribute("aria-busy") === "true");
+    };
+
+    const classifyBackgroundTask = (el, role) => {
+      if (role !== "assistant") return null;
+      const id = el.getAttribute("data-message-id") || "";
+      const isCard =
+        id.startsWith("browser-task:") ||
+        (el.getAttribute("data-message-has-presentation") === "true" &&
+          !el.querySelector(SEL.assistantBody) &&
+          !el.querySelector(SEL.plainText));
+      if (!isCard) return null;
+      const raw = (el.innerText || el.textContent || "").trim();
+      if (!raw) return null;
+      const lines = raw
+        .split(/\\r?\\n/)
+        .map((l) => l.trim())
+        .filter((l) => l.length > 0 && l.length <= 160);
+      for (const line of lines) {
+        if (/^(working|running|in progress|starting|opening|browsing|searching|loading)(?:\\b|\\s*[·:.-]|$)/i.test(line)) {
+          return "working";
+        }
+        if (/^(completed|finished|failed|error|cancelled|canceled|stopped)(?:\\b|\\s*[·:.-]|$)/i.test(line)) {
+          return "terminal";
+        }
+      }
+      return null;
     };
 
     const extractUserPreview = (el) => {
@@ -473,13 +697,17 @@ function buildBridgeInstallScript(bindingName: string, bridgeToken: string): str
         const role = el.getAttribute("data-message-role") || "";
         const id = el.getAttribute("data-message-id") || ("idx-" + i);
         if (role === "user") {
-          userItems.push({ id, busy: isItemBusy(el), textPreview: extractUserPreview(el) });
+          userItems.push({ id, busy: isAriaBusy(el), textPreview: extractUserPreview(el), domIndex: i });
         } else if (role === "assistant") {
+          const bgTaskState = classifyBackgroundTask(el, "assistant");
           assistantItems.push({
             id,
             turnId: el.getAttribute("data-message-turn-id") || null,
-            busy: isItemBusy(el),
+            busy: isAriaBusy(el) || bgTaskState === "working",
             streaming: isItemStreaming(el),
+            isBgTask: id.startsWith("browser-task:") || bgTaskState !== null,
+            bgTaskState,
+            domIndex: i,
             markdown: extractMarkdown(el),
             imageSrcs: extractImages(el),
           });
@@ -616,6 +844,8 @@ export class ChromeCdpMuseTransport implements MuseTransport {
   private readonly onForeignActivity?: (info: MuseChromeForeignActivityEvent) => void;
   private readonly settleQuietMs: number;
   private readonly mcpPostToolCooldownMs: number;
+  private readonly bgTaskPostCooldownMs: number;
+  private readonly bgTaskMaxWaitMs: number;
   private readonly promotionGraceMs: number;
   private readonly clientFactory: (cdpUrl: string) => CdpClient;
   private client: CdpClient | null = null;
@@ -627,6 +857,8 @@ export class ChromeCdpMuseTransport implements MuseTransport {
     this.onForeignActivity = opts.onForeignActivity;
     this.settleQuietMs = opts.settleQuietMs ?? DEFAULT_SETTLE_QUIET_MS;
     this.mcpPostToolCooldownMs = opts.mcpPostToolCooldownMs ?? DEFAULT_MCP_COOLDOWN_MS;
+    this.bgTaskPostCooldownMs = opts.bgTaskPostCooldownMs ?? DEFAULT_BG_TASK_COOLDOWN_MS;
+    this.bgTaskMaxWaitMs = opts.bgTaskMaxWaitMs ?? DEFAULT_BG_TASK_MAX_WAIT_MS;
     this.promotionGraceMs = opts.promotionGraceMs ?? DEFAULT_PROMOTION_GRACE_MS;
     this.clientFactory = opts.clientFactory ?? ((url) => new CdpClient({ cdpUrl: url }));
   }
@@ -873,15 +1105,21 @@ export class ChromeCdpMuseTransport implements MuseTransport {
     client: CdpClient,
     attachments: MuseInboundAttachment[],
     signal: AbortSignal,
+    expectedThreadId?: string | null,
   ): Promise<void> {
     if (attachments.length === 0) return;
     signal.throwIfAborted();
+    const pinnedPath = expectedThreadId ? `/thread/${expectedThreadId}` : "/thread/new";
     const safety = await this.readAuthAndRoute(client);
     if (!isAllowedMuseUrl(safety.url) || isAuthCheckpointUrl(safety.url) || safety.hasLogin) {
       throw new MuseChromeCheckpointError();
     }
-    if (!safety.path.startsWith("/thread/")) {
-      throw new Error("Chặn đính kèm tệp ngoài side-thread Muse.");
+    if (safety.path !== pinnedPath) {
+      throw new Error(
+        expectedThreadId
+          ? "Chặn đính kèm tệp ngoài thread mục tiêu."
+          : "Chặn đính kèm tệp ngoài /thread/new.",
+      );
     }
 
     const files: Array<{ name: string; mimeType: string; b64: string }> = [];
@@ -900,7 +1138,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
     signal.throwIfAborted();
     const ok = await client.evaluate<boolean>(`(() => {
       if (location.origin !== "https://muse.ai" && location.origin !== "https://www.muse.ai") return false;
-      if (!location.pathname.startsWith("/thread/")) return false;
+      if (location.pathname !== ${JSON.stringify(pinnedPath)}) return false;
       const input = document.querySelector(${JSON.stringify(MUSE_DOM_SELECTORS.fileInput)});
       if (!input) return false;
       const dt = new DataTransfer();
@@ -933,72 +1171,424 @@ export class ChromeCdpMuseTransport implements MuseTransport {
     );
   }
 
-  private async clearUnsentDraft(client: CdpClient): Promise<void> {
-    await client
-      .evaluate(`(() => {
-        if (location.origin !== "https://muse.ai" && location.origin !== "https://www.muse.ai") return;
+  private async clearUnsentDraft(
+    client: CdpClient,
+    opts?: {
+      expectedThreadId?: string | null;
+      expectedPromptRaw?: string;
+      expectedAttachmentNames?: string[];
+    },
+  ): Promise<void> {
+    const expectedPath = opts?.expectedThreadId ? `/thread/${opts.expectedThreadId}` : "/thread/new";
+    const expectedPromptRaw = opts?.expectedPromptRaw ?? "";
+    const expectedAttachmentNames = opts?.expectedAttachmentNames ?? [];
+    try {
+      await client.evaluate(`(() => {
+        if (location.origin !== "https://muse.ai" && location.origin !== "https://www.muse.ai") return false;
+        if (location.pathname !== ${JSON.stringify(expectedPath)}) return false;
         const ta = document.querySelector(${JSON.stringify(MUSE_DOM_SELECTORS.textarea)});
-        if (ta) {
-          const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
-          if (setter) setter.call(ta, "");
-          else ta.value = "";
-          ta.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" }));
+        if (ta && "value" in ta) {
+          const curRaw = String(ta.value || "");
+          const expectedRaw = ${JSON.stringify(expectedPromptRaw)};
+          if (curRaw.trim().length > 0) {
+            if (expectedRaw.length > 0) {
+              if (curRaw.replace(/\\r\\n/g, "\\n") !== expectedRaw) return false;
+            }
+            const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+            if (setter) setter.call(ta, "");
+            else ta.value = "";
+            ta.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" }));
+          }
         }
-        const inp = document.querySelector(${JSON.stringify(MUSE_DOM_SELECTORS.fileInput)});
-        if (inp) {
-          inp.value = "";
-          inp.dispatchEvent(new Event("change", { bubbles: true }));
+        const expectedFiles = ${JSON.stringify(expectedAttachmentNames)};
+        if (expectedFiles.length > 0) {
+          const inp = document.querySelector(${JSON.stringify(MUSE_DOM_SELECTORS.fileInput)});
+          if (inp && inp.files) {
+            const curNames = Array.from(inp.files).map((f) => f && f.name).filter((n) => typeof n === "string");
+            const sameFiles =
+              curNames.length === expectedFiles.length &&
+              curNames.every((n, i) => n === expectedFiles[i]);
+            if (sameFiles) {
+              inp.value = "";
+              inp.dispatchEvent(new Event("change", { bubbles: true }));
+            }
+          }
         }
-      })()`)
-      .catch(() => {});
+        return true;
+      })()`);
+    } catch {
+      console.warn("[muse-chrome] clearUnsentDraft failed");
+    }
+  }
+
+  private async dispatchTrustedClick(
+    client: CdpClient,
+    x: number,
+    y: number,
+    reverifyBeforePress?: () => Promise<boolean>,
+  ): Promise<boolean> {
+    await client.send("Input.dispatchMouseEvent", {
+      type: "mouseMoved",
+      x,
+      y,
+      button: "none",
+      clickCount: 0,
+    });
+    if (reverifyBeforePress) {
+      const stillSafe = await reverifyBeforePress();
+      if (!stillSafe) return false;
+    }
+    await client.send("Input.dispatchMouseEvent", {
+      type: "mousePressed",
+      x,
+      y,
+      button: "left",
+      clickCount: 1,
+    });
+    await client.send("Input.dispatchMouseEvent", {
+      type: "mouseReleased",
+      x,
+      y,
+      button: "left",
+      clickCount: 1,
+    });
+    return true;
   }
 
   private async fillAndSend(
     client: CdpClient,
     prompt: string,
     signal: AbortSignal,
-    onBeforeClickSend?: () => void,
+    opts?: {
+      expectedThreadId?: string | null;
+      expectedPromptRaw?: string;
+      expectedAttachmentNames?: string[];
+      getResolvedThreadId?: () => string | null;
+      isAlreadyAcked?: () => boolean;
+      onBeforeClickSend?: () => void;
+    },
   ): Promise<void> {
     signal.throwIfAborted();
+    const expectedThreadId = opts?.expectedThreadId ?? null;
+    const pinnedPreSubmitPath = expectedThreadId ? `/thread/${expectedThreadId}` : "/thread/new";
+    const expectedPromptRaw = opts?.expectedPromptRaw ?? prompt.replace(/\r\n/g, "\n");
+    const expectedAttachmentNames = opts?.expectedAttachmentNames ?? [];
+
+    const preSubmitPathGuardJs = `location.pathname === ${JSON.stringify(pinnedPreSubmitPath)}`;
+
     const safety = await this.readAuthAndRoute(client);
     if (!isAllowedMuseUrl(safety.url) || isAuthCheckpointUrl(safety.url) || safety.hasLogin) {
       throw new MuseChromeCheckpointError();
     }
-    if (!safety.path.startsWith("/thread/")) {
-      throw new Error("Chặn gửi vào Main Chat (/). Phải mở side-thread trước khi gửi.");
+    if (safety.path !== pinnedPreSubmitPath) {
+      throw new Error(
+        expectedThreadId
+          ? "Tab Chrome GUI không nằm ở thread mục tiêu trước khi gửi."
+          : "Chặn gửi vào Main Chat hoặc thread khác. Phải mở /thread/new trước khi gửi.",
+      );
     }
 
-    const filled = await client.evaluate<boolean>(`(() => {
-      if (location.origin !== "https://muse.ai" && location.origin !== "https://www.muse.ai") return false;
-      if (!location.pathname.startsWith("/thread/")) return false;
+    const filled = await client.evaluate<boolean | { ok: boolean; msgCount?: number }>(`(() => {
+      if (location.origin !== "https://muse.ai" && location.origin !== "https://www.muse.ai") return { ok: false };
+      if (!(${preSubmitPathGuardJs})) return { ok: false };
       const ta = document.querySelector(${JSON.stringify(MUSE_DOM_SELECTORS.textarea)});
-      if (!ta) return false;
+      if (!ta) return { ok: false };
       ta.focus();
       const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
       if (setter) setter.call(ta, ${JSON.stringify(prompt)});
       else ta.value = ${JSON.stringify(prompt)};
       ta.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText" }));
       ta.dispatchEvent(new Event("change", { bubbles: true }));
-      return true;
+      return { ok: true, msgCount: document.querySelectorAll(${JSON.stringify(MUSE_DOM_SELECTORS.messageItem)}).length };
     })()`);
-    if (!filled) {
+    const filledOk =
+      filled === true ||
+      (Boolean(filled) && typeof filled === "object" && Boolean((filled as { ok?: unknown }).ok));
+    if (!filledOk) {
       throw new Error("Không tìm thấy ô nhập tin nhắn Muse hợp lệ trên Chrome GUI.");
     }
+    let baselineMsgCount =
+      filled &&
+      typeof filled === "object" &&
+      typeof (filled as { msgCount?: unknown }).msgCount === "number"
+        ? (filled as { msgCount: number }).msgCount
+        : null;
 
-    signal.throwIfAborted();
-    onBeforeClickSend?.();
-    const clickedSend = await this.waitFor(
+    if (baselineMsgCount === null) {
+      // Legacy minimal boolean-mock compatibility path
+      signal.throwIfAborted();
+      opts?.onBeforeClickSend?.();
+      const clickedSend = await this.waitFor(
+        async () => {
+          signal.throwIfAborted();
+          return client.evaluate<boolean>(`(() => {
+            if (location.origin !== "https://muse.ai" && location.origin !== "https://www.muse.ai") return false;
+            if (!(${preSubmitPathGuardJs})) return false;
+            const slot = document.querySelector(${JSON.stringify(MUSE_DOM_SELECTORS.actionSlot)});
+            if (slot && slot.getAttribute("data-hatch-composer-action-slot") !== "open") return false;
+            const btn = document.querySelector(${JSON.stringify(MUSE_DOM_SELECTORS.sendBtn)});
+            if (btn && btn instanceof HTMLButtonElement && !btn.disabled) {
+              btn.click();
+              return true;
+            }
+            return false;
+          })()`);
+        },
+        DEFAULT_SEND_TIMEOUT_MS,
+        signal,
+        100,
+      );
+
+      if (!clickedSend) {
+        signal.throwIfAborted();
+        const focusedValid = await client.evaluate<boolean>(`(() => {
+          if (location.origin !== "https://muse.ai" && location.origin !== "https://www.muse.ai") return false;
+          if (!(${preSubmitPathGuardJs})) return false;
+          const slot = document.querySelector(${JSON.stringify(MUSE_DOM_SELECTORS.actionSlot)});
+          if (slot && slot.getAttribute("data-hatch-composer-action-slot") !== "open") return false;
+          const btn = document.querySelector(${JSON.stringify(MUSE_DOM_SELECTORS.sendBtn)});
+          if (btn && btn instanceof HTMLButtonElement && btn.disabled) return false;
+          const ta = document.querySelector(${JSON.stringify(MUSE_DOM_SELECTORS.textarea)});
+          return Boolean(ta && document.activeElement === ta);
+        })()`);
+        if (!focusedValid) {
+          throw new Error("Composer không còn focus, slot đóng, hoặc đã chuyển trang trước khi nhấn Enter.");
+        }
+        signal.throwIfAborted();
+        await client.send("Input.dispatchKeyEvent", {
+          type: "rawKeyDown",
+          key: "Enter",
+          code: "Enter",
+          windowsVirtualKeyCode: 13,
+        });
+        await client.send("Input.dispatchKeyEvent", {
+          type: "keyUp",
+          key: "Enter",
+          code: "Enter",
+          windowsVirtualKeyCode: 13,
+        });
+      }
+      return;
+    }
+
+    type SendAcceptance =
+      | { status: "accepted" }
+      | { status: "navigated" }
+      | { status: "draft_modified" }
+      | { status: "busy_stop"; draftMatches: boolean }
+      | { status: "uncertain" }
+      | {
+          status: "pending";
+          taMissing: boolean;
+          msgCount: number;
+          msgCountIncreased: boolean;
+          slotOpen: boolean;
+          sendEnabled: boolean;
+          draftMatches: boolean;
+          hasRect: boolean;
+          x: number;
+          y: number;
+        };
+
+    const validateSendAcceptance = (raw: unknown): SendAcceptance => {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { status: "uncertain" };
+      const o = raw as Record<string, unknown>;
+      if (o.status === "accepted") return { status: "accepted" };
+      if (o.status === "navigated") return { status: "navigated" };
+      if (o.status === "draft_modified") return { status: "draft_modified" };
+      if (o.status === "busy_stop") {
+        if (o.draftMatches !== undefined && typeof o.draftMatches !== "boolean") {
+          return { status: "uncertain" };
+        }
+        return { status: "busy_stop", draftMatches: o.draftMatches ?? false };
+      }
+      if (o.status === "pending") {
+        if (
+          typeof o.slotOpen !== "boolean" ||
+          typeof o.sendEnabled !== "boolean" ||
+          typeof o.draftMatches !== "boolean" ||
+          (o.taMissing !== undefined && typeof o.taMissing !== "boolean") ||
+          (o.msgCount !== undefined &&
+            !(typeof o.msgCount === "number" && Number.isInteger(o.msgCount) && o.msgCount >= 0)) ||
+          (o.msgCountIncreased !== undefined && typeof o.msgCountIncreased !== "boolean") ||
+          (o.hasRect !== undefined && typeof o.hasRect !== "boolean")
+        ) {
+          return { status: "uncertain" };
+        }
+        const x = typeof o.x === "number" && Number.isFinite(o.x) ? o.x : 0;
+        const y = typeof o.y === "number" && Number.isFinite(o.y) ? o.y : 0;
+        const hasRect = Boolean(o.hasRect) && (x > 0 || y > 0);
+        return {
+          status: "pending",
+          taMissing: o.taMissing ?? false,
+          msgCount: typeof o.msgCount === "number" ? o.msgCount : 0,
+          msgCountIncreased: o.msgCountIncreased ?? false,
+          slotOpen: o.slotOpen,
+          sendEnabled: o.sendEnabled,
+          draftMatches: o.draftMatches,
+          hasRect,
+          x,
+          y,
+        };
+      }
+      return { status: "uncertain" };
+    };
+
+    let dispatchStarted = false;
+    const markDispatch = () => {
+      if (!dispatchStarted) {
+        dispatchStarted = true;
+        opts?.onBeforeClickSend?.();
+      }
+    };
+
+    const readSendAcceptance = async (): Promise<SendAcceptance> => {
+      const liveResolvedTid = opts?.getResolvedThreadId?.() ?? expectedThreadId;
+      const allowedPaths = [pinnedPreSubmitPath];
+      if (liveResolvedTid) {
+        const rp = `/thread/${liveResolvedTid}`;
+        if (!allowedPaths.includes(rp)) allowedPaths.push(rp);
+      }
+      const allowUuidPromo = expectedThreadId === null && dispatchStarted;
+      const curBaseline = baselineMsgCount ?? 0;
+      const raw = await client.evaluate<unknown>(`(() => {
+        /* __kstudio_check_send_accepted */
+        if (location.origin !== "https://muse.ai" && location.origin !== "https://www.muse.ai") {
+          return { status: "navigated" };
+        }
+        const allowed = ${JSON.stringify(allowedPaths)};
+        const isAllowedPath = allowed.includes(location.pathname);
+        const isPromotedUuid = ${JSON.stringify(allowUuidPromo)} && /^\\/thread\\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:\\/|$)/i.test(location.pathname);
+        const ta = document.querySelector(${JSON.stringify(MUSE_DOM_SELECTORS.textarea)});
+        if (!ta || !("value" in ta)) {
+          if (!isAllowedPath && !isPromotedUuid) return { status: "navigated" };
+          return {
+            status: "pending",
+            taMissing: true,
+            msgCount: 0,
+            msgCountIncreased: false,
+            slotOpen: false,
+            sendEnabled: false,
+            draftMatches: false,
+            hasRect: false,
+            x: 0,
+            y: 0,
+          };
+        }
+        const curRaw = String(ta.value || "");
+        if (curRaw.trim().length === 0) {
+          if (!isAllowedPath && !isPromotedUuid) return { status: "navigated" };
+          return { status: "accepted" };
+        }
+        if (!isAllowedPath) {
+          return { status: "navigated" };
+        }
+        const expectedRaw = ${JSON.stringify(expectedPromptRaw)};
+        const draftMatches = expectedRaw.length === 0 || curRaw.replace(/\\r\\n/g, "\\n") === expectedRaw;
+        if (!draftMatches) {
+          return { status: "draft_modified" };
+        }
+        const msgCount = document.querySelectorAll(${JSON.stringify(MUSE_DOM_SELECTORS.messageItem)}).length;
+        // N3: only treat msgCountIncrease as anti-retry signal AFTER dispatch
+        const msgCountIncreased = ${JSON.stringify(dispatchStarted)} && msgCount > ${curBaseline};
+        const hasStop = Boolean(document.querySelector(${JSON.stringify(MUSE_DOM_SELECTORS.stopBtn)}));
+        if (hasStop || msgCountIncreased) {
+          return { status: "busy_stop", draftMatches: true };
+        }
+        const slot = document.querySelector(${JSON.stringify(MUSE_DOM_SELECTORS.actionSlot)});
+        const slotOpen = !slot || slot.getAttribute("data-hatch-composer-action-slot") === "open";
+        const btn = document.querySelector(${JSON.stringify(MUSE_DOM_SELECTORS.sendBtn)});
+        const sendEnabled = Boolean(btn && btn instanceof HTMLButtonElement && !btn.disabled);
+        const rect = slotOpen && sendEnabled && btn ? btn.getBoundingClientRect() : null;
+        const cx = rect ? Math.round(rect.x + rect.width / 2) : 0;
+        const cy = rect ? Math.round(rect.y + rect.height / 2) : 0;
+        let hasRect = Boolean(rect && rect.width > 0 && rect.height > 0 && Number.isFinite(cx) && Number.isFinite(cy));
+        if (hasRect && btn && typeof document.elementFromPoint === "function") {
+          const hit = document.elementFromPoint(cx, cy);
+          hasRect = Boolean(hit && (hit === btn || (typeof btn.contains === "function" && btn.contains(hit))));
+        }
+        return {
+          status: "pending",
+          taMissing: false,
+          msgCount,
+          msgCountIncreased,
+          slotOpen,
+          sendEnabled,
+          draftMatches: true,
+          hasRect,
+          x: cx,
+          y: cy,
+        };
+      })()`);
+      return validateSendAcceptance(raw);
+    };
+
+    const waitForAckAfterStop = async (): Promise<void> => {
+      const deadline = Date.now() + 1_500;
+      while (Date.now() < deadline) {
+        signal.throwIfAborted();
+        if (opts?.isAlreadyAcked?.()) return;
+        const check = await readSendAcceptance();
+        if (check.status === "accepted") return;
+        if (check.status === "navigated") {
+          throw new Error("Tab Chrome GUI đã chuyển trang trong khi gửi tin nhắn.");
+        }
+        await new Promise((r) => setTimeout(r, 150));
+      }
+    };
+
+    const handleStatus = async (acc: SendAcceptance, afterDispatch: boolean): Promise<boolean> => {
+      if (acc.status === "accepted") return true;
+      if (acc.status === "navigated") {
+        throw new Error("Tab Chrome GUI đã chuyển trang trong khi gửi tin nhắn.");
+      }
+      if (acc.status === "draft_modified") {
+        throw new Error("Draft trên composer đã bị thay đổi trong khi gửi; dừng để không ghi đè.");
+      }
+      if (acc.status === "busy_stop") {
+        if (opts?.isAlreadyAcked?.()) return true;
+        if (afterDispatch) {
+          // N1: Stop appeared after dispatch before textarea cleared -> do NOT retry or fail!
+          await waitForAckAfterStop();
+          return true;
+        }
+        throw new Error("Muse đang ở trạng thái Stop trước khi gửi; dừng để tránh xung đột.");
+      }
+      return false;
+    };
+
+    const pollAccepted = async (timeoutMs: number, intervalMs: number): Promise<SendAcceptance> => {
+      const deadline = Date.now() + timeoutMs;
+      let last: SendAcceptance = { status: "uncertain" };
+      while (Date.now() < deadline) {
+        signal.throwIfAborted();
+        if (opts?.isAlreadyAcked?.()) return { status: "accepted" };
+        last = await readSendAcceptance();
+        if (
+          last.status === "accepted" ||
+          last.status === "navigated" ||
+          last.status === "draft_modified" ||
+          last.status === "busy_stop"
+        ) {
+          return last;
+        }
+        await new Promise((r) => setTimeout(r, intervalMs));
+      }
+      return last;
+    };
+
+    // Wait read-only for Send button readiness BEFORE calling onBeforeClickSend (M4)
+    const sendReady = await this.waitFor(
       async () => {
         signal.throwIfAborted();
         return client.evaluate<boolean>(`(() => {
+          /* __kstudio_wait_send_ready */
           if (location.origin !== "https://muse.ai" && location.origin !== "https://www.muse.ai") return false;
-          if (!location.pathname.startsWith("/thread/")) return false;
+          if (!(${preSubmitPathGuardJs})) return false;
+          const slot = document.querySelector(${JSON.stringify(MUSE_DOM_SELECTORS.actionSlot)});
+          if (slot && slot.getAttribute("data-hatch-composer-action-slot") !== "open") return false;
           const btn = document.querySelector(${JSON.stringify(MUSE_DOM_SELECTORS.sendBtn)});
-          if (btn && btn instanceof HTMLButtonElement && !btn.disabled) {
-            btn.click();
-            return true;
-          }
-          return false;
+          return Boolean(btn && btn instanceof HTMLButtonElement && !btn.disabled);
         })()`);
       },
       DEFAULT_SEND_TIMEOUT_MS,
@@ -1006,18 +1596,75 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       100,
     );
 
-    if (!clickedSend) {
+    if (sendReady) {
       signal.throwIfAborted();
+      const preCheck = await readSendAcceptance();
+      signal.throwIfAborted();
+      if (opts?.isAlreadyAcked?.() || (await handleStatus(preCheck, false))) return;
+      if (preCheck.status === "pending" && !preCheck.taMissing && preCheck.draftMatches && preCheck.slotOpen && preCheck.sendEnabled) {
+        // N3: refresh baseline to include any history hydrated between fill and initial dispatch
+        if (preCheck.msgCount > baselineMsgCount) {
+          baselineMsgCount = preCheck.msgCount;
+        }
+        signal.throwIfAborted();
+        if (opts?.isAlreadyAcked?.()) return;
+        markDispatch();
+        const clicked = await client.evaluate<boolean>(`(() => {
+          if (location.origin !== "https://muse.ai" && location.origin !== "https://www.muse.ai") return false;
+          if (!(${preSubmitPathGuardJs})) return false;
+          const slot = document.querySelector(${JSON.stringify(MUSE_DOM_SELECTORS.actionSlot)});
+          if (slot && slot.getAttribute("data-hatch-composer-action-slot") !== "open") return false;
+          const btn = document.querySelector(${JSON.stringify(MUSE_DOM_SELECTORS.sendBtn)});
+          if (btn && btn instanceof HTMLButtonElement && !btn.disabled) {
+            btn.click();
+            return true;
+          }
+          return false;
+        })()`);
+        if (!clicked) {
+          signal.throwIfAborted();
+          const afterMiss = await readSendAcceptance();
+          if (opts?.isAlreadyAcked?.() || (await handleStatus(afterMiss, true))) return;
+          throw new Error("Không thể bấm nút Send (nút đã bị ẩn/khóa hoặc đổi trang).");
+        }
+      }
+    } else {
+      signal.throwIfAborted();
+      const preEnter = await readSendAcceptance();
+      signal.throwIfAborted();
+      if (opts?.isAlreadyAcked?.() || (await handleStatus(preEnter, false))) return;
+      if (!(preEnter.status === "pending" && !preEnter.taMissing && preEnter.draftMatches && preEnter.slotOpen && preEnter.sendEnabled)) {
+        if (preEnter.status === "pending" && !preEnter.taMissing && preEnter.draftMatches) {
+          await this.clearUnsentDraft(client, {
+            expectedThreadId,
+            expectedPromptRaw,
+            expectedAttachmentNames,
+          });
+        }
+        throw new Error("Composer chưa sẵn sàng gửi (slot đóng, Send bị khóa hoặc mất focus).");
+      }
+      if (preEnter.msgCount > baselineMsgCount) {
+        baselineMsgCount = preEnter.msgCount;
+      }
       const focusedValid = await client.evaluate<boolean>(`(() => {
         if (location.origin !== "https://muse.ai" && location.origin !== "https://www.muse.ai") return false;
-        if (!location.pathname.startsWith("/thread/")) return false;
+        if (!(${preSubmitPathGuardJs})) return false;
+        const slot = document.querySelector(${JSON.stringify(MUSE_DOM_SELECTORS.actionSlot)});
+        if (slot && slot.getAttribute("data-hatch-composer-action-slot") !== "open") return false;
         const ta = document.querySelector(${JSON.stringify(MUSE_DOM_SELECTORS.textarea)});
         return Boolean(ta && document.activeElement === ta);
       })()`);
       if (!focusedValid) {
+        await this.clearUnsentDraft(client, {
+          expectedThreadId,
+          expectedPromptRaw,
+          expectedAttachmentNames,
+        });
         throw new Error("Composer không còn focus hoặc đã chuyển trang trước khi nhấn Enter.");
       }
       signal.throwIfAborted();
+      if (opts?.isAlreadyAcked?.()) return;
+      markDispatch();
       await client.send("Input.dispatchKeyEvent", {
         type: "rawKeyDown",
         key: "Enter",
@@ -1031,6 +1678,156 @@ export class ChromeCdpMuseTransport implements MuseTransport {
         windowsVirtualKeyCode: 13,
       });
     }
+
+    let acc = await pollAccepted(1_000, 120);
+    if (opts?.isAlreadyAcked?.() || (await handleStatus(acc, dispatchStarted))) return;
+
+    // Retry #1: atomic re-check (incl. coords drift <=4px) immediately before mousePressed (H1/H2/N1/L2)
+    signal.throwIfAborted();
+    const fresh1 = await readSendAcceptance();
+    signal.throwIfAborted();
+    if (opts?.isAlreadyAcked?.() || (await handleStatus(fresh1, dispatchStarted))) return;
+    if (
+      fresh1.status === "pending" &&
+      !fresh1.taMissing &&
+      !fresh1.msgCountIncreased &&
+      fresh1.draftMatches &&
+      fresh1.slotOpen &&
+      fresh1.sendEnabled
+    ) {
+      if (fresh1.hasRect) {
+        markDispatch();
+        let abortedBeforePress = false;
+        const didPress = await this.dispatchTrustedClick(client, fresh1.x, fresh1.y, async () => {
+          if (signal.aborted || opts?.isAlreadyAcked?.()) {
+            abortedBeforePress = true;
+            return false;
+          }
+          const re = await readSendAcceptance();
+          if (signal.aborted || opts?.isAlreadyAcked?.()) {
+            abortedBeforePress = true;
+            return false;
+          }
+          if (await handleStatus(re, true)) {
+            abortedBeforePress = true;
+            return false;
+          }
+          return (
+            re.status === "pending" &&
+            !re.taMissing &&
+            !re.msgCountIncreased &&
+            re.draftMatches &&
+            re.slotOpen &&
+            re.sendEnabled &&
+            re.hasRect &&
+            Math.abs(re.x - fresh1.x) <= 4 &&
+            Math.abs(re.y - fresh1.y) <= 4
+          );
+        });
+        if (abortedBeforePress) {
+          signal.throwIfAborted();
+          return;
+        }
+        if (didPress) {
+          acc = await pollAccepted(1_000, 150);
+          if (opts?.isAlreadyAcked?.() || (await handleStatus(acc, true))) return;
+        }
+      } else {
+        signal.throwIfAborted();
+        if (opts?.isAlreadyAcked?.()) return;
+        markDispatch();
+        const curBaseline = baselineMsgCount;
+        const retried = await client.evaluate<boolean>(`(() => {
+          if (location.origin !== "https://muse.ai" && location.origin !== "https://www.muse.ai") return false;
+          if (!(${preSubmitPathGuardJs})) return false;
+          if (Boolean(document.querySelector(${JSON.stringify(MUSE_DOM_SELECTORS.stopBtn)}))) return false;
+          if (document.querySelectorAll(${JSON.stringify(MUSE_DOM_SELECTORS.messageItem)}).length > ${curBaseline}) return false;
+          const ta = document.querySelector(${JSON.stringify(MUSE_DOM_SELECTORS.textarea)});
+          if (!ta || !("value" in ta)) return false;
+          const expectedRaw = ${JSON.stringify(expectedPromptRaw)};
+          if (expectedRaw.length > 0 && String(ta.value || "").replace(/\\r\\n/g, "\\n") !== expectedRaw) return false;
+          ta.focus();
+          const slot = document.querySelector(${JSON.stringify(MUSE_DOM_SELECTORS.actionSlot)});
+          if (slot && slot.getAttribute("data-hatch-composer-action-slot") !== "open") return false;
+          const btn = document.querySelector(${JSON.stringify(MUSE_DOM_SELECTORS.sendBtn)});
+          if (btn && btn instanceof HTMLButtonElement && !btn.disabled) {
+            btn.click();
+            return true;
+          }
+          return false;
+        })()`);
+        if (!retried) {
+          signal.throwIfAborted();
+          const afterMiss = await readSendAcceptance();
+          if (opts?.isAlreadyAcked?.() || (await handleStatus(afterMiss, true))) return;
+        } else {
+          acc = await pollAccepted(1_000, 150);
+          if (opts?.isAlreadyAcked?.() || (await handleStatus(acc, true))) return;
+        }
+      }
+    }
+
+    // Retry #2: atomic re-check immediately before Enter dispatch (H1/H2/M4/N1)
+    signal.throwIfAborted();
+    const fresh2 = await readSendAcceptance();
+    signal.throwIfAborted();
+    if (opts?.isAlreadyAcked?.() || (await handleStatus(fresh2, dispatchStarted))) return;
+    if (
+      fresh2.status === "pending" &&
+      !fresh2.taMissing &&
+      !fresh2.msgCountIncreased &&
+      fresh2.draftMatches &&
+      fresh2.slotOpen &&
+      fresh2.sendEnabled
+    ) {
+      const curBaseline = baselineMsgCount;
+      const focusedForRetry = await client.evaluate<boolean>(`(() => {
+        if (location.origin !== "https://muse.ai" && location.origin !== "https://www.muse.ai") return false;
+        if (!(${preSubmitPathGuardJs})) return false;
+        if (Boolean(document.querySelector(${JSON.stringify(MUSE_DOM_SELECTORS.stopBtn)}))) return false;
+        if (document.querySelectorAll(${JSON.stringify(MUSE_DOM_SELECTORS.messageItem)}).length > ${curBaseline}) return false;
+        const slot = document.querySelector(${JSON.stringify(MUSE_DOM_SELECTORS.actionSlot)});
+        if (slot && slot.getAttribute("data-hatch-composer-action-slot") !== "open") return false;
+        const btn = document.querySelector(${JSON.stringify(MUSE_DOM_SELECTORS.sendBtn)});
+        if (!btn || !(btn instanceof HTMLButtonElement) || btn.disabled) return false;
+        const ta = document.querySelector(${JSON.stringify(MUSE_DOM_SELECTORS.textarea)});
+        if (!ta || !("value" in ta)) return false;
+        const expectedRaw = ${JSON.stringify(expectedPromptRaw)};
+        if (expectedRaw.length > 0 && String(ta.value || "").replace(/\\r\\n/g, "\\n") !== expectedRaw) return false;
+        ta.focus();
+        return document.activeElement === ta;
+      })()`);
+      signal.throwIfAborted();
+      if (opts?.isAlreadyAcked?.()) return;
+      if (focusedForRetry) {
+        markDispatch();
+        await client.send("Input.dispatchKeyEvent", {
+          type: "rawKeyDown",
+          key: "Enter",
+          code: "Enter",
+          windowsVirtualKeyCode: 13,
+        });
+        await client.send("Input.dispatchKeyEvent", {
+          type: "keyUp",
+          key: "Enter",
+          code: "Enter",
+          windowsVirtualKeyCode: 13,
+        });
+        acc = await pollAccepted(1_000, 150);
+        if (opts?.isAlreadyAcked?.() || (await handleStatus(acc, true))) return;
+      }
+    }
+
+    const finalAcc = await readSendAcceptance();
+    if (opts?.isAlreadyAcked?.() || (await handleStatus(finalAcc, dispatchStarted))) return;
+    if (finalAcc.status === "pending" && !finalAcc.taMissing && finalAcc.draftMatches) {
+      await this.clearUnsentDraft(client, {
+        expectedThreadId,
+        expectedPromptRaw,
+        expectedAttachmentNames,
+      });
+    }
+    throw new Error("Không gửi được tin nhắn lên Muse (composer vẫn giữ draft sau khi bấm Send).");
   }
 
   private async clickStopAndWait(client: CdpClient): Promise<void> {
@@ -1184,8 +1981,12 @@ export class ChromeCdpMuseTransport implements MuseTransport {
     const bridgeToken = crypto.randomBytes(12).toString("hex");
     let resolvedThreadId: string | null = req.threadId ?? null;
     let preExistingIds = new Set<string>();
-    const expectedPromptNorm = req.prompt.replace(/\s+/g, " ").trim().slice(0, 120);
+    const expectedPromptRaw = req.prompt.replace(/\r\n/g, "\n");
+    const expectedPromptFullNorm = req.prompt.replace(/\s+/g, " ").trim();
+    const expectedPromptNorm = expectedPromptFullNorm.slice(0, 120);
+    const expectedAttachmentNames = (req.attachments ?? []).map((a) => a.filename);
     let sentUserMsgId: string | null = null;
+    let lastKnownSentUserDomIndex: number | null = null;
     let sendInitiated = false;
     let sentAckKey = "";
     const reportedForeignIds = new Set<string>();
@@ -1198,6 +1999,10 @@ export class ChromeCdpMuseTransport implements MuseTransport {
     const mediaTasks: Promise<void>[] = [];
     let sawStop = false;
     let stopDisappearedAt = 0;
+    let sawBgTaskWorking = false;
+    let bgTaskFinishedAt = 0;
+    const terminalBgTaskIds = new Set<string>();
+    const postBgReplyBaseline = new Map<string, string>();
     let lastMutationAt = Date.now();
     let lastSig = "";
     let lastStatusKey = "";
@@ -1210,6 +2015,10 @@ export class ChromeCdpMuseTransport implements MuseTransport {
     let heartbeat: NodeJS.Timeout | null = null;
     let resolveDone: (() => void) | null = null;
     let rejectDone: ((err: Error) => void) | null = null;
+    const turnAbort = new AbortController();
+    const forwardAbort = () => turnAbort.abort(req.signal.reason);
+    if (req.signal.aborted) turnAbort.abort(req.signal.reason);
+    else req.signal.addEventListener("abort", forwardAbort, { once: true });
 
     const donePromise = new Promise<void>((resolve, reject) => {
       resolveDone = resolve;
@@ -1227,6 +2036,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       if (done) return;
       done = true;
       settleError = err;
+      turnAbort.abort(err);
       rejectDone?.(err);
     };
 
@@ -1275,35 +2085,38 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       }
 
       const detectedTid = snap.threadId ?? parseThreadIdFromPath(snap.path);
-      if (detectedTid && detectedTid !== resolvedThreadId) {
+      if (detectedTid && resolvedThreadId !== null && detectedTid !== resolvedThreadId) {
+        finishErr(new Error("Tab Chrome GUI đã chuyển sang thread khác trong khi đang gửi/chờ phản hồi."));
+        return;
+      }
+      if (detectedTid && !resolvedThreadId) {
         resolvedThreadId = detectedTid;
         cb.onThread?.(detectedTid, "chrome-cdp");
       }
 
       const userItems = Array.isArray(snap.userItems) ? snap.userItems : [];
       const assistantItems = Array.isArray(snap.assistantItems) ? snap.assistantItems : [];
+      // Absorb late-hydrated history while still before first send dispatch (H5)
+      if (!sendInitiated) {
+        for (const u of userItems) preExistingIds.add(u.id);
+        for (const a of assistantItems) preExistingIds.add(a.id);
+        return;
+      }
+
       const newUsers = userItems.filter((u) => !preExistingIds.has(u.id));
       if (newUsers.length > 0) {
         if (!sentUserMsgId) {
-          sentUserMsgId = newUsers[0]!.id;
+          const matched = newUsers.find((u) => matchesExpectedPrompt(u.textPreview, expectedPromptNorm));
+          if (matched) {
+            sentUserMsgId = matched.id;
+          } else if (newUsers.length === 1 && newUsers[0]!.busy && (newUsers[0]!.textPreview ?? "").trim() === "") {
+            // Single optimistic busy bubble while text is not yet hydrated
+            sentUserMsgId = newUsers[0]!.id;
+          }
         } else if (newUsers.length === 1 && newUsers[0]!.id !== sentUserMsgId) {
           // Muse SPA replaces the temporary optimistic data-message-id in-place with the server UUID.
           const candidate = newUsers[0]!;
-          const preview = candidate.textPreview;
-          let matchesPrompt = false;
-          if (expectedPromptNorm.length === 0 || typeof preview !== "string") {
-            matchesPrompt = true;
-          } else {
-            const norm = preview.replace(/\s+/g, " ").trim().slice(0, 120);
-            if (norm === expectedPromptNorm) {
-              matchesPrompt = true;
-            } else if (expectedPromptNorm.length >= 40 && norm.length >= 40) {
-              const pfxExpected = expectedPromptNorm.slice(0, 40);
-              const pfxNorm = norm.slice(0, 40);
-              matchesPrompt = norm.startsWith(pfxExpected) || expectedPromptNorm.startsWith(pfxNorm);
-            }
-          }
-          if (matchesPrompt) {
+          if (matchesExpectedPrompt(candidate.textPreview, expectedPromptNorm)) {
             sentUserMsgId = candidate.id;
           }
         }
@@ -1330,7 +2143,28 @@ export class ChromeCdpMuseTransport implements MuseTransport {
         }
       }
 
-      const newAssistants = assistantItems.filter((a) => !preExistingIds.has(a.id));
+      if (snap.hasStop) {
+        sawStop = true;
+        stopDisappearedAt = 0;
+      } else if (sawStop && stopDisappearedAt === 0) {
+        stopDisappearedAt = now;
+      }
+
+      // Strict pre-ACK gate (H5): do not emit deltas, fetch media, track bg tasks, or settle before user message ACK
+      if (sentUserMsgId === null) {
+        return;
+      }
+
+      const sentUserItem = userItems.find((u) => u.id === sentUserMsgId);
+      if (sentUserItem && typeof sentUserItem.domIndex === "number") {
+        lastKnownSentUserDomIndex = sentUserItem.domIndex;
+      }
+      const sentUserDomIndex = lastKnownSentUserDomIndex;
+      const newAssistants = assistantItems.filter(
+        (a) =>
+          !preExistingIds.has(a.id) &&
+          (sentUserDomIndex === null || typeof a.domIndex !== "number" || a.domIndex > sentUserDomIndex),
+      );
       const combined = newAssistants
         .map((a) => a.markdown.trim())
         .filter(Boolean)
@@ -1349,12 +2183,41 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       }
       if (mediaQueue.length > 0) pumpMediaQueue();
 
-      if (snap.hasStop) {
-        sawStop = true;
-        stopDisappearedAt = 0;
-      } else if (sawStop && stopDisappearedAt === 0) {
-        stopDisappearedAt = now;
+      const anyBgTaskBusy = newAssistants.some(
+        (a) => a.isBgTask && (a.bgTaskState === "working" || a.busy),
+      );
+      if (anyBgTaskBusy) {
+        sawBgTaskWorking = true;
+        bgTaskFinishedAt = 0;
+      } else {
+        const finishedTasks = newAssistants.filter(
+          (a) =>
+            a.isBgTask &&
+            !a.busy &&
+            (a.bgTaskState === "terminal" || (a.bgTaskState === undefined && sawBgTaskWorking)),
+        );
+        const newlyTerminal = finishedTasks.some((a) => !terminalBgTaskIds.has(a.id));
+        if (newlyTerminal || (sawBgTaskWorking && bgTaskFinishedAt === 0)) {
+          for (const t of finishedTasks) terminalBgTaskIds.add(t.id);
+          bgTaskFinishedAt = now;
+          postBgReplyBaseline.clear();
+          for (const a of newAssistants) {
+            if (!a.isBgTask) {
+              postBgReplyBaseline.set(a.id, `${a.markdown.length}:${a.imageSrcs.length}`);
+            }
+          }
+        }
       }
+      const lastBgIdx = newAssistants.reduce((acc, a, i) => (a.isBgTask ? i : acc), -1);
+      const hasPostBgReply =
+        bgTaskFinishedAt > 0 &&
+        lastBgIdx >= 0 &&
+        newAssistants.slice(lastBgIdx + 1).some((a) => {
+          if (a.isBgTask) return false;
+          if (a.markdown.trim().length === 0 && a.imageSrcs.length === 0) return false;
+          const prevSig = postBgReplyBaseline.get(a.id);
+          return prevSig === undefined || prevSig !== `${a.markdown.length}:${a.imageSrcs.length}`;
+        });
 
       const anyBusy = newUsers.some((u) => u.busy) || newAssistants.some((a) => a.busy);
       const anyStreaming = newAssistants.some((a) => a.streaming);
@@ -1363,7 +2226,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
         p: snap.path,
         hs: snap.hasStop,
         u: newUsers.map((u) => [u.id, u.busy]),
-        a: newAssistants.map((a) => [a.id, a.busy, a.streaming, a.imageSrcs.length]),
+        a: newAssistants.map((a) => [a.id, a.busy, a.streaming, a.bgTaskState ?? null, a.imageSrcs.length]),
         ch: sha256Short(combined),
       });
       if (sig !== lastSig) {
@@ -1372,8 +2235,17 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       }
 
       const mcpActivity = cb.getMcpActivity?.() ?? { inFlight: 0, lastFinishedAt: 0 };
+      if (anyBgTaskBusy && mcpActivity.inFlight === 0 && now - lastMutationAt >= this.bgTaskMaxWaitMs) {
+        finishErr(new Error("Tác vụ nền của Muse (browser-task) chạy quá lâu không phản hồi."));
+        return;
+      }
+
       const statusText =
-        mcpActivity.inFlight > 0 ? "Đang gọi công cụ K Studio..." : snap.connStatus || "";
+        mcpActivity.inFlight > 0
+          ? "Đang gọi công cụ K Studio..."
+          : anyBgTaskBusy
+            ? "Muse đang chạy tác vụ nền..."
+            : snap.connStatus || "";
       if (statusText && statusText !== lastStatusKey) {
         lastStatusKey = statusText;
         cb.onStatus?.(statusText);
@@ -1383,15 +2255,29 @@ export class ChromeCdpMuseTransport implements MuseTransport {
         mcpActivity.inFlight === 0 &&
         (mcpActivity.lastFinishedAt === 0 || now - mcpActivity.lastFinishedAt >= this.mcpPostToolCooldownMs);
 
+      const bgTaskSettled =
+        !anyBgTaskBusy &&
+        (bgTaskFinishedAt === 0 ||
+          hasPostBgReply ||
+          now - bgTaskFinishedAt >= this.bgTaskPostCooldownMs);
+
+      const sawTerminalBgTaskAfterCooldown =
+        terminalBgTaskIds.size > 0 &&
+        !anyBgTaskBusy &&
+        bgTaskFinishedAt > 0 &&
+        now - bgTaskFinishedAt >= this.bgTaskPostCooldownMs;
+
       const readyToSettle =
         allowSettle &&
         resolvedThreadId !== null &&
         (hasCurrentAssistant ||
+          sawTerminalBgTaskAfterCooldown ||
           (sawStop && sentUserMsgId !== null && stopDisappearedAt > 0 && now - stopDisappearedAt >= this.promotionGraceMs)) &&
         !snap.hasStop &&
         !anyBusy &&
         !anyStreaming &&
         mcpSettled &&
+        bgTaskSettled &&
         now - lastMutationAt >= this.settleQuietMs;
 
       const deltaRes = computeStableDelta(emittedText, combined, readyToSettle);
@@ -1449,8 +2335,21 @@ export class ChromeCdpMuseTransport implements MuseTransport {
           return;
         }
         try {
-          const tid = parseThreadIdFromPath(new URL(url).pathname);
-          if (tid && tid !== resolvedThreadId) {
+          const pathname = new URL(url).pathname;
+          if (pathname === "/" && (resolvedThreadId || sentUserMsgId || sendInitiated)) {
+            finishErr(
+              sendInitiated || sentUserMsgId
+                ? new Error("Muse thread bị chuyển về Main Chat sau khi đã gửi tin nhắn; dừng để tránh gửi trùng.")
+                : new MuseThreadNotFoundError("Muse thread bị chuyển về Main Chat trước khi gửi."),
+            );
+            return;
+          }
+          const tid = parseThreadIdFromPath(pathname);
+          if (tid && resolvedThreadId !== null && tid !== resolvedThreadId) {
+            finishErr(new Error("Tab Chrome GUI đã chuyển sang thread khác trong khi đang gửi/chờ phản hồi."));
+            return;
+          }
+          if (tid && !resolvedThreadId) {
             resolvedThreadId = tid;
             cb.onThread?.(tid, "chrome-cdp");
           }
@@ -1460,12 +2359,19 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       req.signal.addEventListener("abort", onAbort, { once: true });
 
       if (req.attachments && req.attachments.length > 0) {
-        await this.uploadAttachments(client, req.attachments, req.signal);
+        await this.uploadAttachments(client, req.attachments, turnAbort.signal, req.threadId ?? null);
       }
 
-      await this.fillAndSend(client, req.prompt, req.signal, () => {
-        sendInitiated = true;
-        cb.onSendStarted?.({ threadId: resolvedThreadId, vmId: "chrome-cdp" });
+      await this.fillAndSend(client, req.prompt, turnAbort.signal, {
+        expectedThreadId: req.threadId ?? null,
+        expectedPromptRaw,
+        expectedAttachmentNames,
+        getResolvedThreadId: () => resolvedThreadId,
+        isAlreadyAcked: () => Boolean(sentUserMsgId || sawStop || done),
+        onBeforeClickSend: () => {
+          sendInitiated = true;
+          cb.onSendStarted?.({ threadId: resolvedThreadId, vmId: "chrome-cdp" });
+        },
       });
 
       heartbeat = setInterval(() => {
@@ -1500,12 +2406,17 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       unsubBinding?.();
       unsubNav?.();
       req.signal.removeEventListener("abort", onAbort);
+      req.signal.removeEventListener("abort", forwardAbort);
       const pendingStop = stopPromise as Promise<void> | null;
       if (pendingStop) {
         await pendingStop.catch(() => {});
       }
       if (!sendInitiated && req.signal.aborted) {
-        await this.clearUnsentDraft(client);
+        await this.clearUnsentDraft(client, {
+          expectedThreadId: req.threadId ?? null,
+          expectedPromptRaw,
+          expectedAttachmentNames,
+        });
       }
       await Promise.allSettled(mediaTasks);
       await client

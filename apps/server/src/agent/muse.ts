@@ -2580,6 +2580,106 @@ function sha256Hex(raw: string): string {
   return createHash("sha256").update(raw, "utf8").digest("hex");
 }
 
+function stripLeaseTokenHintsForCleanMode(text: string): string {
+  const stripNonFenceChunk = (chunk: string): string => {
+    const saved: string[] = [];
+    let marker = "\uE000";
+    while (chunk.includes(marker)) marker += "\uE001";
+
+    // Scan CommonMark inline code spans across lines, leaving only literal `leaseToken` visible.
+    let protectedChunk = "";
+    let i = 0;
+    while (i < chunk.length) {
+      if (chunk[i] !== "`") {
+        protectedChunk += chunk[i];
+        i += 1;
+        continue;
+      }
+      let openEnd = i;
+      while (openEnd < chunk.length && chunk[openEnd] === "`") openEnd += 1;
+      const tickLen = openEnd - i;
+      const ticks = "`".repeat(tickLen);
+      let searchFrom = openEnd;
+      let closeIdx = -1;
+      while (searchFrom < chunk.length) {
+        const idx = chunk.indexOf(ticks, searchFrom);
+        if (idx === -1) break;
+        const after = idx + tickLen;
+        if (chunk[after] !== "`" && (idx === openEnd || chunk[idx - 1] !== "`")) {
+          closeIdx = idx;
+          break;
+        }
+        searchFrom = idx + 1;
+        while (searchFrom < chunk.length && chunk[searchFrom] === "`") searchFrom += 1;
+      }
+      if (closeIdx === -1) {
+        protectedChunk += ticks;
+        i = openEnd;
+        continue;
+      }
+      const span = chunk.slice(i, closeIdx + tickLen);
+      const body = chunk.slice(openEnd, closeIdx);
+      if (tickLen === 1 && /^leaseToken$/i.test(body)) {
+        protectedChunk += span;
+      } else {
+        const savedIdx = saved.push(span) - 1;
+        protectedChunk += `${marker}${savedIdx}${marker}`;
+      }
+      i = closeIdx + tickLen;
+    }
+
+    const cleaned = protectedChunk
+      .replace(
+        /,[ \t]*with[ \t]+(?:`leaseToken`|leaseToken\b)(?=[ \t]*(?:\)|,|;|:|$|\.(?:[ \t\r\n]|$)))/gi,
+        "",
+      )
+      .replace(/[ \t]*\([ \t]*with[ \t]+(?:`leaseToken`|leaseToken\b)[ \t]*\.?[ \t]*\)/gi, "")
+      .replace(/[ \t]*\([ \t]*luôn kèm[ \t]+(?:`leaseToken`|leaseToken\b)[ \t]*\.?[ \t]*\)/gi, "");
+    return cleaned.replace(
+      new RegExp(`${marker}(\\d+)${marker}`, "g"),
+      (_m, idxStr: string) => saved[Number(idxStr)] ?? "",
+    );
+  };
+
+  const parts = text.split(/(\r?\n)/);
+  const out: string[] = [];
+  let buf = "";
+  let fenceChar: string | null = null;
+  let fenceLen = 0;
+
+  const flushNonFence = () => {
+    if (buf) {
+      out.push(stripNonFenceChunk(buf));
+      buf = "";
+    }
+  };
+
+  for (let i = 0; i < parts.length; i += 2) {
+    const line = parts[i]!;
+    const nl = parts[i + 1] ?? "";
+    if (fenceChar === null) {
+      const open = line.match(/^[ \t]*(`{3,}|~{3,})/);
+      if (open) {
+        flushNonFence();
+        fenceChar = open[1]![0]!;
+        fenceLen = open[1]!.length;
+        out.push(line + nl);
+        continue;
+      }
+      buf += line + nl;
+    } else {
+      out.push(line + nl);
+      const closeRe = new RegExp(`^[ \\t]*${fenceChar}{${fenceLen},}[ \\t]*$`);
+      if (closeRe.test(line)) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+    }
+  }
+  flushNonFence();
+  return out.join("");
+}
+
 export const MAX_MUSE_SYSTEM_PROMPT_CHARS = 8_000;
 
 export function formatMuseSystemPromptPayload(
@@ -7291,16 +7391,18 @@ export class MuseService {
         if (wants("system_prompt") && bundle.systemPrompt) {
           projected.systemPrompt = bundle.systemPrompt;
         }
+        const cleanHint = (s: string | undefined) =>
+          s && lease.cleanMessageMode ? stripLeaseTokenHintsForCleanMode(s) : s;
         if ((wants("rules") || wants("skills")) && (bundle.workspaceSkills || bundle.activatedSkills)) {
-          projected.workspaceSkills = bundle.workspaceSkills || undefined;
-          projected.activatedSkills = bundle.activatedSkills || undefined;
+          projected.workspaceSkills = cleanHint(bundle.workspaceSkills || undefined);
+          projected.activatedSkills = cleanHint(bundle.activatedSkills || undefined);
         }
         if (wants("mcp") && (bundle.mcpContext || bundle.activatedMcp)) {
-          projected.mcpContext = bundle.mcpContext || undefined;
-          projected.activatedMcp = bundle.activatedMcp || undefined;
+          projected.mcpContext = cleanHint(bundle.mcpContext || undefined);
+          projected.activatedMcp = cleanHint(bundle.activatedMcp || undefined);
         }
         if (wants("todos") && bundle.todos) {
-          projected.todos = bundle.todos;
+          projected.todos = cleanHint(bundle.todos);
         }
         if (wants("handover") && bundle.handover) {
           projected.handover = bundle.handover;
