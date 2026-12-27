@@ -20,6 +20,7 @@ import {
   ListChecks,
   Loader2,
   Lock,
+  MoreHorizontal,
   Pencil,
   Plug,
   Plus,
@@ -1608,6 +1609,8 @@ export function McpSettingsTab({
   const [editingAliasName, setEditingAliasName] = useState<string | null>(null);
   const [aliasDraft, setAliasDraft] = useState("");
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
+  const [openMenuKey, setOpenMenuKey] = useState<string | null>(null);
+  const menuButtonRefs = useRef<Record<string, HTMLButtonElement>>({});
 
   // Raw JSON editor state
   const [rawDraft, setRawDraft] = useState(rawJson);
@@ -1936,6 +1939,7 @@ export function McpSettingsTab({
     const busy = busyName === srv.name;
     const testing = testingName === srv.name;
     const toolsOpen = Boolean(expandedTools[srv.name]);
+    const menuKey = `${srv.source}:${srv.name}`;
     const endpointSummary =
       srv.transport === "stdio"
         ? [srv.command, ...(srv.args ?? [])].filter(Boolean).join(" ")
@@ -1949,193 +1953,46 @@ export function McpSettingsTab({
             ? "bg-amber-950/25 border-amber-400/30"
             : srv.enabled
               ? "bg-agy-surface/75 border-white/[0.08]"
-              : "bg-agy-surface/35 border-white/[0.05] opacity-70"
+              : "bg-agy-surface/35 border-white/[0.05]"
         }`}
       >
-        <div className="flex flex-wrap items-start justify-between gap-2.5">
-          <div className="min-w-0 flex-1 space-y-1">
-            <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-2">
+          <div className="min-w-0 flex-1 basis-56 space-y-1">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 min-w-0">
               {srv.transport === "stdio" ? (
                 <Terminal aria-hidden="true" className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
               ) : (
                 <Plug aria-hidden="true" className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
               )}
-              <span className="text-xs font-semibold text-zinc-100">{srv.name}</span>
-              {!isBuiltin && (
-                <code className="text-[11px] font-mono px-1.5 py-px rounded bg-white/[0.05] border border-amber-200/[0.14] text-amber-100/85">
-                  /mcp:{srv.name}
-                </code>
-              )}
-              <span className="text-[11px] font-medium text-zinc-400">
-                {srv.transport}
-              </span>
-              <span
-                className={`inline-flex items-center gap-1 text-[10px] font-mono font-medium px-1.5 py-px rounded-full ${
-                  srv.runOn === "node"
-                    ? "bg-amber-400 text-zinc-950"
-                    : "bg-coastal-500 text-white"
-                }`}
-                title={
-                  srv.runOn === "node"
-                    ? "Chạy trực tiếp trên máy Node qua ssh-fleet"
-                    : "Chạy trên VPS Hub"
-                }
-              >
-                <span className="w-1.5 h-1.5 rounded-full bg-current opacity-80" />
-                {srv.runOn === "node" ? "Node" : "Hub"}
-              </span>
-              <span
-                className={`text-[10px] font-mono font-medium px-1.5 py-px rounded-full ${
-                  isBuiltin || srv.source === "project-hub"
-                    ? "bg-amber-400 text-zinc-950"
-                    : srv.source === "global"
-                      ? "bg-zinc-700 text-zinc-100"
-                      : "bg-coastal-500 text-white"
-                }`}
-              >
-                {formatSourceLabel(srv.source, srv.sourceFile)}
-              </span>
+              <span className="text-[13px] font-semibold text-zinc-100 truncate">{srv.name}</span>
               {srv.alias && (
-                <span className="px-1.5 py-px rounded-full bg-zinc-800 text-amber-200 text-[10px] font-mono font-medium">
-                  /{srv.alias}
-                </span>
+                <span className="text-[11px] font-mono text-amber-200/85">/{srv.alias}</span>
               )}
-              {srv.overridesScope && (
-                <span className="px-1.5 py-px rounded-full bg-amber-400 text-zinc-950 text-[10px] font-mono font-medium">
-                  Overrides {formatScopeName(srv.overridesScope)}
-                </span>
-              )}
-              {srv.hasPrefOverride && (
-                <span className="px-1.5 py-px rounded-full bg-coastal-500 text-white text-[10px] font-mono font-medium">
-                  Pref overridden
-                </span>
+              {srv.needsApproval && (
+                <span className="text-[11px] font-medium text-amber-300">Cần duyệt</span>
               )}
             </div>
+            <div className="text-[11px] text-zinc-500">
+              {srv.transport} · Chạy trên {srv.runOn === "node" ? "Node" : "Hub"} · Nguồn{" "}
+              {formatSourceLabel(srv.source, srv.sourceFile)}
+              {srv.overridesScope && (
+                <span className="text-amber-200/80">
+                  {" "}· Ghi đè {formatScopeName(srv.overridesScope)}
+                </span>
+              )}
+              {srv.hasPrefOverride && <span> · Đã tùy chỉnh</span>}
+            </div>
             {srv.description ? (
-              <p className="text-[11px] text-zinc-400 leading-relaxed">{srv.description}</p>
+              <p className="text-[11px] text-zinc-400 leading-relaxed line-clamp-2">{srv.description}</p>
             ) : (
-              <div className="text-[11px] font-mono text-zinc-500 truncate" title={endpointSummary}>
-                {endpointSummary}
-              </div>
+              endpointSummary && (
+                <div className="text-[11px] font-mono text-zinc-500 truncate" title={endpointSummary}>
+                  {endpointSummary}
+                </div>
+              )
             )}
           </div>
 
-          {isBuiltin ? (
-            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-              <div className="inline-flex items-center p-0.5 rounded-lg bg-agy-sidebar border border-white/[0.07] text-[10.5px]">
-                <button
-                  aria-pressed={srv.loadMode === "on-demand"}
-                  type="button"
-                  disabled={busy || !srv.enabled}
-                  onClick={() => void handleQuickPatch(srv, { loadMode: "on-demand" })}
-                  title="Chỉ gắn khi gọi /<alias> hoặc /mcp:<name>"
-                  className={`px-2 py-0.5 rounded-md active:scale-[0.97] transition-[color,background-color,border-color,transform] disabled:opacity-40 ${
-                    srv.loadMode === "on-demand"
-                      ? "bg-agy-elevated text-amber-200 font-medium"
-                      : "text-zinc-500 hover:text-zinc-300"
-                  }`}
-                >
-                  On-demand
-                </button>
-                <button
-                  aria-pressed={srv.loadMode === "always"}
-                  type="button"
-                  disabled={busy || !srv.enabled}
-                  onClick={() => void handleQuickPatch(srv, { loadMode: "always" })}
-                  title="Nạp sẵn vào mọi turn"
-                  className={`px-2 py-0.5 rounded-md active:scale-[0.97] transition-[color,background-color,border-color,transform] disabled:opacity-40 ${
-                    srv.loadMode === "always"
-                      ? "bg-agy-elevated text-zinc-100 font-medium"
-                      : "text-zinc-500 hover:text-zinc-300"
-                  }`}
-                >
-                  Always
-                </button>
-              </div>
-
-              {editingAliasName === srv.name ? (
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    void handleQuickPatch(srv, { alias: aliasDraft.trim() });
-                  }}
-                  className="inline-flex items-center gap-1"
-                >
-                  <input
-                    spellCheck={false}
-                    autoComplete="off"
-                    aria-label={`Slash alias của ${srv.name}`}
-                    value={aliasDraft}
-                    onChange={(e) => setAliasDraft(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Escape") {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        setEditingAliasName(null);
-                      }
-                    }}
-                    placeholder="alias (trống = ẩn)"
-                    className="w-28 bg-agy-surface border border-white/[0.12] rounded-lg px-2 py-0.5 text-[11px] font-mono text-zinc-100 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50"
-                  />
-                  <button
-                    aria-label={`Lưu alias của ${srv.name}`}
-                    type="submit"
-                    disabled={busy}
-                    title="Lưu alias"
-                    className="p-1 rounded-lg text-amber-200 hover:bg-white/[0.08] active:scale-[0.97] transition-[color,background-color,border-color,transform] disabled:opacity-40"
-                  >
-                    <Save aria-hidden="true" className="w-3.5 h-3.5" />
-                  </button>
-                </form>
-              ) : (
-                <button
-                  aria-label={`Sửa alias của ${srv.name}`}
-                  type="button"
-                  disabled={busy}
-                  onClick={() => {
-                    setEditingAliasName(srv.name);
-                    setAliasDraft(srv.alias ?? "");
-                  }}
-                  title="Sửa slash alias (để trống để ẩn khỏi menu /)"
-                  className="px-2 py-1 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-[11px] font-mono text-zinc-200 flex items-center gap-1 active:scale-[0.97] transition-[color,background-color,border-color,transform] disabled:opacity-40"
-                >
-                  <Pencil aria-hidden="true" className="w-3 h-3 text-zinc-400" />
-                  <span>{srv.alias ? `/${srv.alias}` : "Alias"}</span>
-                </button>
-              )}
-
-              {srv.hasPrefOverride && (
-                <button
-                  aria-label={`Khôi phục cấu hình built-in của ${srv.name}`}
-                  type="button"
-                  disabled={busy}
-                  onClick={() => void handleResetPref(srv)}
-                  title="Khôi phục cấu hình built-in mặc định"
-                  className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] active:scale-[0.97] transition-[color,background-color,border-color,transform] disabled:opacity-40"
-                >
-                  <RotateCcw aria-hidden="true" className="w-3.5 h-3.5" />
-                </button>
-              )}
-
-              <button
-                aria-label={`MCP server ${srv.name}`}
-                type="button"
-                role="switch"
-                aria-checked={srv.enabled}
-                disabled={busy}
-                onClick={() => void handleQuickPatch(srv, { enabled: !srv.enabled })}
-                className={`relative w-8 h-4.5 rounded-full active:scale-[0.97] transition-[color,background-color,border-color,transform] ml-0.5 disabled:opacity-40 ${
-                  srv.enabled ? "bg-amber-400/85" : "bg-white/[0.12]"
-                }`}
-              >
-                <span
-                  className={`block w-3.5 h-3.5 rounded-full bg-zinc-950 transition-transform duration-200 ease-[cubic-bezier(0.32,0.72,0,1)] ${
-                    srv.enabled ? "translate-x-4" : "translate-x-0.5"
-                  }`}
-                />
-              </button>
-            </div>
-          ) : (
           <div className="flex flex-wrap items-center gap-1.5 shrink-0">
             <div className="inline-flex items-center p-0.5 rounded-lg bg-agy-sidebar border border-white/[0.07] text-[10.5px]">
               <button
@@ -2143,8 +2000,8 @@ export function McpSettingsTab({
                 type="button"
                 disabled={busy || !srv.enabled || srv.needsApproval}
                 onClick={() => void handleQuickPatch(srv, { loadMode: "on-demand" })}
-                title="Chỉ gắn khi gọi /mcp:..."
-                className={`px-2 py-0.5 rounded-md active:scale-[0.97] transition-[color,background-color,border-color,transform] disabled:opacity-40 ${
+                title={isBuiltin ? "Chỉ gắn khi gọi /<alias> hoặc /mcp:<name>" : "Chỉ gắn khi gọi /mcp:..."}
+                className={`px-2 py-1 sm:py-0.5 rounded-md active:scale-[0.97] transition-[color,background-color,border-color,transform] disabled:opacity-40 ${
                   srv.loadMode === "on-demand"
                     ? "bg-agy-elevated text-amber-200 font-medium"
                     : "text-zinc-500 hover:text-zinc-300"
@@ -2158,7 +2015,7 @@ export function McpSettingsTab({
                 disabled={busy || !srv.enabled || srv.needsApproval}
                 onClick={() => void handleQuickPatch(srv, { loadMode: "always" })}
                 title="Nạp sẵn vào mọi turn"
-                className={`px-2 py-0.5 rounded-md active:scale-[0.97] transition-[color,background-color,border-color,transform] disabled:opacity-40 ${
+                className={`px-2 py-1 sm:py-0.5 rounded-md active:scale-[0.97] transition-[color,background-color,border-color,transform] disabled:opacity-40 ${
                   srv.loadMode === "always"
                     ? "bg-agy-elevated text-zinc-100 font-medium"
                     : "text-zinc-500 hover:text-zinc-300"
@@ -2167,74 +2024,22 @@ export function McpSettingsTab({
                 Always
               </button>
             </div>
-
-            <button
-              type="button"
-              disabled={testing || busy || srv.needsApproval}
-              onClick={() => void handleTest(srv.name)}
-              title="Kiểm tra kết nối và lấy danh sách tools"
-              className="px-2 py-1 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-[11px] text-zinc-200 flex items-center gap-1 active:scale-[0.97] transition-[color,background-color,border-color,transform] disabled:opacity-40"
-            >
-              {testing ? (
-                <Loader2 aria-hidden="true" className="w-3 h-3 animate-spin text-amber-300" />
-              ) : (
-                <Zap aria-hidden="true" className="w-3 h-3 text-amber-300/90" />
-              )}
-              <span>Test</span>
-            </button>
-
-            {srv.editable ? (
-              <>
-                <button
-                  aria-label={`Chỉnh sửa MCP server ${srv.name}`}
-                  type="button"
-                  disabled={busy}
-                  onClick={() => openEditOrOverride(srv, false)}
-                  title="Edit MCP server"
-                  className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] active:scale-[0.97] transition-[color,background-color,border-color,transform]"
-                >
-                  <Pencil aria-hidden="true" className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  aria-label={`Xóa MCP server ${srv.name}`}
-                  type="button"
-                  disabled={busy}
-                  onClick={(e) => {
-                    deleteTrigger.current = e.currentTarget;
-                    setDeleteName(srv.name);
-                  }}
-                  title="Delete MCP server"
-                  className="p-1.5 rounded-lg text-zinc-400 hover:text-rose-300 hover:bg-rose-500/15 active:scale-[0.97] transition-[color,background-color,border-color,transform]"
-                >
-                  <Trash2 aria-hidden="true" className="w-3.5 h-3.5" />
-                </button>
-              </>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => openEditOrOverride(srv, true)}
-                  title={`Tạo override đầy đủ ở cấp ${formatScopeName(scope)}`}
-                  className="px-2 py-1 rounded-lg bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.08] text-[11px] text-zinc-300 hover:text-zinc-100 active:scale-[0.97] transition-[color,background-color,border-color,transform]"
-                >
-                  Override
-                </button>
-                {srv.hasPrefOverride && (
-                  <button
-                    aria-label={`Khôi phục cấu hình kế thừa của ${srv.name}`}
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void handleResetPref(srv)}
-                    title="Khôi phục trạng thái kế thừa mặc định"
-                    className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] active:scale-[0.97] transition-[color,background-color,border-color,transform]"
-                  >
-                    <RotateCcw aria-hidden="true" className="w-3.5 h-3.5" />
-                  </button>
+            {!isBuiltin && (
+              <button
+                type="button"
+                disabled={testing || busy || srv.needsApproval}
+                onClick={() => void handleTest(srv.name)}
+                title="Kiểm tra kết nối và lấy danh sách tools"
+                className="min-h-8 sm:min-h-0 px-2 py-1 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-[11px] text-zinc-200 flex items-center gap-1 active:scale-[0.97] transition-[color,background-color,border-color,transform] disabled:opacity-40"
+              >
+                {testing ? (
+                  <Loader2 aria-hidden="true" className="w-3 h-3 animate-spin text-amber-300" />
+                ) : (
+                  <Zap aria-hidden="true" className="w-3 h-3 text-amber-300/90" />
                 )}
-              </>
+                <span>Test</span>
+              </button>
             )}
-
             <button
               aria-label={`MCP server ${srv.name}`}
               type="button"
@@ -2252,9 +2057,144 @@ export function McpSettingsTab({
                 }`}
               />
             </button>
+            <div
+              className="relative"
+              onBlur={(e) => {
+                if (!e.currentTarget.contains(e.relatedTarget as Node)) setOpenMenuKey(null);
+              }}
+            >
+              <button
+                ref={(el) => {
+                  if (el) menuButtonRefs.current[menuKey] = el;
+                }}
+                aria-label={`Thao tác với MCP server ${srv.name}`}
+                aria-haspopup="menu"
+                aria-expanded={openMenuKey === menuKey}
+                type="button"
+                disabled={busy}
+                onClick={() => setOpenMenuKey(openMenuKey === menuKey ? null : menuKey)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") setOpenMenuKey(null);
+                }}
+                className="p-2 sm:p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] active:scale-[0.97] transition-[color,background-color,border-color,transform] disabled:opacity-40"
+              >
+                <MoreHorizontal aria-hidden="true" className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+              </button>
+              {openMenuKey === menuKey && (
+                <div
+                  role="menu"
+                  aria-label={`Thao tác với ${srv.name}`}
+                  className="absolute right-0 top-full z-30 mt-1 w-52 overflow-hidden rounded-xl border border-white/[0.09] bg-agy-elevated py-1 shadow-[0_16px_40px_rgba(0,0,0,0.5)]"
+                >
+                  {isBuiltin && (
+                    <button
+                      role="menuitem"
+                      type="button"
+                      className="w-full px-3 py-2 sm:py-1.5 text-left text-[11px] text-zinc-200 hover:bg-white/[0.06] disabled:opacity-40"
+                      onClick={() => {
+                        setOpenMenuKey(null);
+                        setEditingAliasName(srv.name);
+                        setAliasDraft(srv.alias ?? "");
+                      }}
+                    >
+                      Sửa alias
+                    </button>
+                  )}
+                  {!isBuiltin && srv.editable && (
+                    <>
+                      <button
+                        role="menuitem"
+                        type="button"
+                        className="w-full px-3 py-2 sm:py-1.5 text-left text-[11px] text-zinc-200 hover:bg-white/[0.06] disabled:opacity-40"
+                        onClick={() => {
+                          setOpenMenuKey(null);
+                          openEditOrOverride(srv, false);
+                        }}
+                      >
+                        Chỉnh sửa
+                      </button>
+                      <button
+                        role="menuitem"
+                        type="button"
+                        className="w-full px-3 py-2 sm:py-1.5 text-left text-[11px] text-rose-300 hover:bg-rose-500/10 disabled:opacity-40"
+                        onClick={() => {
+                          deleteTrigger.current = menuButtonRefs.current[menuKey] ?? null;
+                          setOpenMenuKey(null);
+                          setDeleteName(srv.name);
+                        }}
+                      >
+                        Xóa
+                      </button>
+                    </>
+                  )}
+                  {!isBuiltin && !srv.editable && (
+                    <button
+                      role="menuitem"
+                      type="button"
+                      className="w-full px-3 py-2 sm:py-1.5 text-left text-[11px] text-zinc-200 hover:bg-white/[0.06] disabled:opacity-40"
+                      onClick={() => {
+                        setOpenMenuKey(null);
+                        openEditOrOverride(srv, true);
+                      }}
+                    >
+                      Tạo override ở cấp {formatScopeName(scope)}
+                    </button>
+                  )}
+                  {srv.hasPrefOverride && (
+                    <button
+                      role="menuitem"
+                      type="button"
+                      className="w-full px-3 py-2 sm:py-1.5 text-left text-[11px] text-zinc-200 hover:bg-white/[0.06] disabled:opacity-40"
+                      onClick={() => {
+                        setOpenMenuKey(null);
+                        void handleResetPref(srv);
+                      }}
+                    >
+                      Khôi phục cấu hình mặc định
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
-          )}
         </div>
+
+        {isBuiltin && editingAliasName === srv.name && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleQuickPatch(srv, { alias: aliasDraft.trim() });
+            }}
+            className="flex items-center gap-1.5"
+          >
+            <span className="text-[11px] text-zinc-400">Alias</span>
+            <input
+              spellCheck={false}
+              autoComplete="off"
+              aria-label={`Slash alias của ${srv.name}`}
+              value={aliasDraft}
+              onChange={(e) => setAliasDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setEditingAliasName(null);
+                }
+              }}
+              placeholder="alias (trống = ẩn)"
+              className="w-36 bg-agy-surface border border-white/[0.12] rounded-lg px-2 py-1 text-[11px] font-mono text-zinc-100 focus:outline-none focus:ring-2 focus:ring-agy-accent/40"
+            />
+            <button
+              aria-label={`Lưu alias của ${srv.name}`}
+              type="submit"
+              disabled={busy}
+              title="Lưu alias"
+              className="p-1.5 rounded-lg text-amber-200 hover:bg-white/[0.08] active:scale-[0.97] transition-[color,background-color,border-color,transform] disabled:opacity-40"
+            >
+              <Save aria-hidden="true" className="w-3.5 h-3.5" />
+            </button>
+          </form>
+        )}
 
         {srv.editable && deleteName === srv.name && (
           <InlineConfirm
@@ -2360,35 +2300,35 @@ export function McpSettingsTab({
         {/* Discovered Tools / Test Status Row */}
         {(srv.cachedTools.length > 0 || srv.lastTestError) && (
           <div className="pt-1.5 border-t border-white/[0.06] space-y-1.5">
-            <div className="flex items-center justify-between gap-2 text-[11px]">
-              {srv.lastTestError ? (
-                <span className="flex items-center gap-1.5 text-rose-300 truncate">
-                  <XCircle aria-hidden="true" className="w-3.5 h-3.5 shrink-0" />
-                  <span className="truncate" title={srv.lastTestError}>
-                    {srv.lastTestError}
-                  </span>
+            {srv.lastTestError && (
+              <div className="flex items-center gap-1.5 text-[11px] text-rose-300">
+                <XCircle aria-hidden="true" className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate" title={srv.lastTestError}>
+                  Lỗi test gần nhất: {srv.lastTestError}
                 </span>
-              ) : (
-                <button
-                  aria-expanded={toolsOpen}
-                  type="button"
-                  onClick={() =>
-                    setExpandedTools((prev) => ({ ...prev, [srv.name]: !toolsOpen }))
-                  }
-                  className="inline-flex items-center gap-1.5 text-zinc-300 hover:text-zinc-100 active:scale-[0.97] transition-[color,background-color,border-color,transform]"
-                >
-                  {toolsOpen ? (
-                    <ChevronDown aria-hidden="true" className="w-3.5 h-3.5 text-zinc-500" />
-                  ) : (
-                    <ChevronRight aria-hidden="true" className="w-3.5 h-3.5 text-zinc-500" />
-                  )}
-                  <CheckCircle2 aria-hidden="true" className="w-3.5 h-3.5 text-emerald-400/85" />
-                  <span className="tabular-nums">
-                    {srv.cachedTools.length} {isBuiltin ? "built-in tools" : "tools đã khám phá"}
-                  </span>
-                </button>
-              )}
-            </div>
+              </div>
+            )}
+            {srv.cachedTools.length > 0 && (
+              <button
+                aria-expanded={toolsOpen}
+                type="button"
+                onClick={() =>
+                  setExpandedTools((prev) => ({ ...prev, [srv.name]: !toolsOpen }))
+                }
+                className="inline-flex items-center gap-1.5 text-[11px] text-zinc-300 hover:text-zinc-100 active:scale-[0.97] transition-[color,background-color,border-color,transform]"
+              >
+                {toolsOpen ? (
+                  <ChevronDown aria-hidden="true" className="w-3.5 h-3.5 text-zinc-500" />
+                ) : (
+                  <ChevronRight aria-hidden="true" className="w-3.5 h-3.5 text-zinc-500" />
+                )}
+                <CheckCircle2 aria-hidden="true" className="w-3.5 h-3.5 text-emerald-400/85" />
+                <span className="tabular-nums">
+                  {srv.cachedTools.length} {isBuiltin ? "built-in tools" : "tools đã khám phá"}
+                  {srv.lastTestError ? " (kết quả cũ)" : ""}
+                </span>
+              </button>
+            )}
 
             {toolsOpen && srv.cachedTools.length > 0 && (
               <div className="max-h-40 overflow-y-auto overscroll-contain rounded-lg bg-agy-code/80 border border-white/[0.06] divide-y divide-white/[0.04]">
@@ -2433,17 +2373,23 @@ export function McpSettingsTab({
             )}
           </div>
           <p className="text-[11px] text-zinc-400 leading-relaxed">
-            Kế thừa theo thứ tự <strong className="text-zinc-200 font-medium">Global → Node → Project</strong>.{" "}
-            {scope === "project" && (
-              <>
-                Tự quét <code className="font-mono text-zinc-300">.mcp.json</code> và{" "}
-                <code className="font-mono text-zinc-300">.agents/mcp_config.json</code>.{" "}
-              </>
-            )}
-            Chọn <strong className="text-zinc-200 font-medium">On-demand</strong> để tự nạp danh mục gọn qua{" "}
-            <code className="font-mono text-zinc-200">studio_mcp</code> (agent tự soi schema &amp; gọi khi cần, không tốn token schema ở turn thường) hoặc gõ{" "}
+            Kế thừa <strong className="text-zinc-200 font-medium">Global → Node → Project</strong>.
+            On-demand nạp gọn qua <code className="font-mono text-zinc-200">studio_mcp</code>, hoặc gõ{" "}
             <code className="font-mono text-amber-200/90">/mcp:&lt;tên&gt;</code> để gắn trực tiếp.
           </p>
+          <details className="text-[11px] text-zinc-500">
+            <summary className="cursor-pointer hover:text-zinc-300">Cách MCP hoạt động</summary>
+            <p className="mt-1 leading-relaxed">
+              {scope === "project" && (
+                <>
+                  Tự quét <code className="font-mono text-zinc-300">.mcp.json</code> và{" "}
+                  <code className="font-mono text-zinc-300">.agents/mcp_config.json</code>.{" "}
+                </>
+              )}
+              On-demand để agent tự soi schema &amp; gọi khi cần, không tốn token schema ở turn
+              thường; Always nạp sẵn vào mọi turn.
+            </p>
+          </details>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
