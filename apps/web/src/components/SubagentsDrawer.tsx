@@ -725,6 +725,7 @@ export function SubagentsDrawer({
                 {statusLabel(selectedSummary.status)} ·{" "}
                 {providerDisplayName(normalizeDisplayAdapter(selectedSummary.adapterId))} ·{" "}
                 {selectedSummary.model}
+                {selectedSummary.thinkingLevel ? ` · ${selectedSummary.thinkingLevel}` : ""}
               </span>
             </div>
             {selectedSummary.title && (
