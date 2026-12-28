@@ -947,21 +947,14 @@ function ClaudeProfileEditor({
           <span className="text-[11px] font-medium text-zinc-400">
             {mode === "create" ? "Thêm profile mới" : `Chỉnh sửa: ${profile?.label ?? ""}`}
           </span>
-          <span
-            className={cn(
-              "px-1.5 py-px rounded-full text-[10px] font-mono font-semibold shrink-0",
-              getClaudeProviderSolidBadgeStyle(providerId),
-            )}
-          >
+          <span className="text-[11px] text-zinc-500 shrink-0">
             {activePreset?.label ?? providerId}
           </span>
           {mode === "edit" && profile && (
             <span className="text-[10px] font-mono text-zinc-500">id: {profile.id}</span>
           )}
           {dirty && (
-            <span className="px-1.5 py-px rounded-full bg-amber-400 text-zinc-950 text-[10px] font-medium">
-              Chưa lưu
-            </span>
+            <span className="text-[11px] font-medium text-amber-300">Chưa lưu</span>
           )}
         </div>
 
@@ -1870,24 +1863,11 @@ export function ClaudeCodeSettingsCard({
                         <span className="text-xs font-medium text-zinc-100 group-hover:text-amber-200 transition-colors truncate">
                           {p.label}
                         </span>
-                        <span
-                          className={cn(
-                            "px-1.5 py-px rounded-full text-[10px] font-mono font-semibold shrink-0",
-                            getClaudeProviderSolidBadgeStyle(p.providerId),
-                          )}
-                        >
+                        <span className="text-[11px] text-zinc-500 shrink-0">
                           {p.providerLabel}
+                          {idx === 0 ? " · Mặc định" : ""}
+                          {isEditing ? " · Đang sửa" : ""}
                         </span>
-                        {idx === 0 && (
-                          <span className="px-1.5 py-px rounded-full bg-coastal-500 text-white text-[10px] font-medium shrink-0">
-                            Mặc định
-                          </span>
-                        )}
-                        {isEditing && (
-                          <span className="px-1.5 py-px rounded-full bg-amber-400 text-zinc-950 text-[10px] font-medium shrink-0">
-                            Đang sửa
-                          </span>
-                        )}
                       </button>
 
                       <div className="flex items-center gap-1 shrink-0">

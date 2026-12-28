@@ -85,6 +85,7 @@ export function SkillsSettingsTab({
   const [savingForm, setSavingForm] = useState(false);
   const [loadingEditName, setLoadingEditName] = useState<string | null>(null);
   const [confirmDeleteName, setConfirmDeleteName] = useState<string | null>(null);
+  const [openSkillMenu, setOpenSkillMenu] = useState<string | null>(null);
   useEffect(() => {
     setConfirmDeleteName(null);
   }, [scope, projectId, form?.editingOriginalName]);
@@ -261,26 +262,30 @@ export function SkillsSettingsTab({
               </span>
             )}
           </div>
-          {isProject ? (
-            <p className="text-[11px] text-zinc-400 leading-relaxed">
-              Tự động quét <code className="font-mono text-zinc-300">.agents/skills/*/SKILL.md</code>{" "}
-              (và <code className="font-mono text-zinc-300">.agents/skills/*.md</code>,{" "}
-              <code className="font-mono text-zinc-300">.agents/*/SKILL.md</code>) của project này. Skills luôn chạy{" "}
-              <strong className="text-zinc-200 font-medium">On-demand</strong> — chuyển sang{" "}
-              <strong className="text-zinc-200 font-medium">Ngầm</strong> để ẩn khỏi menu gợi ý{" "}
-              <code className="font-mono text-amber-200/90">/</code> mà vẫn index cho agent và gọi tay được bằng{" "}
-              <code className="font-mono text-amber-200/90">/tên-skill</code>. Bật/tắt và gợi ý lưu riêng theo từng project.
+          <p className="text-[11px] text-zinc-400 leading-relaxed">
+            Skills chạy <strong className="text-zinc-200 font-medium">On-demand</strong> — chuyển
+            sang <strong className="text-zinc-200 font-medium">Ngầm</strong> để ẩn khỏi menu{" "}
+            <code className="font-mono text-amber-200/90">/</code>, vẫn gọi tay bằng{" "}
+            <code className="font-mono text-amber-200/90">/tên-skill</code>.
+            {isProject ? " Bật/tắt và gợi ý lưu riêng theo project." : ""}
+          </p>
+          <details className="text-[11px] text-zinc-500">
+            <summary className="cursor-pointer hover:text-zinc-300">Nguồn quét skill</summary>
+            <p className="mt-1 leading-relaxed">
+              {isProject ? (
+                <>
+                  Tự quét <code className="font-mono text-zinc-300">.agents/skills/*/SKILL.md</code>,{" "}
+                  <code className="font-mono text-zinc-300">.agents/skills/*.md</code> và{" "}
+                  <code className="font-mono text-zinc-300">.agents/*/SKILL.md</code> của project.
+                </>
+              ) : (
+                <>
+                  Quản lý skill trong{" "}
+                  <code className="font-mono text-zinc-300">~/.agents/skills/*/SKILL.md</code>.
+                </>
+              )}
             </p>
-          ) : (
-            <p className="text-[11px] text-zinc-400 leading-relaxed">
-              Quản lý skill trong <code className="font-mono text-zinc-300">~/.agents/skills/*/SKILL.md</code>{" "}
-              (dùng chung cho mọi cuộc hội thoại). Skills luôn chạy{" "}
-              <strong className="text-zinc-200 font-medium">On-demand</strong> — chuyển sang{" "}
-              <strong className="text-zinc-200 font-medium">Ngầm</strong> để ẩn khỏi menu gợi ý{" "}
-              <code className="font-mono text-amber-200/90">/</code> mà vẫn index cho agent và gọi tay được bằng{" "}
-              <code className="font-mono text-amber-200/90">/tên-skill</code>.
-            </p>
-          )}
+          </details>
         </div>
         <div className="flex items-center gap-2 shrink-0">
           {customSkills.length > 0 && (
@@ -519,71 +524,88 @@ export function SkillsSettingsTab({
               >
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="min-w-0 flex-1 space-y-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-xs font-semibold text-zinc-100">{skill.name}</span>
-                      <code
-                        className={`text-[11px] font-mono px-1.5 py-px rounded border ${
-                          skill.enabled && !shownInSlash
-                            ? "bg-white/[0.02] border-white/[0.07] text-zinc-500"
-                            : "bg-white/[0.05] border-amber-200/[0.14] text-amber-100/85"
-                        }`}
-                      >
-                        /{skill.name}
-                      </code>
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                      <span className="text-[13px] font-semibold text-zinc-100" title={skill.filePath}>
+                        {skill.name}
+                      </span>
                       {skill.enabled && !shownInSlash && (
-                        <span className="inline-flex items-center gap-1 text-[10px] font-mono font-medium px-1.5 py-px rounded-full bg-zinc-700 text-zinc-100">
-                          <EyeOff aria-hidden="true" className="w-2.5 h-2.5" />
-                          <span>Chạy ngầm</span>
-                        </span>
+                        <span className="text-[11px] text-zinc-500">Chạy ngầm</span>
+                      )}
+                      {!skill.enabled && (
+                        <span className="text-[11px] text-zinc-500">Đang tắt</span>
                       )}
                     </div>
                     {skill.description && (
-                      <p className="text-[11.5px] text-zinc-400 leading-relaxed line-clamp-2">
+                      <p className="text-[11px] text-zinc-400 leading-relaxed line-clamp-2">
                         {skill.description}
                       </p>
                     )}
-                    <div className="text-[10.5px] font-mono text-zinc-500 truncate" title={skill.filePath}>
-                      {skill.filePath}
-                    </div>
                   </div>
 
                   <div className="flex items-center gap-2 shrink-0">
                     {canCrud && !confirmingDelete && (
-                      <>
+                      <div
+                        className="relative"
+                        onBlur={(e) => {
+                          if (!e.currentTarget.contains(e.relatedTarget as Node))
+                            setOpenSkillMenu(null);
+                        }}
+                      >
                         <button
-                          aria-label={`Chỉnh sửa skill ${skill.name}`}
+                          aria-label={`Thao tác với skill ${skill.name}`}
+                          aria-haspopup="menu"
+                          aria-expanded={openSkillMenu === skill.name}
                           type="button"
                           disabled={busy}
-                          onClick={() => void handleOpenEdit(skill.name)}
-                          className="p-1.5 rounded-lg border border-white/[0.08] bg-agy-canvas/80 text-zinc-400 hover:text-zinc-100 active:scale-[0.97] transition-[color,background-color,border-color,transform] disabled:opacity-40"
-                          title="Chỉnh sửa skill"
+                          onClick={() =>
+                            setOpenSkillMenu(openSkillMenu === skill.name ? null : skill.name)
+                          }
+                          onKeyDown={(e) => {
+                            if (e.key === "Escape") setOpenSkillMenu(null);
+                          }}
+                          className="p-2 sm:p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] active:scale-[0.97] transition-[color,background-color,border-color,transform] disabled:opacity-40"
                         >
-                          {loadingEditName === skill.name ? (
-                            <Loader2 aria-hidden="true" className="w-3.5 h-3.5 animate-spin" />
-                          ) : (
-                            <Pencil aria-hidden="true" className="w-3.5 h-3.5" />
-                          )}
+                          <MoreHorizontal aria-hidden="true" className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
                         </button>
-                        <button
-                          aria-label={`Xóa skill ${skill.name}`}
-                          type="button"
-                          disabled={busy}
-                          onClick={() => setConfirmDeleteName(skill.name)}
-                          className="p-1.5 rounded-lg border border-white/[0.08] bg-agy-canvas/80 text-zinc-400 hover:text-rose-300 active:scale-[0.97] transition-[color,background-color,border-color,transform] disabled:opacity-40"
-                          title="Xóa skill"
-                        >
-                          <Trash2 aria-hidden="true" className="w-3.5 h-3.5" />
-                        </button>
-                      </>
+                        {openSkillMenu === skill.name && (
+                          <div
+                            role="menu"
+                            aria-label={`Thao tác với ${skill.name}`}
+                            className="absolute right-0 top-full z-30 mt-1 w-44 overflow-hidden rounded-xl border border-white/[0.09] bg-agy-elevated py-1 shadow-[0_16px_40px_rgba(0,0,0,0.5)]"
+                          >
+                            <button
+                              role="menuitem"
+                              type="button"
+                              className="w-full px-3 py-2 sm:py-1.5 text-left text-[11px] text-zinc-200 hover:bg-white/[0.06] disabled:opacity-40"
+                              onClick={() => {
+                                setOpenSkillMenu(null);
+                                void handleOpenEdit(skill.name);
+                              }}
+                            >
+                              Chỉnh sửa
+                            </button>
+                            <button
+                              role="menuitem"
+                              type="button"
+                              className="w-full px-3 py-2 sm:py-1.5 text-left text-[11px] text-rose-300 hover:bg-rose-500/10 disabled:opacity-40"
+                              onClick={() => {
+                                setOpenSkillMenu(null);
+                                setConfirmDeleteName(skill.name);
+                              }}
+                            >
+                              Xóa
+                            </button>
+                          </div>
+                        )}
+                      </div>
                     )}
-
                     {canCrud && confirmingDelete && (
                       <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-agy-sidebar border border-rose-400/30 text-[10.5px]">
                         <button
                           type="button"
                           disabled={busy}
                           onClick={() => void handleDelete(skill.name)}
-                          className="px-2 py-1 rounded-md bg-rose-500/20 text-rose-200 hover:bg-rose-500/30 font-medium active:scale-[0.97] transition-[color,background-color,border-color,transform]"
+                          className="px-2 py-1 rounded-md bg-rose-500/20 text-rose-200 hover:bg-rose-500/30 font-medium active:scale-[0.97] transition-[color,background-color,border-color,transform] disabled:opacity-40"
                         >
                           Xóa
                         </button>
@@ -591,7 +613,7 @@ export function SkillsSettingsTab({
                           type="button"
                           disabled={busy}
                           onClick={() => setConfirmDeleteName(null)}
-                          className="px-2 py-1 rounded-md text-zinc-400 hover:text-zinc-200 active:scale-[0.97] transition-[color,background-color,border-color,transform]"
+                          className="px-2 py-1 rounded-md text-zinc-400 hover:text-zinc-200 active:scale-[0.97] transition-[color,background-color,border-color,transform] disabled:opacity-40"
                         >
                           Hủy
                         </button>

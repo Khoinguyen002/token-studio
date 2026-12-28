@@ -301,7 +301,7 @@ export function SettingsModal({
     initialTab === "global" ? initialSubTab : "general",
   );
   const [focusedProvider, setFocusedProvider] = useState<RuntimeProviderTab>(
-    initialProvider ?? "agy-acp",
+    initialProvider ?? providerOrder[0] ?? "muse",
   );
   const [nodeSubTab, setNodeSubTab] = useState<SettingsDomainSubTab>(
     initialTab === "nodes" && initialSubTab === "mcp" ? "mcp" : "general",
@@ -315,7 +315,7 @@ export function SettingsModal({
     setPrevOpen(true);
     setActiveTab(initialTab);
     setGlobalSubTab(initialTab === "global" ? initialSubTab : "general");
-    setFocusedProvider(initialProvider ?? "agy-acp");
+    setFocusedProvider(initialProvider ?? providerOrder[0] ?? "muse");
     setNodeSubTab(initialTab === "nodes" && initialSubTab === "mcp" ? "mcp" : "general");
     setProjectSubTab(
       initialTab === "projects" && initialSubTab !== "runtime" && initialSubTab !== "providers"

@@ -817,16 +817,12 @@ export function OpenAiCompatSettingsCard({
             <div className="flex items-center gap-2 flex-wrap">
               <span className="text-xs font-semibold text-zinc-100">OpenAI Compat</span>
               {status?.installed && status.version && (
-                <span className="px-1.5 py-px rounded-full bg-zinc-700 text-zinc-100 text-[10px] font-mono">
-                  {status.version}
-                </span>
+                <span className="text-[11px] font-mono text-zinc-500">{status.version}</span>
               )}
               <span
                 className={cn(
-                  "inline-flex items-center gap-1.5 text-[10px] font-medium px-1.5 py-px rounded-full",
-                  configuredCount > 0
-                    ? "bg-emerald-400 text-zinc-950"
-                    : "bg-amber-400 text-zinc-950",
+                  "inline-flex items-center gap-1.5 text-[11px] font-medium",
+                  configuredCount > 0 ? "text-emerald-300" : "text-amber-300",
                 )}
               >
                 <span className="w-1.5 h-1.5 rounded-full bg-current opacity-80" />
@@ -837,8 +833,8 @@ export function OpenAiCompatSettingsCard({
                     : "Chưa cấu hình"}
               </span>
               {nightDiscountActive && (
-                <span className="inline-flex items-center gap-1 px-1.5 py-px rounded-full bg-amber-400 text-zinc-950 text-[10px] font-medium">
-                  <Moon aria-hidden="true" className="w-2.5 h-2.5" />
+                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-300">
+                  <Moon aria-hidden="true" className="w-3 h-3" />
                   <span>Night Discount</span>
                 </span>
               )}
@@ -946,20 +942,10 @@ export function OpenAiCompatSettingsCard({
                       <span className="text-xs font-semibold text-zinc-100 truncate">
                         {p.label}
                       </span>
-                      <span
-                        className={cn(
-                          "px-1.5 py-px rounded-full text-[9.5px] font-semibold shrink-0",
-                          getOpenAiCompatProviderSolidBadgeStyle(p.providerId),
-                        )}
-                      >
+                      <span className="text-[11px] text-zinc-500 shrink-0">
                         {p.providerLabel}
+                        {idx === 0 ? " · Mặc định" : ""}
                       </span>
-                      {idx === 0 && (
-                        <span className="inline-flex items-center gap-0.5 px-1.5 py-px rounded-full bg-amber-400 text-zinc-950 text-[9.5px] font-medium shrink-0">
-                          <Star aria-hidden="true" className="w-2.5 h-2.5 fill-zinc-950 text-zinc-950" />
-                          <span>Mặc định</span>
-                        </span>
-                      )}
                     </span>
                     <span className="flex items-center gap-2 text-[10.5px] text-zinc-500 font-mono truncate">
                       <span className="truncate">{p.baseUrl || "Chưa có Base URL"}</span>

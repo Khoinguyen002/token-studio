@@ -298,7 +298,7 @@ export function RuntimeSettingsTab({
   onToast,
 }: RuntimeSettingsTabProps) {
   const formId = useId();
-  const [localProvider, setLocalProvider] = useState<RuntimeProviderTab>("agy-acp");
+  const [localProvider, setLocalProvider] = useState<RuntimeProviderTab>("muse");
   const selectedProvider = activeProvider ?? localProvider;
   const selectProvider = onActiveProviderChange ?? setLocalProvider;
 
@@ -1297,7 +1297,7 @@ export function RuntimeSettingsTab({
                         />
                       </div>
                       <div className="tabular-nums text-[10.5px] font-mono text-zinc-500 truncate mt-0.5">
-                        {idx === 0 ? <span className="shrink-0 rounded-full bg-coastal-500 px-1.5 py-px text-[10px] font-medium text-white">Mặc định</span> : tile.subtext}
+                        {idx === 0 ? <span className="shrink-0 text-[10.5px] font-medium text-coastal-300">Mặc định</span> : tile.subtext}
                       </div>
                     </div>
                   </button>
@@ -1532,16 +1532,11 @@ export function RuntimeSettingsTab({
                       <span className="text-xs font-medium text-zinc-100 truncate" title={row.label}>
                         {row.label}
                       </span>
-                      {idx === 0 && (
-                        <span className="px-1.5 py-px rounded-full bg-coastal-500 text-white text-[10px] font-medium shrink-0">
-                          Mặc định
-                        </span>
-                      )}
-                      {row.tierName && (
-                        <span className="px-1.5 py-px rounded-full bg-amber-400 text-zinc-950 text-[10px] font-medium shrink-0">
-                          {row.tierName}
-                        </span>
-                      )}
+                      <span className="text-[11px] text-zinc-500 shrink-0">
+                        {idx === 0 ? "Mặc định" : ""}
+                        {idx === 0 && row.tierName ? " · " : ""}
+                        {row.tierName ?? ""}
+                      </span>
                     </div>
 
                     <div className="flex items-center gap-1 shrink-0">
@@ -1616,7 +1611,7 @@ export function RuntimeSettingsTab({
                       {row.quota.groups.map((g) => (
                         <div
                           key={`${row.key}:${g.name}`}
-                          className="rounded-lg bg-white/[0.025] border border-white/[0.06] px-3 py-2.5 space-y-2.5 min-w-0"
+                          className="px-1 py-1 space-y-2.5 min-w-0"
                         >
                           <div
                             className="text-[11px] font-medium text-zinc-400 truncate"
@@ -1910,16 +1905,11 @@ export function RuntimeSettingsTab({
                       <span className="text-xs font-medium text-zinc-100 truncate" title={row.label}>
                         {row.label}
                       </span>
-                      {idx === 0 && (
-                        <span className="px-1.5 py-px rounded-full bg-coastal-500 text-white text-[10px] font-medium shrink-0">
-                          Mặc định
-                        </span>
-                      )}
-                      {row.planType && (
-                        <span className="px-1.5 py-px rounded-full bg-amber-400 text-zinc-950 text-[10px] font-medium shrink-0">
-                          {row.planType}
-                        </span>
-                      )}
+                      <span className="text-[11px] text-zinc-500 shrink-0">
+                        {idx === 0 ? "Mặc định" : ""}
+                        {idx === 0 && row.planType ? " · " : ""}
+                        {row.planType ?? ""}
+                      </span>
                     </div>
 
                     <div className="flex items-center gap-1 shrink-0">
@@ -1995,7 +1985,7 @@ export function RuntimeSettingsTab({
                         bucket.windows.map((w) => (
                           <div
                             key={`${row.key}:${bucket.limitId}:${w.id}`}
-                            className="rounded-lg bg-white/[0.025] border border-white/[0.06] px-3 py-2.5 min-w-0"
+                            className="px-1 py-1 min-w-0"
                           >
                             <QuotaMeter
                               label={
