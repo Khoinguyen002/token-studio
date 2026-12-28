@@ -2106,7 +2106,6 @@ export const ChatComposer = memo(function ChatComposer({
       );
       return;
     }
-    if (isMuse && isRunning) return onNotify("Muse xử lý từng lượt một, chờ lượt hiện tại xong rồi gửi tiếp.", "error");
     if (isMuse && museAccounts.length > 0 && sessionMuseAccount && !sessionMuseAccount.authConfigured) {
       onNotify(
         `Tài khoản Muse "${sessionMuseAccount.label}" thiếu cookie. Mở cấu hình Muse để nạp cookie.`,

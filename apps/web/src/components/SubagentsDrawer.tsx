@@ -676,9 +676,6 @@ export function SubagentsDrawer({
                   {sub.role || sub.title}
                   <span className="sr-only"> {statusLabel(sub.closed ? "closed" : sub.status)}</span>
                 </span>
-                <span className="text-[10px] font-mono text-zinc-500 truncate max-w-[72px]">
-                  {sub.model}
-                </span>
               </button>
             );
           })}
@@ -723,22 +720,9 @@ export function SubagentsDrawer({
               <span className="font-semibold text-zinc-100 truncate max-w-[220px]">
                 {selectedSummary.role}
               </span>
-              <span
-                className={cn(
-                  "inline-flex items-center gap-1.5 text-[10px] font-mono font-medium px-1.5 py-px rounded-full",
-                  selectedSummary.status === "running" || selectedSummary.status === "queued"
-                    ? "bg-amber-400 text-zinc-950"
-                    : selectedSummary.status === "completed"
-                      ? "bg-emerald-400 text-zinc-950"
-                      : selectedSummary.status === "error"
-                        ? "bg-rose-500 text-white"
-                        : "bg-zinc-700 text-zinc-100",
-                )}
-              >
-                <span className="w-1.5 h-1.5 rounded-full bg-current opacity-80" />
-                {statusLabel(selectedSummary.status)}
-              </span>
-              <span className="px-1.5 py-px rounded-full bg-zinc-700 text-zinc-100 text-[10px] font-mono font-medium">
+              <span className="inline-flex items-center gap-1.5 text-[11px] text-zinc-400">
+                <span className={cn("w-1.5 h-1.5 rounded-full shrink-0", statusDotClass(selectedSummary.status))} />
+                {statusLabel(selectedSummary.status)} ·{" "}
                 {providerDisplayName(normalizeDisplayAdapter(selectedSummary.adapterId))} ·{" "}
                 {selectedSummary.model}
               </span>
@@ -764,7 +748,6 @@ export function SubagentsDrawer({
               ) : (
                 <Copy aria-hidden="true" className="w-3 h-3" />
               )}
-              <span>{selectedSummary.id.slice(0, 8)}</span>
             </Button>
             <span className="sr-only" aria-live="polite">{copiedId ? "Đã sao chép ID" : ""}</span>
             {isSelectedActive ? (
@@ -861,6 +844,7 @@ export function SubagentsDrawer({
                   )}
                 >
                   <TurnItem
+                    compactPrompt
                     turn={turn}
                     workDir={detail.workDir}
                     isHistorical={!isLastTurn && !isTurnLive}
@@ -897,7 +881,7 @@ export function SubagentsDrawer({
           <div className="space-y-1.5">
             {isSelectedActive && (
               <div className="flex items-center justify-between gap-2 px-0.5 text-[10.5px]">
-                <span className="text-zinc-500">Subagent đang chạy — cách chèn:</span>
+                <span className="text-zinc-500">Cách chèn:</span>
                 <div role="group" aria-label="Chế độ gửi" className="inline-flex items-center p-0.5 rounded-md bg-agy-canvas border border-white/[0.08]">
                   {(
                     [
@@ -966,8 +950,8 @@ export function SubagentsDrawer({
                 }}
                 placeholder={
                   isSelectedActive
-                    ? "Nhắn thêm / điều hướng subagent… (Enter để gửi)"
-                    : "Gửi chỉ thị tiếp theo cho subagent… (Enter để gửi)"
+                    ? "Nhắn thêm cho subagent…"
+                    : "Gửi chỉ thị tiếp theo…"
                 }
                 className="flex-1 min-w-0 resize-none rounded-xl bg-agy-canvas border border-white/[0.1] px-2.5 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-200/40"
               />

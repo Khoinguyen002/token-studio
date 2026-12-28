@@ -260,7 +260,6 @@ function buildConnectorSetupPrompt(endpointUrl: string): string {
 
 export function MusePanel({ sessionId }: { sessionId: string }) {
   const [approval, setApproval] = useState<BridgeApproval | undefined>();
-  const [mcpBusy, setMcpBusy] = useState(false);
   const [deciding, setDeciding] = useState(false);
   const [error, setError] = useState(false);
   const currentApprovalIdRef = useRef<string | null>(null);
@@ -275,7 +274,6 @@ export function MusePanel({ sessionId }: { sessionId: string }) {
       try {
         const res = await api.museApprovals(sessionId);
         if (closed) return;
-        setMcpBusy(Boolean(res.mcpBusy));
 
         if (res.approval && res.approval.id !== currentApprovalIdRef.current) {
           currentApprovalIdRef.current = res.approval.id;
@@ -329,12 +327,6 @@ export function MusePanel({ sessionId }: { sessionId: string }) {
 
   return (
     <>
-      {mcpBusy && !approval && (
-        <span className="inline-flex items-center gap-1.5 rounded-full bg-coastal-500 px-2 py-0.5 text-[10px] font-semibold text-white">
-          <span className="h-1.5 w-1.5 rounded-full bg-current opacity-80 animate-pulse" />
-          MCP
-        </span>
-      )}
       {approval && (
         <ModalShell
           open

@@ -78,6 +78,7 @@ export const TurnItem = memo(function TurnItem({
   onOpenSubagent,
   revertDisabled = false,
   isHistorical = false,
+  compactPrompt = false,
 }: {
   turn: StoredTurn;
   workDir: string;
@@ -100,6 +101,8 @@ export const TurnItem = memo(function TurnItem({
   onOpenSubagent?: (subagentId: string) => void;
   revertDisabled?: boolean;
   isHistorical?: boolean;
+  /** Subagent drawer: collapse long instruction prompts behind a disclosure. */
+  compactPrompt?: boolean;
 }) {
   const [copiedAnswer, setCopiedAnswer] = useState(false);
   const tts = useTurnTts(turn.id);
@@ -175,6 +178,9 @@ export const TurnItem = memo(function TurnItem({
         turn.trigger === "schedule" ? "schedule" : isSubagentWakeup ? "subagent" : "wakeup",
       )
     : null;
+  const displayPrompt = turn.prompt
+    .replace(/<\/?untrusted_muse_instruction>/g, "")
+    .trim();
   const wakeupDuration = wakeupInfo
     ? (wakeupInfo.durationLabel ?? formatElapsed(turn.durationMs))
     : null;
@@ -476,7 +482,21 @@ export const TurnItem = memo(function TurnItem({
             </div>
           )}
 
-          <div className="whitespace-pre-wrap break-words leading-[1.54] tracking-[-0.006em]">{turn.prompt}</div>
+          {compactPrompt && displayPrompt.length > 240 ? (
+            <details className="group/promptfold">
+              <summary className="cursor-pointer list-none [&::-webkit-details-marker]:hidden text-[12px] text-zinc-400 hover:text-zinc-200">
+                <span className="font-medium text-zinc-300">Chỉ thị cho subagent</span>
+                <span className="block truncate text-zinc-500 group-open/promptfold:hidden">
+                  {displayPrompt.split("\n")[0]}
+                </span>
+              </summary>
+              <div className="mt-1.5 whitespace-pre-wrap break-words text-[12px] leading-relaxed text-zinc-300">
+                {displayPrompt}
+              </div>
+            </details>
+          ) : (
+            <div className="whitespace-pre-wrap break-words leading-[1.54] tracking-[-0.006em]">{displayPrompt}</div>
+          )}
         </div>
       </div>
       )}
