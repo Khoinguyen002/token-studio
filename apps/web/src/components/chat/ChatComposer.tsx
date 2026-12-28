@@ -2294,17 +2294,42 @@ export const ChatComposer = memo(function ChatComposer({
       onSyncCachedAgyQuotas?.();
       if (!agyQuotaLoading) {
         const authAgy = agyAccounts.filter((a) => a.authenticated);
-        const needsAgy =
-          authAgy.length > 0
-            ? authAgy.some(
-                (a) => !a.quota || !a.quota.available || now - a.quota.fetchedAt >= QUOTA_STALE_MS,
-              )
-            : Boolean(
-                !displayedAgyQuota ||
-                  !displayedAgyQuota.available ||
-                  now - displayedAgyQuota.fetchedAt >= QUOTA_STALE_MS,
-              );
-        if (needsAgy) {
+        const AGY_INACTIVE_STALE_MS = 45 * 60_000;
+        if (authAgy.length > 0) {
+          const activeAcc =
+            authAgy.find((a) => a.id === activeAgyAccountId) ??
+            authAgy.find((a) => a.isDefault) ??
+            authAgy[0];
+          const activeNeedsRefresh = Boolean(
+            activeAcc &&
+              (!activeAcc.quota ||
+                !activeAcc.quota.available ||
+                now - activeAcc.quota.fetchedAt >= QUOTA_STALE_MS),
+          );
+          const otherNeedsRefresh = authAgy.some(
+            (a) =>
+              a.id !== activeAcc?.id &&
+              (!a.quota ||
+                !a.quota.available ||
+                now - a.quota.fetchedAt >= AGY_INACTIVE_STALE_MS),
+          );
+          if (activeNeedsRefresh && activeAcc && activeAcc.id !== agyNodeStatus.defaultAccountId) {
+            onRefreshAgyQuota?.(false, activeAcc.id);
+          }
+          if (otherNeedsRefresh) {
+            onRefreshAgyQuota?.(false);
+          } else if (
+            activeNeedsRefresh &&
+            activeAcc &&
+            activeAcc.id === agyNodeStatus.defaultAccountId
+          ) {
+            onRefreshAgyQuota?.(false, activeAcc.id);
+          }
+        } else if (
+          !displayedAgyQuota ||
+          !displayedAgyQuota.available ||
+          now - displayedAgyQuota.fetchedAt >= QUOTA_STALE_MS
+        ) {
           onRefreshAgyQuota?.(false);
         }
       }

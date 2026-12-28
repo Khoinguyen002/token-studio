@@ -1395,12 +1395,20 @@ export const api = {
     if (opts?.all) qs.set("all", "1");
     if (opts?.accountId) qs.set("accountId", opts.accountId);
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
-    return requestJson<{ quota: AgyNodeQuota; quotas?: Record<string, AgyNodeQuota> }>(
+    return requestJson<{
+      quota: AgyNodeQuota;
+      quotas?: Record<string, AgyNodeQuota>;
+      pendingRefreshCount?: number;
+    }>(
       `/api/agy/quota${suffix}`,
     );
   },
   getAgyHubCachedQuotas: () =>
-    requestJson<{ quota: AgyNodeQuota | null; quotas: Record<string, AgyNodeQuota> }>(
+    requestJson<{
+      quota: AgyNodeQuota | null;
+      quotas: Record<string, AgyNodeQuota>;
+      pendingRefreshCount?: number;
+    }>(
       "/api/agy/quota?all=1&cachedOnly=1",
     ),
   startAgyHubLogin: (payload?: { addNew?: boolean; accountId?: string; label?: string }) =>

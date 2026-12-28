@@ -21,6 +21,20 @@ import {
 } from "../../dist/agy/hub-env.js";
 import { formatAcpPermissionSummary } from "../../dist/agy/helpers.js";
 import { AgyAcpRuntimeManager } from "../../dist/agy/runtime-manager.js";
+import {
+  AGY_PROBE_INACTIVE_MAX_TTL_MS,
+  AGY_PROBE_INACTIVE_MIN_TTL_MS,
+  AGY_QUOTA_INACTIVE_MAX_TTL_MS,
+  AGY_QUOTA_INACTIVE_MIN_TTL_MS,
+  AGY_STAGGER_EAGER_MAX_MS,
+  AGY_STAGGER_EAGER_MIN_MS,
+  AGY_STAGGER_STALE_MAX_MS,
+  AGY_STAGGER_STALE_MIN_MS,
+  buildStratifiedJitterUnits,
+  computeJitteredTtlMs,
+  pickSpreadJitterUnit,
+  shuffleInPlace,
+} from "../../dist/agy/stagger.js";
 import { closeStudioDatabase, openStudioDatabase } from "../../dist/db/database.js";
 import { StudioRepository } from "../../dist/db/repository.js";
 import {
@@ -1520,6 +1534,8 @@ test("Hub AGY quota cache uses 5m TTL for default/active/recent accounts and 1h 
         agyHome,
         cacheFilePath,
         now: () => fakeNow,
+        random: () => 0.3, // active TTL = 6.2m, inactive TTL = 60m
+        sleep: async () => {},
         getRecentAccountIds: (sinceMs) =>
           recentUsage.filter((item) => item.at >= sinceMs).map((item) => item.id),
         execQuotaCheck: makeExecQuotaCheck(),
@@ -1527,52 +1543,62 @@ test("Hub AGY quota cache uses 5m TTL for default/active/recent accounts and 1h 
 
     const mgr1 = createMgr();
     try {
-      // t = 0m: initial fetch hits all 3 accounts once
+      // t = 0m: initial fetch runs default synchronously, queues remaining accounts in background
       await mgr1.getAllHubQuotas(false);
+      assert.deepEqual(calls, { acc_default: 1, acc_recent: 0, acc_idle: 0 });
+      await mgr1.waitForBackgroundRefreshes();
       assert.deepEqual(calls, { acc_default: 1, acc_recent: 1, acc_idle: 1 });
 
-      // t = 4m: within 5m TTL -> all 3 cached
+      // t = 4m: within 6.2m active TTL -> all 3 cached
       fakeNow += 4 * 60_000;
       await mgr1.getAllHubQuotas(false);
+      await mgr1.waitForBackgroundRefreshes();
       assert.deepEqual(calls, { acc_default: 1, acc_recent: 1, acc_idle: 1 });
 
-      // t = 6m: default + recent expire at 5m, idle stays cached (1h TTL)
-      fakeNow += 2 * 60_000;
+      // t = 7m: default + recent expire at 6.2m, idle stays cached (60m inactive TTL)
+      fakeNow += 3 * 60_000;
       await mgr1.getAllHubQuotas(false);
+      assert.deepEqual(calls, { acc_default: 2, acc_recent: 1, acc_idle: 1 });
+      await mgr1.waitForBackgroundRefreshes();
       assert.deepEqual(calls, { acc_default: 2, acc_recent: 2, acc_idle: 1 });
 
-      // t = 30m: selecting acc_idle explicitly uses 5m TTL (treatAsSelected=true), leaving others untouched
-      fakeNow += 24 * 60_000;
+      // t = 30m: selecting acc_idle explicitly uses active TTL (treatAsSelected=true), leaving others untouched
+      fakeNow += 23 * 60_000;
       const selectedIdle = await mgr1.getHubQuota(false, "acc_idle");
       assert.equal(selectedIdle.accountId, "acc_idle");
       assert.deepEqual(calls, { acc_default: 2, acc_recent: 2, acc_idle: 2 });
 
-      // t = 65m: acc_recent fell outside 1h activity window (fetched at 6m -> age 59m < 60m);
-      // acc_idle was fetched at 30m (age 35m < 60m); only acc_default (fetched at 6m, default=5m) refetches
+      // t = 65m: acc_recent fell outside 1h activity window (fetched at 7m -> age 58m < 60m);
+      // acc_idle was fetched at 30m (age 35m < 60m); only acc_default (fetched at 7m, default=6.2m) refetches
       fakeNow += 35 * 60_000;
       await mgr1.getAllHubQuotas(false);
+      await mgr1.waitForBackgroundRefreshes();
       assert.deepEqual(calls, { acc_default: 3, acc_recent: 2, acc_idle: 2 });
     } finally {
       await mgr1.shutdownAll();
     }
 
-    // t = 75m across restart: persistent disk cache preserves 1h inactive TTL for acc_idle (age 45m < 60m),
-    // while acc_default (age 10m >= 5m) and now-inactive acc_recent (age 69m >= 60m) refetch
+    // t = 75m across restart: persistent disk cache preserves jittered 60m inactive TTL for acc_idle (age 45m < 60m),
+    // while acc_default (age 10m >= 6.2m) and now-inactive acc_recent (age 68m >= 60m) refetch
     fakeNow += 10 * 60_000;
     const mgr2 = createMgr();
     try {
       await mgr2.getAllHubQuotas(false);
+      assert.deepEqual(calls, { acc_default: 4, acc_recent: 2, acc_idle: 2 });
+      await mgr2.waitForBackgroundRefreshes();
       assert.deepEqual(calls, { acc_default: 4, acc_recent: 3, acc_idle: 2 });
 
       // t = 120m: acc_idle (fetched at 30m -> age 90m >= 60m) expires & refetches,
-      // while acc_recent (fetched at 75m -> age 45m < 60m) stays cached at 1h TTL
+      // while acc_recent (fetched at 75m -> age 45m < 60m) stays cached at 60m TTL
       fakeNow += 45 * 60_000;
       await mgr2.getAllHubQuotas(false);
+      await mgr2.waitForBackgroundRefreshes();
       assert.deepEqual(calls, { acc_default: 5, acc_recent: 3, acc_idle: 3 });
 
       // t = 140m: acc_recent (fetched at 75m -> age 65m >= 60m) now expires while acc_idle (20m) stays cached
       fakeNow += 20 * 60_000;
       await mgr2.getAllHubQuotas(false);
+      await mgr2.waitForBackgroundRefreshes();
       assert.deepEqual(calls, { acc_default: 6, acc_recent: 4, acc_idle: 3 });
     } finally {
       await mgr2.shutdownAll();
@@ -1823,6 +1849,483 @@ test("Hub AGY quota: getCachedHubQuotas is read-only/non-blocking, concurrent fo
     } finally {
       await mgr.shutdownAll();
     }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("AGY stagger helpers: pickSpreadJitterUnit, buildStratifiedJitterUnits, computeJitteredTtlMs, and shuffleInPlace", () => {
+  // Deterministic PRNG helper
+  const makeRng = (seed) => {
+    let s = seed >>> 0;
+    return () => {
+      s = (s * 1664525 + 1013904223) >>> 0;
+      return s / 0x100000000;
+    };
+  };
+
+  assert.equal(computeJitteredTtlMs(100, 200, -1), 100);
+  assert.equal(computeJitteredTtlMs(100, 200, 0.5), 150);
+  assert.ok(computeJitteredTtlMs(100, 200, 2) <= 200);
+
+  const units = buildStratifiedJitterUnits(4, makeRng(42));
+  assert.equal(units.length, 4);
+  for (const u of units) {
+    assert.ok(u >= 0 && u < 1, `expected ${u} in [0, 1)`);
+  }
+  const sorted = [...units].sort((a, b) => a - b);
+  for (let i = 1; i < sorted.length; i += 1) {
+    assert.ok(sorted[i] - sorted[i - 1] >= 0.05, `expected stratified gap between ${sorted[i - 1]} and ${sorted[i]}`);
+  }
+
+  // Existing expiry clustered right at minTtl -> best-candidate pushes far away
+  const now = 1_700_000_000_000;
+  const minTtl = 45 * 60_000;
+  const maxTtl = 95 * 60_000;
+  const spreadUnit = pickSpreadJitterUnit(
+    [now + minTtl, now + minTtl + 60_000],
+    now,
+    minTtl,
+    maxTtl,
+    makeRng(7),
+    8,
+  );
+  const chosenExpiry = now + computeJitteredTtlMs(minTtl, maxTtl, spreadUnit);
+  assert.ok(
+    chosenExpiry > now + minTtl + 15 * 60_000,
+    `expected chosen expiry ${chosenExpiry} well away from clustered ${now + minTtl}`,
+  );
+
+  const arr = ["a", "b", "c", "d", "e"];
+  shuffleInPlace(arr, makeRng(99));
+  assert.deepEqual([...arr].sort(), ["a", "b", "c", "d", "e"]);
+});
+
+test("Hub AGY quota & probe: serialized background queue (maxConcurrent=1), random stagger delays, and shuffled order", async () => {
+  const makeRng = (seed) => {
+    let s = seed >>> 0;
+    return () => {
+      s = (s * 1664525 + 1013904223) >>> 0;
+      return s / 0x100000000;
+    };
+  };
+
+  const runScenario = async (seed) => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ts-agy-stagger-"));
+    const agyHome = path.join(tmpRoot, "agy-home");
+    try {
+      const store = new AccountProfileStore({
+        baseHome: agyHome,
+        profilesRoot: path.join(tmpRoot, "agy-profiles"),
+        registryPath: path.join(tmpRoot, "agy-accounts.json"),
+      });
+      store.upsertAccount({ id: "acc_1" }, { makeDefault: true });
+      store.upsertAccount({ id: "acc_2" });
+      store.upsertAccount({ id: "acc_3" });
+      store.upsertAccount({ id: "acc_4" });
+
+      let fakeNow = 1_700_000_000_000;
+      let inFlight = 0;
+      let maxConcurrent = 0;
+      const quotaOrder = [];
+      const probeOrder = [];
+      const delays = [];
+
+      const { spawner } = createMockHubAcpSpawner((msg, srv) => {
+        if (msg.method === "initialize") {
+          srv.send({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              protocolVersion: 1,
+              agentCapabilities: { sessionCapabilities: { close: {} } },
+            },
+          });
+        } else if (msg.method === "session/new") {
+          const cwd = String(srv.opts.cwd ?? "");
+          const matched = /acc_\d+/.exec(cwd)?.[0] ?? "acc_1";
+          probeOrder.push(matched);
+          inFlight += 1;
+          maxConcurrent = Math.max(maxConcurrent, inFlight);
+          setTimeout(() => {
+            inFlight -= 1;
+            srv.send({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                sessionId: `probe-${matched}`,
+                configOptions: [
+                  {
+                    id: "model",
+                    name: "Model",
+                    currentValue: "gemini-3.1-pro",
+                    options: [{ value: "gemini-3.1-pro", name: "Gemini 3.1 Pro" }],
+                  },
+                ],
+              },
+            });
+          }, 10);
+        } else if (msg.method === "session/close") {
+          srv.send({ jsonrpc: "2.0", id: msg.id, result: {} });
+        }
+      });
+
+      const mgr = new AgyAcpRuntimeManager({
+        hubMode: true,
+        agyHome,
+        hubBinaryPathOverride: "/usr/local/bin/agy",
+        now: () => fakeNow,
+        random: makeRng(seed),
+        sleep: async (ms) => {
+          delays.push(ms);
+          fakeNow += ms;
+        },
+        execVersionCheck: async (_nodeId, binary) => ({
+          installed: true,
+          version: "1.6.0",
+          binaryPath: binary,
+        }),
+        spawner,
+        execQuotaCheck: async (cacheKey) => {
+          const accId = cacheKey.split(":")[1] ?? "default";
+          quotaOrder.push(accId);
+          inFlight += 1;
+          maxConcurrent = Math.max(maxConcurrent, inFlight);
+          await new Promise((r) => setTimeout(r, 10));
+          inFlight -= 1;
+          return {
+            exitCode: 0,
+            output: `${JSON.stringify({
+              status: "SUCCESS",
+              command: {
+                name: "usage",
+                data: {
+                  groups: [
+                    {
+                      name: "Gemini Models",
+                      buckets: [{ id: "g-5h", name: "5h", window: "5h", remaining_fraction: 0.8 }],
+                    },
+                  ],
+                },
+              },
+            })}\n__STUDIO_EMAIL__=${accId}@example.com\n`,
+          };
+        },
+      });
+
+      try {
+        // 1. Uncached getAllHubQuotas runs default synchronously & queues 3 others
+        const qSnap = await mgr.getAllHubQuotas(false);
+        assert.deepEqual(Object.keys(qSnap), ["acc_1"]);
+        assert.equal(quotaOrder[0], "acc_1");
+        assert.equal(mgr.getPendingBackgroundRefreshCount("quota"), 3);
+        await mgr.waitForBackgroundRefreshes();
+        assert.equal(quotaOrder.length, 4);
+        assert.equal(mgr.getPendingBackgroundRefreshCount("quota"), 0);
+        assert.equal(maxConcurrent, 1);
+        const eagerQuotaDelays = delays.splice(0);
+        assert.equal(eagerQuotaDelays.length, 3);
+        for (const d of eagerQuotaDelays) {
+          assert.ok(
+            d >= AGY_STAGGER_EAGER_MIN_MS && d <= AGY_STAGGER_EAGER_MAX_MS,
+            `expected eager quota delay ${d} in [${AGY_STAGGER_EAGER_MIN_MS}, ${AGY_STAGGER_EAGER_MAX_MS}]`,
+          );
+        }
+
+        // 2. Uncached probeHub runs default synchronously & queues 3 others
+        await mgr.probeHub(false);
+        assert.equal(probeOrder[0], "acc_1");
+        assert.equal(mgr.getPendingBackgroundRefreshCount("probe"), 3);
+        await mgr.waitForBackgroundRefreshes();
+        assert.equal(probeOrder.length, 4);
+        assert.equal(maxConcurrent, 1);
+        const eagerProbeDelays = delays.splice(0);
+        assert.equal(eagerProbeDelays.length, 3);
+        for (const d of eagerProbeDelays) {
+          assert.ok(
+            d >= AGY_STAGGER_EAGER_MIN_MS && d <= AGY_STAGGER_EAGER_MAX_MS,
+            `expected eager probe delay ${d} in [${AGY_STAGGER_EAGER_MIN_MS}, ${AGY_STAGGER_EAGER_MAX_MS}]`,
+          );
+        }
+
+        // 3. Advance past max inactive TTL so all 4 are stale -> stale stagger delays (45s–150s)
+        fakeNow += 3 * 60 * 60_000;
+        await mgr.getAllHubQuotas(false);
+        await mgr.waitForBackgroundRefreshes();
+        const staleDelays = delays.splice(0);
+        assert.equal(staleDelays.length, 3);
+        for (const d of staleDelays) {
+          assert.ok(
+            d >= AGY_STAGGER_STALE_MIN_MS && d <= AGY_STAGGER_STALE_MAX_MS,
+            `expected stale quota delay ${d} in [${AGY_STAGGER_STALE_MIN_MS}, ${AGY_STAGGER_STALE_MAX_MS}]`,
+          );
+        }
+        assert.equal(maxConcurrent, 1);
+      } finally {
+        await mgr.shutdownAll();
+      }
+      return { quotaTail: quotaOrder.slice(1, 4), probeTail: probeOrder.slice(1, 4) };
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  };
+
+  const orders = new Set();
+  for (const seed of [1, 2, 3, 4, 5, 11, 17, 29]) {
+    const res = await runScenario(seed);
+    orders.add(res.quotaTail.join(","));
+  }
+  assert.ok(orders.size >= 2, `expected shuffled account orders across seeds, got ${[...orders]}`);
+});
+
+test("Hub AGY legacy lockstep cache desyncs on load, persists jitter units across restarts, and expires accounts separately", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ts-agy-lockstep-"));
+  const agyHome = path.join(tmpRoot, "agy-home");
+  const cacheFilePath = path.join(tmpRoot, "agy-cache.json");
+  const T = 1_700_000_000_000;
+
+  try {
+    const store = new AccountProfileStore({
+      baseHome: agyHome,
+      profilesRoot: path.join(tmpRoot, "agy-profiles"),
+      registryPath: path.join(tmpRoot, "agy-accounts.json"),
+    });
+    const ids = ["acc_1", "acc_2", "acc_3", "acc_4"];
+    store.upsertAccount({ id: "acc_1" }, { makeDefault: true });
+    for (const id of ids.slice(1)) store.upsertAccount({ id });
+
+    // Seed legacy cache where all 4 accounts share identical fetchedAt and lack jitterUnit fields
+    const nodes = {};
+    for (const id of ids) {
+      nodes[`__hub__:${id}`] = {
+        accountEmail: `${id}@example.com`,
+        status: {
+          nodeId: `__hub__:${id}`,
+          online: true,
+          installed: true,
+          versionSupported: true,
+          authenticated: true,
+          accountEmail: `${id}@example.com`,
+          models: [{ id: "gemini-3.1-pro", label: "Gemini 3.1 Pro" }],
+          thinkingLevels: [],
+          modes: [],
+          supportsListSessions: false,
+          hubMode: true,
+          accountId: id,
+          fetchedAt: T,
+        },
+        quota: {
+          nodeId: `__hub__:${id}`,
+          accountId: id,
+          available: true,
+          accountEmail: `${id}@example.com`,
+          groups: [
+            {
+              name: "Gemini Models",
+              buckets: [{ id: "g-5h", name: "5h", window: "5h", remainingFraction: 0.9 }],
+            },
+          ],
+          fetchedAt: T,
+        },
+      };
+    }
+    fs.writeFileSync(cacheFilePath, JSON.stringify({ version: 1, nodes }), "utf8");
+
+    let fakeNow = T + 10_000;
+    const quotaCalls = [];
+    const probeCalls = [];
+
+    const { spawner } = createMockHubAcpSpawner((msg, srv) => {
+      if (msg.method === "initialize") {
+        srv.send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { close: {} } } },
+        });
+      } else if (msg.method === "session/new") {
+        const matched = /acc_\d+/.exec(String(srv.opts.cwd ?? ""))?.[0] ?? "acc_1";
+        probeCalls.push(matched);
+        srv.send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            sessionId: `p-${matched}`,
+            configOptions: [
+              {
+                id: "model",
+                name: "Model",
+                currentValue: "gemini-3.1-pro",
+                options: [{ value: "gemini-3.1-pro", name: "Gemini 3.1 Pro" }],
+              },
+            ],
+          },
+        });
+      } else if (msg.method === "session/close") {
+        srv.send({ jsonrpc: "2.0", id: msg.id, result: {} });
+      }
+    });
+
+    const mgr1 = new AgyAcpRuntimeManager({
+      hubMode: true,
+      agyHome,
+      cacheFilePath,
+      hubBinaryPathOverride: "/usr/local/bin/agy",
+      now: () => fakeNow,
+      random: () => 0.5,
+      sleep: async () => {},
+      spawner,
+      execVersionCheck: async (_nodeId, binary) => ({
+        installed: true,
+        version: "1.6.0",
+        binaryPath: binary,
+      }),
+      execQuotaCheck: async (cacheKey) => {
+        const accId = cacheKey.split(":")[1] ?? "default";
+        quotaCalls.push(accId);
+        return {
+          exitCode: 0,
+          output: `${JSON.stringify({
+            status: "SUCCESS",
+            command: {
+              name: "usage",
+              data: {
+                groups: [
+                  {
+                    name: "Gemini Models",
+                    buckets: [{ id: "g-5h", name: "5h", window: "5h", remaining_fraction: 0.9 }],
+                  },
+                ],
+              },
+            },
+          })}\n__STUDIO_EMAIL__=${accId}@example.com\n`,
+        };
+      },
+    });
+
+    let persistedAfterDesync;
+    try {
+      persistedAfterDesync = JSON.parse(fs.readFileSync(cacheFilePath, "utf8"));
+      const qUnits = ids.map((id) => persistedAfterDesync.nodes[`__hub__:${id}`].quotaJitterUnit);
+      const pUnits = ids.map((id) => persistedAfterDesync.nodes[`__hub__:${id}`].probeJitterUnit);
+      for (const u of [...qUnits, ...pUnits]) {
+        assert.ok(typeof u === "number" && u >= 0 && u < 1, `expected persisted jitter unit, got ${u}`);
+      }
+      assert.equal(new Set(qUnits).size, 4);
+      assert.equal(new Set(pUnits).size, 4);
+
+      // Step through inactive TTL window in 10m increments — inactive accounts should expire separately
+      const inactiveRefetchSnapshots = [];
+      for (const mins of [40, 50, 60, 70, 80, 90, 100, 110]) {
+        fakeNow = T + mins * 60_000;
+        quotaCalls.length = 0;
+        probeCalls.length = 0;
+        await mgr1.getAllHubQuotas(false);
+        await mgr1.waitForBackgroundRefreshes();
+        await mgr1.probeHub(false);
+        await mgr1.waitForBackgroundRefreshes();
+        const inactiveRefetched = quotaCalls.filter((id) => id !== "acc_1");
+        if (inactiveRefetched.length > 0) {
+          inactiveRefetchSnapshots.push({ mins, count: inactiveRefetched.length });
+        }
+      }
+      // Must NOT expire all 3 inactive accounts in one single tick
+      assert.ok(
+        inactiveRefetchSnapshots.length >= 2,
+        `expected staggered expirations across ticks, got ${JSON.stringify(inactiveRefetchSnapshots)}`,
+      );
+      assert.ok(
+        inactiveRefetchSnapshots.every((s) => s.count < 3),
+        `expected no tick to expire all 3 inactive accounts at once, got ${JSON.stringify(inactiveRefetchSnapshots)}`,
+      );
+
+      // Verify probe TTL bounds constants align with our test assumptions
+      assert.ok(AGY_QUOTA_INACTIVE_MAX_TTL_MS > AGY_QUOTA_INACTIVE_MIN_TTL_MS);
+      assert.ok(AGY_PROBE_INACTIVE_MAX_TTL_MS > AGY_PROBE_INACTIVE_MIN_TTL_MS);
+    } finally {
+      await mgr1.shutdownAll();
+    }
+
+    // Restart with fresh manager: jitter units on disk remain preserved identically
+    const beforeMgr2 = JSON.parse(fs.readFileSync(cacheFilePath, "utf8"));
+    const mgr2 = new AgyAcpRuntimeManager({
+      hubMode: true,
+      agyHome,
+      cacheFilePath,
+      now: () => fakeNow,
+      random: () => 0.99,
+      sleep: async () => {},
+    });
+    try {
+      const afterMgr2 = JSON.parse(fs.readFileSync(cacheFilePath, "utf8"));
+      for (const id of ids) {
+        assert.equal(
+          afterMgr2.nodes[`__hub__:${id}`].quotaJitterUnit,
+          beforeMgr2.nodes[`__hub__:${id}`].quotaJitterUnit,
+        );
+        assert.equal(
+          afterMgr2.nodes[`__hub__:${id}`].probeJitterUnit,
+          beforeMgr2.nodes[`__hub__:${id}`].probeJitterUnit,
+        );
+      }
+    } finally {
+      await mgr2.shutdownAll();
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("Hub AGY shutdownAll cancels pending staggered background refreshes immediately", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ts-agy-shutdown-"));
+  const agyHome = path.join(tmpRoot, "agy-home");
+  try {
+    const store = new AccountProfileStore({
+      baseHome: agyHome,
+      profilesRoot: path.join(tmpRoot, "agy-profiles"),
+      registryPath: path.join(tmpRoot, "agy-accounts.json"),
+    });
+    store.upsertAccount({ id: "acc_1" }, { makeDefault: true });
+    store.upsertAccount({ id: "acc_2" });
+    store.upsertAccount({ id: "acc_3" });
+    store.upsertAccount({ id: "acc_4" });
+
+    const calls = [];
+    const mgr = new AgyAcpRuntimeManager({
+      hubMode: true,
+      agyHome,
+      execQuotaCheck: async (cacheKey) => {
+        const accId = cacheKey.split(":")[1] ?? "default";
+        calls.push(accId);
+        return {
+          exitCode: 0,
+          output: `${JSON.stringify({
+            status: "SUCCESS",
+            command: {
+              name: "usage",
+              data: {
+                groups: [
+                  {
+                    name: "Gemini Models",
+                    buckets: [{ id: "g-5h", name: "5h", window: "5h", remaining_fraction: 0.9 }],
+                  },
+                ],
+              },
+            },
+          })}\n__STUDIO_EMAIL__=${accId}@example.com\n`,
+        };
+      },
+    });
+
+    await mgr.getAllHubQuotas(false);
+    assert.deepEqual(calls, ["acc_1"]);
+    assert.equal(mgr.getPendingBackgroundRefreshCount("quota"), 3);
+
+    const startedAt = Date.now();
+    await mgr.shutdownAll();
+    const elapsed = Date.now() - startedAt;
+    assert.ok(elapsed < 1_000, `expected shutdownAll to cancel pending stagger sleep fast, took ${elapsed}ms`);
+    assert.deepEqual(calls, ["acc_1"]);
+    assert.equal(mgr.getPendingBackgroundRefreshCount(), 0);
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

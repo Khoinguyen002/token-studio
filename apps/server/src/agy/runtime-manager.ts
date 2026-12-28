@@ -105,14 +105,51 @@ import {
   JsonRpcAcpConnection,
   type AcpStreamSpawner,
 } from "./transport.js";
+import {
+  AGY_PROBE_ACTIVE_JITTER_MS,
+  AGY_PROBE_ACTIVE_TTL_MS,
+  AGY_PROBE_INACTIVE_MAX_TTL_MS,
+  AGY_PROBE_INACTIVE_MIN_TTL_MS,
+  AGY_QUOTA_ACTIVE_JITTER_MS,
+  AGY_QUOTA_ACTIVE_TTL_MS,
+  AGY_QUOTA_INACTIVE_MAX_TTL_MS,
+  AGY_QUOTA_INACTIVE_MIN_TTL_MS,
+  AGY_QUOTA_INACTIVE_TTL_MS,
+  AGY_STAGGER_EAGER_MAX_MS,
+  AGY_STAGGER_EAGER_MIN_MS,
+  AGY_STAGGER_SAME_ACCOUNT_MAX_MS,
+  AGY_STAGGER_SAME_ACCOUNT_MIN_MS,
+  AGY_STAGGER_STALE_MAX_MS,
+  AGY_STAGGER_STALE_MIN_MS,
+  buildStratifiedJitterUnits,
+  clampUnit,
+  computeJitteredTtlMs,
+  pickRandomDelayMs,
+  pickSpreadJitterUnit,
+  shuffleInPlace,
+} from "./stagger.js";
+
+export {
+  AGY_PROBE_ACTIVE_JITTER_MS,
+  AGY_PROBE_ACTIVE_TTL_MS,
+  AGY_PROBE_INACTIVE_MAX_TTL_MS,
+  AGY_PROBE_INACTIVE_MIN_TTL_MS,
+  AGY_QUOTA_ACTIVE_JITTER_MS,
+  AGY_QUOTA_ACTIVE_TTL_MS,
+  AGY_QUOTA_INACTIVE_MAX_TTL_MS,
+  AGY_QUOTA_INACTIVE_MIN_TTL_MS,
+  AGY_QUOTA_INACTIVE_TTL_MS,
+  AGY_STAGGER_EAGER_MAX_MS,
+  AGY_STAGGER_EAGER_MIN_MS,
+  AGY_STAGGER_STALE_MAX_MS,
+  AGY_STAGGER_STALE_MIN_MS,
+};
 
 const execFileAsync = promisify(execFile);
 const HUB_CACHE_KEY = "__hub__";
 const HUB_LOGIN_TIMEOUT_MS = 10 * 60_000;
 
-const PROBE_CACHE_TTL_MS = 10 * 60_000;
-export const AGY_QUOTA_ACTIVE_TTL_MS = 5 * 60_000;
-export const AGY_QUOTA_INACTIVE_TTL_MS = 60 * 60_000;
+const PROBE_CACHE_TTL_MS = AGY_PROBE_ACTIVE_TTL_MS;
 export const AGY_RECENT_ACCOUNT_WINDOW_MS = 60 * 60_000;
 const QUOTA_CACHE_TTL_MS = AGY_QUOTA_ACTIVE_TTL_MS;
 const QUOTA_ERROR_CACHE_TTL_MS = 15_000;
@@ -273,6 +310,10 @@ export interface AgyRuntimeManagerOptions {
   getRecentAccountIds?: (sinceMs: number) => Iterable<string>;
   /** Optional clock override for deterministic tests. */
   now?: () => number;
+  /** Optional PRNG override for deterministic jitter/shuffle tests. */
+  random?: () => number;
+  /** Optional cancellable sleep override for deterministic stagger tests. */
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   /** Optional overrides for testing without a live sf hub. */
   spawner?: AcpStreamSpawner;
   resolveNodeAbsCwd?: (nodeId: string, projectPath: string) => Promise<string>;
@@ -350,6 +391,8 @@ export class AgyAcpRuntimeManager {
   private readonly cacheFilePath?: string;
   private readonly getRecentAccountIds?: (sinceMs: number) => Iterable<string>;
   private readonly now: () => number;
+  private readonly random: () => number;
+  private readonly customSleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly accountLastUsedAt = new Map<string, number>();
   private readonly spawner?: AcpStreamSpawner;
   private readonly customResolveAbsCwd?: AgyRuntimeManagerOptions["resolveNodeAbsCwd"];
@@ -364,10 +407,32 @@ export class AgyAcpRuntimeManager {
   /** Durable per-session artifact cache surviving idle slot sweeps & account-switch recycles. */
   private readonly sessionArtifacts = new Map<string, Map<string, AgyNativeArtifact>>();
   private readonly absCwdCache = new Map<string, string>();
-  private readonly probeCache = new Map<string, { expiresAt: number; status: AgyNodeStatus }>();
+  private readonly probeCache = new Map<
+    string,
+    { expiresAt: number; status: AgyNodeStatus; jitterUnit?: number }
+  >();
   private readonly probeInFlight = new Map<string, Promise<AgyNodeStatus>>();
-  private readonly quotaCache = new Map<string, { expiresAt: number; quota: AgyNodeQuota }>();
+  private readonly quotaCache = new Map<
+    string,
+    { expiresAt: number; quota: AgyNodeQuota; jitterUnit?: number }
+  >();
   private readonly quotaInFlight = new Map<string, Promise<AgyNodeQuota>>();
+  private readonly bgRefreshQueue = new Map<
+    string,
+    {
+      kind: "quota" | "probe";
+      accountId: string;
+      force: boolean;
+      priority: "uncached" | "force" | "stale";
+      enqueuedAt: number;
+    }
+  >();
+  private bgRefreshWorkerPromise: Promise<void> | null = null;
+  private bgRefreshActiveKey: string | null = null;
+  private bgRefreshAbortController: AbortController | null = null;
+  private lastHubOutboundCompletedAt = 0;
+  private lastHubOutboundAccountId: string | null = null;
+  private disposed = false;
   /** Absolute `agy` path discovered on a node (no override set), per node. */
   private readonly discoveredBinary = new Map<string, string>();
   /** Login-shell PATH discovered on a POSIX node so `agy acp` and its MCP servers find `npx`/`node`. */
@@ -410,6 +475,8 @@ export class AgyAcpRuntimeManager {
     this.cacheFilePath = opts.cacheFilePath;
     this.getRecentAccountIds = opts.getRecentAccountIds;
     this.now = opts.now ?? (() => Date.now());
+    this.random = opts.random ?? Math.random;
+    this.customSleep = opts.sleep;
     this.spawner =
       opts.spawner ??
       (this.hubMode
@@ -639,11 +706,28 @@ export class AgyAcpRuntimeManager {
       const nodes = (parsed as { nodes?: unknown }).nodes;
       if (!nodes || typeof nodes !== "object" || Array.isArray(nodes)) return;
 
+      const missingProbeKeys: string[] = [];
+      const missingQuotaKeys: string[] = [];
+
       for (const [rawNodeId, rawEntry] of Object.entries(nodes as Record<string, unknown>)) {
         if (!rawEntry || typeof rawEntry !== "object") continue;
         // Migrate legacy single-account "__hub__" cache entry to "__hub__:default"
         const nodeId = rawNodeId === HUB_CACHE_KEY ? `${HUB_CACHE_KEY}:default` : rawNodeId;
-        const entry = rawEntry as { status?: unknown; quota?: unknown; accountEmail?: unknown };
+        const entry = rawEntry as {
+          status?: unknown;
+          quota?: unknown;
+          accountEmail?: unknown;
+          probeJitterUnit?: unknown;
+          quotaJitterUnit?: unknown;
+        };
+        const probeJitterUnit =
+          typeof entry.probeJitterUnit === "number" && Number.isFinite(entry.probeJitterUnit)
+            ? clampUnit(entry.probeJitterUnit)
+            : undefined;
+        const quotaJitterUnit =
+          typeof entry.quotaJitterUnit === "number" && Number.isFinite(entry.quotaJitterUnit)
+            ? clampUnit(entry.quotaJitterUnit)
+            : undefined;
 
         let parsedStatus: AgyNodeStatus | undefined;
         if (entry.status !== undefined) {
@@ -653,7 +737,11 @@ export class AgyAcpRuntimeManager {
             this.probeCache.set(nodeId, {
               expiresAt: res.data.fetchedAt + PROBE_CACHE_TTL_MS,
               status: res.data,
+              ...(probeJitterUnit !== undefined ? { jitterUnit: probeJitterUnit } : {}),
             });
+            if (this.hubMode && nodeId.startsWith(`${HUB_CACHE_KEY}:`) && probeJitterUnit === undefined) {
+              missingProbeKeys.push(nodeId);
+            }
           }
         }
 
@@ -665,7 +753,11 @@ export class AgyAcpRuntimeManager {
             this.quotaCache.set(nodeId, {
               expiresAt: res.data.fetchedAt + QUOTA_CACHE_TTL_MS,
               quota: res.data,
+              ...(quotaJitterUnit !== undefined ? { jitterUnit: quotaJitterUnit } : {}),
             });
+            if (this.hubMode && nodeId.startsWith(`${HUB_CACHE_KEY}:`) && quotaJitterUnit === undefined) {
+              missingQuotaKeys.push(nodeId);
+            }
           }
         }
 
@@ -679,6 +771,49 @@ export class AgyAcpRuntimeManager {
             parsedStatus.accountEmail = email;
           }
         }
+      }
+
+      let desynced = false;
+      if (this.hubMode && missingProbeKeys.length > 0) {
+        const units = buildStratifiedJitterUnits(missingProbeKeys.length, this.random);
+        for (let i = 0; i < missingProbeKeys.length; i += 1) {
+          const key = missingProbeKeys[i]!;
+          const unit = units[i]!;
+          const entry = this.probeCache.get(key);
+          if (entry) {
+            entry.jitterUnit = unit;
+            entry.expiresAt =
+              entry.status.fetchedAt +
+              computeJitteredTtlMs(
+                AGY_PROBE_INACTIVE_MIN_TTL_MS,
+                AGY_PROBE_INACTIVE_MAX_TTL_MS,
+                unit,
+              );
+            desynced = true;
+          }
+        }
+      }
+      if (this.hubMode && missingQuotaKeys.length > 0) {
+        const units = buildStratifiedJitterUnits(missingQuotaKeys.length, this.random);
+        for (let i = 0; i < missingQuotaKeys.length; i += 1) {
+          const key = missingQuotaKeys[i]!;
+          const unit = units[i]!;
+          const entry = this.quotaCache.get(key);
+          if (entry) {
+            entry.jitterUnit = unit;
+            entry.expiresAt =
+              entry.quota.fetchedAt +
+              computeJitteredTtlMs(
+                AGY_QUOTA_INACTIVE_MIN_TTL_MS,
+                AGY_QUOTA_INACTIVE_MAX_TTL_MS,
+                unit,
+              );
+            desynced = true;
+          }
+        }
+      }
+      if (desynced) {
+        this.persistCache();
       }
     } catch (err) {
       this.loggerBus?.warn(
@@ -699,18 +834,32 @@ export class AgyAcpRuntimeManager {
       ]);
       const nodes: Record<
         string,
-        { status?: AgyNodeStatus; quota?: AgyNodeQuota; accountEmail?: string }
+        {
+          status?: AgyNodeStatus;
+          quota?: AgyNodeQuota;
+          accountEmail?: string;
+          probeJitterUnit?: number;
+          quotaJitterUnit?: number;
+        }
       > = {};
       for (const nodeId of nodeIds) {
-        const probe = this.probeCache.get(nodeId)?.status;
+        const probeEntry = this.probeCache.get(nodeId);
+        const probe = probeEntry?.status;
         const status = probe?.installed && probe?.authenticated ? probe : undefined;
-        const quotaEntry = this.quotaCache.get(nodeId)?.quota;
+        const quotaCached = this.quotaCache.get(nodeId);
+        const quotaEntry = quotaCached?.quota;
         const quota = quotaEntry?.available ? quotaEntry : undefined;
         const accountEmail = this.discoveredEmail.get(nodeId);
         if (!status && !quota && !accountEmail) continue;
         nodes[nodeId] = {
           ...(status ? { status } : {}),
+          ...(status && typeof probeEntry?.jitterUnit === "number" && Number.isFinite(probeEntry.jitterUnit)
+            ? { probeJitterUnit: clampUnit(probeEntry.jitterUnit) }
+            : {}),
           ...(quota ? { quota } : {}),
+          ...(quota && typeof quotaCached?.jitterUnit === "number" && Number.isFinite(quotaCached.jitterUnit)
+            ? { quotaJitterUnit: clampUnit(quotaCached.jitterUnit) }
+            : {}),
           ...(accountEmail ? { accountEmail } : {}),
         };
       }
@@ -1155,50 +1304,74 @@ export class AgyAcpRuntimeManager {
     if (!this.hubMode) {
       return this.probeNode(HUB_CACHE_KEY, force);
     }
+    return this.probeHubInternal(HUB_CACHE_KEY, force, accountId);
+  }
+
+  async probeNode(nodeId: string, force = false, accountId?: string): Promise<AgyNodeStatus> {
+    if (this.hubMode) {
+      return this.probeHubInternal(nodeId, force, accountId);
+    }
+    return this.probeSingleKey(nodeId, force);
+  }
+
+  private async probeHubInternal(
+    nodeId: string,
+    force = false,
+    accountId?: string,
+  ): Promise<AgyNodeStatus> {
     const registered = this.profileStore.listAccounts();
     const targetAccountId = accountId
       ? this.profileStore.resolveAccountId(accountId)
       : (this.profileStore.getDefaultAccountId() ?? "default");
 
-    if (!accountId && registered.length > 1) {
-      await Promise.all(
-        registered.map((rec) =>
-          this.probeSingleKey(`${HUB_CACHE_KEY}:${rec.id}`, force, rec.id).catch(() => null),
-        ),
-      );
-    }
-    const res = await this.probeSingleKey(`${HUB_CACHE_KEY}:${targetAccountId}`, force, targetAccountId);
-    return this.attachHubAccountMetadata(res, HUB_CACHE_KEY, targetAccountId);
-  }
+    const res = await this.probeSingleKey(
+      `${HUB_CACHE_KEY}:${targetAccountId}`,
+      force,
+      targetAccountId,
+      { treatAsSelected: Boolean(accountId) },
+    );
 
-  async probeNode(nodeId: string, force = false, accountId?: string): Promise<AgyNodeStatus> {
-    if (this.hubMode) {
-      const targetAccountId = accountId
-        ? this.profileStore.resolveAccountId(accountId)
-        : (this.profileStore.getDefaultAccountId() ?? "default");
-      const registered = this.profileStore.listAccounts();
-      if (!accountId && registered.length > 1) {
-        await Promise.all(
-          registered.map((rec) =>
-            this.probeSingleKey(`${HUB_CACHE_KEY}:${rec.id}`, force, rec.id).catch(() => null),
-          ),
-        );
+    if (!accountId && registered.length > 1) {
+      const now = this.now();
+      const otherDue = registered.filter(
+        (rec) => rec.id !== targetAccountId && (force || !this.isHubProbeFresh(rec.id, now, false)),
+      );
+      shuffleInPlace(otherDue, this.random);
+      for (const rec of otherDue) {
+        const cached = this.probeCache.get(`${HUB_CACHE_KEY}:${rec.id}`);
+        const hasCachedAuthProbe = Boolean(cached?.status.installed && cached.status.authenticated);
+        this.enqueueHubBackgroundRefresh({
+          kind: "probe",
+          accountId: rec.id,
+          force,
+          priority: !hasCachedAuthProbe ? "uncached" : force ? "force" : "stale",
+          enqueuedAt: now,
+        });
       }
-      const res = await this.probeSingleKey(`${HUB_CACHE_KEY}:${targetAccountId}`, force, targetAccountId);
-      return this.attachHubAccountMetadata(res, nodeId, targetAccountId);
     }
-    return this.probeSingleKey(nodeId, force);
+
+    return this.attachHubAccountMetadata(res, nodeId, targetAccountId);
   }
 
   private async probeSingleKey(
     key: string,
     force = false,
     hubAccountId?: string,
+    opts?: { treatAsSelected?: boolean },
   ): Promise<AgyNodeStatus> {
-    const now = Date.now();
+    const now = this.now();
     const cached = this.probeCache.get(key);
-    if (!force && cached && now < cached.expiresAt) {
-      return cached.status;
+    if (!force && cached) {
+      const fresh =
+        this.hubMode && hubAccountId && cached.status.installed && cached.status.authenticated
+          ? this.isHubProbeFresh(hubAccountId, now, opts?.treatAsSelected ?? false)
+          : now < cached.expiresAt;
+      if (fresh) {
+        return cached.status;
+      }
+    }
+    if (this.hubMode && hubAccountId && this.bgRefreshActiveKey !== `probe:${hubAccountId}`) {
+      this.bgRefreshQueue.delete(`probe:${hubAccountId}`);
     }
     if (force) {
       await this.recycleNodeSlots(key, "probe_refresh");
@@ -1220,7 +1393,7 @@ export class AgyAcpRuntimeManager {
     alreadyRecycled = false,
     hubAccountId?: string,
   ): Promise<AgyNodeStatus> {
-    const fetchedAt = Date.now();
+    const fetchedAt = this.now();
     const resolvedHubAccountId = this.hubMode
       ? (hubAccountId ?? this.extractAccountIdFromCacheKey(nodeId))
       : undefined;
@@ -1408,7 +1581,14 @@ export class AgyAcpRuntimeManager {
             prevStatus.tier?.name !== status.tier?.name ||
             modelIdSignature(prevStatus.models) !== modelIdSignature(status.models)),
       );
-      this.probeCache.set(nodeId, { expiresAt: fetchedAt + PROBE_CACHE_TTL_MS, status });
+      if (this.hubMode && resolvedHubAccountId) {
+        const isActive = this.isHubAccountActiveOrRecent(resolvedHubAccountId, fetchedAt, false);
+        const jitterUnit = this.rollHubJitterUnit("probe", nodeId, fetchedAt, isActive);
+        const ttl = this.getProbeCacheTtlMs(resolvedHubAccountId, fetchedAt, false, jitterUnit);
+        this.probeCache.set(nodeId, { expiresAt: fetchedAt + ttl, status, jitterUnit });
+      } else {
+        this.probeCache.set(nodeId, { expiresAt: fetchedAt + PROBE_CACHE_TTL_MS, status });
+      }
       if (statusChanged) {
         const cachedQuota = this.quotaCache.get(nodeId)?.quota;
         if (!cachedQuota || cachedQuota.fetchedAt < fetchedAt) {
@@ -1465,6 +1645,9 @@ export class AgyAcpRuntimeManager {
       return status;
     } finally {
       conn?.close();
+      if (this.hubMode && resolvedHubAccountId) {
+        this.recordHubOutboundComplete(resolvedHubAccountId);
+      }
     }
   }
 
@@ -1501,11 +1684,321 @@ export class AgyAcpRuntimeManager {
     accountId: string | undefined,
     now: number,
     treatAsSelected = false,
+    jitterUnit?: number,
   ): number {
     if (!this.hubMode || !accountId) return AGY_QUOTA_ACTIVE_TTL_MS;
-    return this.isHubAccountActiveOrRecent(accountId, now, treatAsSelected)
-      ? AGY_QUOTA_ACTIVE_TTL_MS
-      : AGY_QUOTA_INACTIVE_TTL_MS;
+    const isActive = this.isHubAccountActiveOrRecent(accountId, now, treatAsSelected);
+    if (jitterUnit === undefined) {
+      return isActive ? AGY_QUOTA_ACTIVE_TTL_MS : AGY_QUOTA_INACTIVE_TTL_MS;
+    }
+    return isActive
+      ? computeJitteredTtlMs(
+          AGY_QUOTA_ACTIVE_TTL_MS,
+          AGY_QUOTA_ACTIVE_TTL_MS + AGY_QUOTA_ACTIVE_JITTER_MS,
+          jitterUnit,
+        )
+      : computeJitteredTtlMs(
+          AGY_QUOTA_INACTIVE_MIN_TTL_MS,
+          AGY_QUOTA_INACTIVE_MAX_TTL_MS,
+          jitterUnit,
+        );
+  }
+
+  private getProbeCacheTtlMs(
+    accountId: string | undefined,
+    now: number,
+    treatAsSelected = false,
+    jitterUnit?: number,
+  ): number {
+    if (!this.hubMode || !accountId) return PROBE_CACHE_TTL_MS;
+    const isActive = this.isHubAccountActiveOrRecent(accountId, now, treatAsSelected);
+    if (jitterUnit === undefined) {
+      return isActive ? AGY_PROBE_ACTIVE_TTL_MS : AGY_PROBE_INACTIVE_MIN_TTL_MS;
+    }
+    return isActive
+      ? computeJitteredTtlMs(
+          AGY_PROBE_ACTIVE_TTL_MS,
+          AGY_PROBE_ACTIVE_TTL_MS + AGY_PROBE_ACTIVE_JITTER_MS,
+          jitterUnit,
+        )
+      : computeJitteredTtlMs(
+          AGY_PROBE_INACTIVE_MIN_TTL_MS,
+          AGY_PROBE_INACTIVE_MAX_TTL_MS,
+          jitterUnit,
+        );
+  }
+
+  private isHubQuotaFresh(
+    accountId: string,
+    now: number,
+    treatAsSelected = false,
+  ): boolean {
+    const cached = this.quotaCache.get(this.cacheKeyFor(HUB_CACHE_KEY, accountId));
+    if (!cached) return false;
+    if (!cached.quota.available) return now < cached.expiresAt;
+    const ttl = this.getQuotaCacheTtlMs(accountId, now, treatAsSelected, cached.jitterUnit);
+    return now - cached.quota.fetchedAt < ttl;
+  }
+
+  private isHubProbeFresh(
+    accountId: string,
+    now: number,
+    treatAsSelected = false,
+  ): boolean {
+    const cached = this.probeCache.get(this.cacheKeyFor(HUB_CACHE_KEY, accountId));
+    if (!cached) return false;
+    if (!cached.status.installed || !cached.status.authenticated) return now < cached.expiresAt;
+    const ttl = this.getProbeCacheTtlMs(accountId, now, treatAsSelected, cached.jitterUnit);
+    return now - cached.status.fetchedAt < ttl;
+  }
+
+  private rollHubJitterUnit(
+    kind: "quota" | "probe",
+    excludeKey: string,
+    now: number,
+    active: boolean,
+  ): number {
+    const minTtlMs =
+      kind === "quota"
+        ? active
+          ? AGY_QUOTA_ACTIVE_TTL_MS
+          : AGY_QUOTA_INACTIVE_MIN_TTL_MS
+        : active
+          ? AGY_PROBE_ACTIVE_TTL_MS
+          : AGY_PROBE_INACTIVE_MIN_TTL_MS;
+    const maxTtlMs =
+      kind === "quota"
+        ? active
+          ? AGY_QUOTA_ACTIVE_TTL_MS + AGY_QUOTA_ACTIVE_JITTER_MS
+          : AGY_QUOTA_INACTIVE_MAX_TTL_MS
+        : active
+          ? AGY_PROBE_ACTIVE_TTL_MS + AGY_PROBE_ACTIVE_JITTER_MS
+          : AGY_PROBE_INACTIVE_MAX_TTL_MS;
+
+    const existingExpiryTimesMs: number[] = [];
+    if (kind === "quota") {
+      for (const [k, entry] of this.quotaCache) {
+        if (k === excludeKey || !k.startsWith(`${HUB_CACHE_KEY}:`) || !entry.quota.available) {
+          continue;
+        }
+        existingExpiryTimesMs.push(entry.expiresAt);
+      }
+    } else {
+      for (const [k, entry] of this.probeCache) {
+        if (
+          k === excludeKey ||
+          !k.startsWith(`${HUB_CACHE_KEY}:`) ||
+          !entry.status.installed ||
+          !entry.status.authenticated
+        ) {
+          continue;
+        }
+        existingExpiryTimesMs.push(entry.expiresAt);
+      }
+    }
+    return pickSpreadJitterUnit(existingExpiryTimesMs, now, minTtlMs, maxTtlMs, this.random);
+  }
+
+  private recordHubOutboundComplete(accountId: string): void {
+    this.lastHubOutboundCompletedAt = this.now();
+    this.lastHubOutboundAccountId = accountId;
+  }
+
+  private isHubAccountRegistered(accountId: string): boolean {
+    const accounts = this.profileStore.listAccounts();
+    if (accounts.length === 0) return accountId === "default";
+    return accounts.some((rec) => rec.id === accountId);
+  }
+
+  private enqueueHubBackgroundRefresh(job: {
+    kind: "quota" | "probe";
+    accountId: string;
+    force: boolean;
+    priority: "uncached" | "force" | "stale";
+    enqueuedAt: number;
+  }): void {
+    if (this.disposed || !this.hubMode) return;
+    const key = `${job.kind}:${job.accountId}`;
+    if (this.bgRefreshActiveKey === key && !job.force) return;
+    const rank = (p: "uncached" | "force" | "stale"): number =>
+      p === "uncached" ? 0 : p === "force" ? 1 : 2;
+    const existing = this.bgRefreshQueue.get(key);
+    if (existing) {
+      existing.force = existing.force || job.force;
+      if (rank(job.priority) < rank(existing.priority)) {
+        existing.priority = job.priority;
+      }
+    } else {
+      this.bgRefreshQueue.set(key, { ...job });
+    }
+    this.startBgRefreshWorker();
+  }
+
+  private startBgRefreshWorker(): void {
+    if (this.bgRefreshWorkerPromise || this.disposed) return;
+    const p = this.runBgRefreshWorker().finally(() => {
+      this.bgRefreshActiveKey = null;
+      if (this.bgRefreshWorkerPromise === p) {
+        this.bgRefreshWorkerPromise = null;
+      }
+    });
+    this.bgRefreshWorkerPromise = p;
+  }
+
+  private pickNextBgRefreshJob(): {
+    key: string;
+    job: {
+      kind: "quota" | "probe";
+      accountId: string;
+      force: boolean;
+      priority: "uncached" | "force" | "stale";
+      enqueuedAt: number;
+    };
+  } | null {
+    const rank = (p: "uncached" | "force" | "stale"): number =>
+      p === "uncached" ? 0 : p === "force" ? 1 : 2;
+    let bestKey: string | null = null;
+    let bestRank = Number.POSITIVE_INFINITY;
+    for (const [k, job] of this.bgRefreshQueue) {
+      const r = rank(job.priority);
+      if (r < bestRank) {
+        bestRank = r;
+        bestKey = k;
+        if (r === 0) break;
+      }
+    }
+    if (!bestKey) return null;
+    const job = this.bgRefreshQueue.get(bestKey)!;
+    this.bgRefreshQueue.delete(bestKey);
+    return { key: bestKey, job };
+  }
+
+  private async sleepWithAbort(ms: number): Promise<void> {
+    if (ms <= 0 || this.disposed) return;
+    const ac = new AbortController();
+    this.bgRefreshAbortController = ac;
+    try {
+      if (this.customSleep) {
+        await this.customSleep(ms, ac.signal);
+      } else {
+        await new Promise<void>((resolve) => {
+          if (ac.signal.aborted) {
+            resolve();
+            return;
+          }
+          const onAbort = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+          const timer = setTimeout(() => {
+            ac.signal.removeEventListener("abort", onAbort);
+            resolve();
+          }, ms);
+          timer.unref?.();
+          ac.signal.addEventListener("abort", onAbort, { once: true });
+        });
+      }
+    } finally {
+      if (this.bgRefreshAbortController === ac) {
+        this.bgRefreshAbortController = null;
+      }
+    }
+  }
+
+  private async runBgRefreshWorker(): Promise<void> {
+    while (!this.disposed && this.bgRefreshQueue.size > 0) {
+      const picked = this.pickNextBgRefreshJob();
+      if (!picked) break;
+      const { key, job } = picked;
+      this.bgRefreshActiveKey = key;
+
+      if (!this.isHubAccountRegistered(job.accountId)) {
+        this.bgRefreshActiveKey = null;
+        continue;
+      }
+      if (!job.force) {
+        const now = this.now();
+        const fresh =
+          job.kind === "quota"
+            ? this.isHubQuotaFresh(job.accountId, now, false)
+            : this.isHubProbeFresh(job.accountId, now, false);
+        if (fresh) {
+          this.bgRefreshActiveKey = null;
+          continue;
+        }
+      }
+
+      const targetGapMs =
+        this.lastHubOutboundAccountId === job.accountId
+          ? pickRandomDelayMs(
+              AGY_STAGGER_SAME_ACCOUNT_MIN_MS,
+              AGY_STAGGER_SAME_ACCOUNT_MAX_MS,
+              this.random,
+            )
+          : job.priority === "uncached" || job.priority === "force"
+            ? pickRandomDelayMs(AGY_STAGGER_EAGER_MIN_MS, AGY_STAGGER_EAGER_MAX_MS, this.random)
+            : pickRandomDelayMs(AGY_STAGGER_STALE_MIN_MS, AGY_STAGGER_STALE_MAX_MS, this.random);
+
+      if (this.lastHubOutboundCompletedAt > 0) {
+        while (!this.disposed) {
+          const observedOutboundAt = this.lastHubOutboundCompletedAt;
+          const waitMs = Math.max(0, observedOutboundAt + targetGapMs - this.now());
+          if (waitMs <= 0) break;
+          await this.sleepWithAbort(waitMs);
+          if (this.disposed) break;
+          if (this.lastHubOutboundCompletedAt === observedOutboundAt) {
+            break;
+          }
+        }
+      }
+
+      if (this.disposed || !this.isHubAccountRegistered(job.accountId)) {
+        this.bgRefreshActiveKey = null;
+        continue;
+      }
+      if (!job.force) {
+        const now = this.now();
+        const fresh =
+          job.kind === "quota"
+            ? this.isHubQuotaFresh(job.accountId, now, false)
+            : this.isHubProbeFresh(job.accountId, now, false);
+        if (fresh) {
+          this.bgRefreshActiveKey = null;
+          continue;
+        }
+      }
+
+      try {
+        if (job.kind === "quota") {
+          await this.getHubQuota(job.force, job.accountId, { treatAsSelected: false });
+        } else {
+          await this.probeSingleKey(`${HUB_CACHE_KEY}:${job.accountId}`, job.force, job.accountId, {
+            treatAsSelected: false,
+          });
+        }
+      } catch {
+        // Background staggered refreshes never surface unhandled rejections
+      } finally {
+        this.bgRefreshActiveKey = null;
+      }
+    }
+  }
+
+  getPendingBackgroundRefreshCount(kind?: "quota" | "probe"): number {
+    let count = 0;
+    for (const job of this.bgRefreshQueue.values()) {
+      if (!kind || job.kind === kind) count += 1;
+    }
+    if (this.bgRefreshActiveKey && (!kind || this.bgRefreshActiveKey.startsWith(`${kind}:`))) {
+      count += 1;
+    }
+    return count;
+  }
+
+  async waitForBackgroundRefreshes(): Promise<void> {
+    while (this.bgRefreshWorkerPromise) {
+      await this.bgRefreshWorkerPromise;
+    }
   }
 
   invalidateQuotaCache(nodeId: string, accountId?: string): void {
@@ -1538,13 +2031,36 @@ export class AgyAcpRuntimeManager {
       const q = await this.getHubQuota(force, undefined, { treatAsSelected: false });
       return { default: q };
     }
-    const entries = await Promise.all(
-      accounts.map(
-        async (rec) =>
-          [rec.id, await this.getHubQuota(force, rec.id, { treatAsSelected: false })] as const,
-      ),
-    );
-    return Object.fromEntries(entries);
+    const primaryId = this.profileStore.getDefaultAccountId() ?? accounts[0]!.id;
+    const primaryQuota = await this.getHubQuota(force, primaryId, { treatAsSelected: false });
+    const out: Record<string, AgyNodeQuota> = { [primaryId]: primaryQuota };
+    const now = this.now();
+    const otherDue: typeof accounts = [];
+
+    for (const rec of accounts) {
+      if (rec.id === primaryId) continue;
+      const cached = this.quotaCache.get(this.cacheKeyFor(HUB_CACHE_KEY, rec.id))?.quota;
+      if (cached?.available) {
+        out[rec.id] = { ...cached, nodeId: HUB_CACHE_KEY, accountId: rec.id };
+      }
+      if (force || !this.isHubQuotaFresh(rec.id, now, false)) {
+        otherDue.push(rec);
+      }
+    }
+
+    shuffleInPlace(otherDue, this.random);
+    for (const rec of otherDue) {
+      const cached = this.quotaCache.get(this.cacheKeyFor(HUB_CACHE_KEY, rec.id))?.quota;
+      this.enqueueHubBackgroundRefresh({
+        kind: "quota",
+        accountId: rec.id,
+        force,
+        priority: !cached?.available ? "uncached" : force ? "force" : "stale",
+        enqueuedAt: now,
+      });
+    }
+
+    return out;
   }
 
   /**
@@ -1589,13 +2105,21 @@ export class AgyAcpRuntimeManager {
     if (!force && cached) {
       const fresh = cached.quota.available
         ? now - cached.quota.fetchedAt <
-          this.getQuotaCacheTtlMs(resolvedHubAccountId, now, opts?.treatAsSelected ?? false)
+          this.getQuotaCacheTtlMs(
+            resolvedHubAccountId,
+            now,
+            opts?.treatAsSelected ?? false,
+            cached.jitterUnit,
+          )
         : now < cached.expiresAt;
       if (fresh) {
         return this.hubMode
           ? { ...cached.quota, nodeId, accountId: resolvedHubAccountId }
           : cached.quota;
       }
+    }
+    if (this.hubMode && resolvedHubAccountId && this.bgRefreshActiveKey !== `quota:${resolvedHubAccountId}`) {
+      this.bgRefreshQueue.delete(`quota:${resolvedHubAccountId}`);
     }
     const existing = this.quotaInFlight.get(key);
     if (existing) {
@@ -1730,6 +2254,9 @@ export class AgyAcpRuntimeManager {
       if (!this.quotaCache.get(nodeId)?.quota.available) {
         this.quotaCache.set(nodeId, { expiresAt: fetchedAt + QUOTA_ERROR_CACHE_TTL_MS, quota });
       }
+      if (this.hubMode && resolvedHubAccountId) {
+        this.recordHubOutboundComplete(resolvedHubAccountId);
+      }
       return quota;
     }
 
@@ -1762,6 +2289,9 @@ export class AgyAcpRuntimeManager {
       }
       if (authFailed) {
         this.persistCache();
+      }
+      if (this.hubMode && resolvedHubAccountId) {
+        this.recordHubOutboundComplete(resolvedHubAccountId);
       }
       return quota;
     }
@@ -1828,8 +2358,14 @@ export class AgyAcpRuntimeManager {
         ...(accountEmail ? { email: accountEmail } : {}),
         ...(resolvedTier?.name ? { tier: resolvedTier.name } : {}),
       });
+      const isActive = this.isHubAccountActiveOrRecent(resolvedHubAccountId, completedAt, false);
+      const jitterUnit = this.rollHubJitterUnit("quota", nodeId, completedAt, isActive);
+      const ttl = this.getQuotaCacheTtlMs(resolvedHubAccountId, completedAt, false, jitterUnit);
+      this.quotaCache.set(nodeId, { expiresAt: completedAt + ttl, quota, jitterUnit });
+      this.recordHubOutboundComplete(resolvedHubAccountId);
+    } else {
+      this.quotaCache.set(nodeId, { expiresAt: completedAt + QUOTA_CACHE_TTL_MS, quota });
     }
-    this.quotaCache.set(nodeId, { expiresAt: completedAt + QUOTA_CACHE_TTL_MS, quota });
     this.persistCache();
     return quota;
   }
@@ -4149,6 +4685,8 @@ export class AgyAcpRuntimeManager {
       }
     }
     const cacheKey = `${HUB_CACHE_KEY}:${targetId}`;
+    this.bgRefreshQueue.delete(`quota:${targetId}`);
+    this.bgRefreshQueue.delete(`probe:${targetId}`);
     this.probeCache.delete(cacheKey);
     this.quotaCache.delete(cacheKey);
     this.discoveredEmail.delete(cacheKey);
@@ -4159,8 +4697,12 @@ export class AgyAcpRuntimeManager {
   }
 
   async shutdownAll(): Promise<void> {
+    this.disposed = true;
+    this.bgRefreshQueue.clear();
+    this.bgRefreshAbortController?.abort();
     clearInterval(this.idleSweepTimer);
     this.clearActiveHubLoginHandle();
+    await this.bgRefreshWorkerPromise?.catch(() => {});
     const ids = [...this.slots.keys()];
     await Promise.all(ids.map((id) => this.closeSession(id)));
   }

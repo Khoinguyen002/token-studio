@@ -418,6 +418,27 @@ export function RuntimeSettingsTab({
   const onToastRef = useRef(onToast);
   onToastRef.current = onToast;
   const didInitAgyRef = useRef(false);
+  const mountedRef = useRef(true);
+  const pendingQuotaPollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingQuotaPollTicksRef = useRef(0);
+  const applyAgyQuotaResponseRef = useRef<
+    (q: {
+      quota: Awaited<ReturnType<typeof api.getAgyHubQuota>>["quota"] | null;
+      quotas?: Record<string, Awaited<ReturnType<typeof api.getAgyHubQuota>>["quota"]>;
+      pendingRefreshCount?: number;
+    }) => void
+  >(() => {});
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (pendingQuotaPollTimerRef.current) {
+        clearTimeout(pendingQuotaPollTimerRef.current);
+        pendingQuotaPollTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // Egress proxy state
   const [egressProxyInput, setEgressProxyInput] = useState("");
@@ -462,8 +483,14 @@ export function RuntimeSettingsTab({
   ]);
 
   const applyAgyQuotaResponse = useCallback(
-    (q: Awaited<ReturnType<typeof api.getAgyHubQuota>>) => {
-      setAgyHubQuota((prev) => mergeAgyQuota(prev, q.quota) ?? prev);
+    (q: {
+      quota: Awaited<ReturnType<typeof api.getAgyHubQuota>>["quota"] | null;
+      quotas?: Record<string, Awaited<ReturnType<typeof api.getAgyHubQuota>>["quota"]>;
+      pendingRefreshCount?: number;
+    }) => {
+      if (q.quota) {
+        setAgyHubQuota((prev) => mergeAgyQuota(prev, q.quota) ?? prev);
+      }
       if (q.quotas) {
         const quotasMap = q.quotas;
         setAgyHubStatus((prev) => {
@@ -474,9 +501,32 @@ export function RuntimeSettingsTab({
           return changed ? { ...prev, accounts } : prev;
         });
       }
+      if ((q.pendingRefreshCount ?? 0) > 0) {
+        if (!pendingQuotaPollTimerRef.current && pendingQuotaPollTicksRef.current < 30) {
+          pendingQuotaPollTimerRef.current = setTimeout(() => {
+            pendingQuotaPollTimerRef.current = null;
+            if (!mountedRef.current) return;
+            pendingQuotaPollTicksRef.current += 1;
+            void api
+              .getAgyHubCachedQuotas()
+              .then((cached) => {
+                if (!mountedRef.current) return;
+                applyAgyQuotaResponseRef.current(cached);
+              })
+              .catch(() => {});
+          }, 5_000);
+        }
+      } else {
+        pendingQuotaPollTicksRef.current = 0;
+        if (pendingQuotaPollTimerRef.current) {
+          clearTimeout(pendingQuotaPollTimerRef.current);
+          pendingQuotaPollTimerRef.current = null;
+        }
+      }
     },
     [],
   );
+  applyAgyQuotaResponseRef.current = applyAgyQuotaResponse;
 
   const refreshAgyHubStatus = useCallback(
     async (force = false) => {
@@ -486,6 +536,7 @@ export function RuntimeSettingsTab({
         setAgyHubStatus(res.status);
         setAgyHubLogin(res.login);
         if (res.status.authenticated || (res.status.accounts?.length ?? 0) > 0) {
+          pendingQuotaPollTicksRef.current = 0;
           void api
             .getAgyHubQuota(force, { all: true })
             .then(applyAgyQuotaResponse)
@@ -548,6 +599,7 @@ export function RuntimeSettingsTab({
       setAgyHubCodeInput("");
       onAgyHubChanged?.();
       onToast("Đã đăng nhập Antigravity (Hub) thành công.", "success");
+      pendingQuotaPollTicksRef.current = 0;
       void api
         .getAgyHubQuota(false, { all: true })
         .then(applyAgyQuotaResponse)

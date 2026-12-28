@@ -31,14 +31,16 @@ export function registerAgyRoutes(app: Hono, deps: ServerDeps): void {
       return c.json({
         quota: (targetId ? quotas[targetId] : undefined) ?? null,
         quotas,
+        pendingRefreshCount: agyManager.getPendingBackgroundRefreshCount("quota"),
       });
     }
     if (all) {
       const quotas = await agyManager.getAllHubQuotas(force);
       const defaultId = agyManager.getDefaultHubAccountId() ?? Object.keys(quotas)[0];
       return c.json({
-        quota: defaultId ? quotas[defaultId] : await agyManager.getHubQuota(force),
+        quota: (defaultId ? quotas[defaultId] : undefined) ?? (await agyManager.getHubQuota(force)),
         quotas,
+        pendingRefreshCount: agyManager.getPendingBackgroundRefreshCount("quota"),
       });
     }
     const quota = await agyManager.getHubQuota(force, accountId);
