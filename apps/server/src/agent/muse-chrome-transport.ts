@@ -1655,6 +1655,78 @@ export function parseMuseSubscriptionActionResponse(bodyText: string): MuseQuota
   };
 }
 
+export function shouldReloadChromeTabForTurn(params: {
+  nowMs: number;
+  transportCreatedAt: number;
+  hasEstablishedFreshPage: boolean;
+  lastActivityAt: number;
+  idleReloadMs: number;
+  needsReloadBeforeNextTurn: boolean;
+  hasDeliveryError?: boolean;
+  pageTimeOrigin?: number | null;
+  pageAgeMs?: number | null;
+  pageLastActivityAt?: number | null;
+}): { reload: boolean; reason: string | null } {
+  if (params.needsReloadBeforeNextTurn) {
+    return { reload: true, reason: "needs_reload_flag" };
+  }
+  if (params.hasDeliveryError) {
+    return { reload: true, reason: "dom_delivery_error" };
+  }
+  if (params.idleReloadMs <= 0) {
+    return { reload: false, reason: null };
+  }
+
+  const hasValidTimeOrigin =
+    typeof params.pageTimeOrigin === "number" &&
+    Number.isFinite(params.pageTimeOrigin) &&
+    params.pageTimeOrigin > 0;
+  const hasValidPageLastActive =
+    typeof params.pageLastActivityAt === "number" &&
+    Number.isFinite(params.pageLastActivityAt) &&
+    params.pageLastActivityAt > 0;
+
+  // Cold-start after server restart attaching to a Chrome tab loaded before this transport existed:
+  // always reload once to guarantee a fresh Noise WebSocket and clean DOM/bridge state.
+  if (
+    !params.hasEstablishedFreshPage &&
+    hasValidTimeOrigin &&
+    params.pageTimeOrigin! < params.transportCreatedAt
+  ) {
+    return { reload: true, reason: "cold_start_preexisting_tab" };
+  }
+
+  // Process-tracked idle timeout
+  if (params.nowMs - params.lastActivityAt >= params.idleReloadMs) {
+    return { reload: true, reason: "ram_idle_timeout" };
+  }
+
+  // Page-tracked age / idle timeout (survives restarts & detects stale tabs via performance.timeOrigin / performance.now)
+  if (hasValidTimeOrigin) {
+    const effectivePageActiveAt = Math.max(
+      params.pageTimeOrigin!,
+      hasValidPageLastActive ? params.pageLastActivityAt! : 0,
+      params.hasEstablishedFreshPage ? params.lastActivityAt : 0,
+    );
+    if (params.nowMs - effectivePageActiveAt >= params.idleReloadMs) {
+      return { reload: true, reason: "page_time_origin_idle_timeout" };
+    }
+  } else if (
+    typeof params.pageAgeMs === "number" &&
+    Number.isFinite(params.pageAgeMs) &&
+    params.pageAgeMs >= params.idleReloadMs
+  ) {
+    const recentActivity =
+      (hasValidPageLastActive && params.nowMs - params.pageLastActivityAt! < params.idleReloadMs) ||
+      (params.hasEstablishedFreshPage && params.nowMs - params.lastActivityAt < params.idleReloadMs);
+    if (!recentActivity) {
+      return { reload: true, reason: "page_age_idle_timeout" };
+    }
+  }
+
+  return { reload: false, reason: null };
+}
+
 export class ChromeCdpMuseTransport implements MuseTransport {
   readonly cdpUrl: string;
   readonly accountId: string;
@@ -1686,6 +1758,8 @@ export class ChromeCdpMuseTransport implements MuseTransport {
   private idleWatchWanted = false;
   private closed = false;
   private turnRunning = false;
+  private readonly createdAt = Date.now();
+  private hasEstablishedFreshPage = false;
   private lastActivityAt = Date.now();
   private needsReloadBeforeNextTurn = false;
   private cachedSubscriptionActionId: string | null = null;
@@ -2916,6 +2990,9 @@ export class ChromeCdpMuseTransport implements MuseTransport {
     msgCount?: number;
     hasStop?: boolean;
     hasDeliveryError?: boolean;
+    pageTimeOrigin?: number | null;
+    pageAgeMs?: number | null;
+    pageLastActivityAt?: number | null;
   }> {
     return client.evaluate(`(() => ({
       url: location.href,
@@ -2931,6 +3008,18 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       msgCount: document.querySelectorAll(${JSON.stringify(MUSE_DOM_SELECTORS.messageItem)}).length,
       hasStop: Boolean(document.querySelector(${JSON.stringify(MUSE_DOM_SELECTORS.stopBtn)})),
       hasDeliveryError: Boolean(document.querySelector('[data-message-item="true"][data-message-role="user"] [role="alert"][data-pel-impression="error_content_impression"]')),
+      pageTimeOrigin:
+        typeof performance !== "undefined" && typeof performance.timeOrigin === "number" && Number.isFinite(performance.timeOrigin) && performance.timeOrigin > 0
+          ? Math.round(performance.timeOrigin)
+          : null,
+      pageAgeMs:
+        typeof performance !== "undefined" && typeof performance.now === "function" && Number.isFinite(performance.now())
+          ? Math.max(0, Math.round(performance.now()))
+          : null,
+      pageLastActivityAt:
+        typeof window.__kstudio_last_activity_at === "number" && Number.isFinite(window.__kstudio_last_activity_at) && window.__kstudio_last_activity_at > 0
+          ? Math.round(window.__kstudio_last_activity_at)
+          : null,
     }))()`);
   }
 
@@ -2992,10 +3081,19 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       throw new MuseChromeCheckpointError();
     }
 
-    const idleTooLong =
-      this.idleReloadMs > 0 && Date.now() - this.lastActivityAt >= this.idleReloadMs;
-    const shouldFreshReload =
-      this.needsReloadBeforeNextTurn || idleTooLong || Boolean(check.hasDeliveryError);
+    const reloadDecision = shouldReloadChromeTabForTurn({
+      nowMs: Date.now(),
+      transportCreatedAt: this.createdAt,
+      hasEstablishedFreshPage: this.hasEstablishedFreshPage,
+      lastActivityAt: this.lastActivityAt,
+      idleReloadMs: this.idleReloadMs,
+      needsReloadBeforeNextTurn: this.needsReloadBeforeNextTurn,
+      hasDeliveryError: Boolean(check.hasDeliveryError),
+      pageTimeOrigin: check.pageTimeOrigin,
+      pageAgeMs: check.pageAgeMs,
+      pageLastActivityAt: check.pageLastActivityAt,
+    });
+    const shouldFreshReload = reloadDecision.reload;
 
     if (threadId) {
       const targetPath = `/thread/${threadId}`;
@@ -3101,6 +3199,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       }
       signal.throwIfAborted();
       this.needsReloadBeforeNextTurn = false;
+      this.hasEstablishedFreshPage = true;
       this.lastActivityAt = Date.now();
       return;
     }
@@ -3140,6 +3239,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       await new Promise((r) => setTimeout(r, 350));
       signal.throwIfAborted();
       this.needsReloadBeforeNextTurn = false;
+      this.hasEstablishedFreshPage = true;
       this.lastActivityAt = Date.now();
       return;
     }
@@ -3162,6 +3262,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       await new Promise((r) => setTimeout(r, 350));
       signal.throwIfAborted();
       this.needsReloadBeforeNextTurn = false;
+      this.hasEstablishedFreshPage = true;
       this.lastActivityAt = Date.now();
       return;
     }
@@ -3223,6 +3324,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
     signal.throwIfAborted();
     if (usedPageNav) {
       this.needsReloadBeforeNextTurn = false;
+      this.hasEstablishedFreshPage = true;
       this.lastActivityAt = Date.now();
     }
   }
@@ -4111,6 +4213,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
   ): Promise<{ threadId: string | null; text: string }> {
     req.signal.throwIfAborted();
     await this.pauseIdleWatchForTurn();
+    let turnSucceeded = false;
     try {
     const client = await this.ensureClient();
     await this.navigateToTargetThread(client, req.threadId, req.signal);
@@ -5221,6 +5324,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       await Promise.allSettled(mediaTasks);
       req.signal.throwIfAborted();
       if (settleError) throw settleError;
+      turnSucceeded = true;
       return { threadId: resolvedThreadId, text: finalText };
     } finally {
       if (heartbeat) clearInterval(heartbeat);
@@ -5246,19 +5350,23 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       await Promise.allSettled(mediaTasks);
       await client
         .evaluate(
-          "if (typeof window.__kstudio_muse_bridge_cleanup === 'function') window.__kstudio_muse_bridge_cleanup();",
+          `if (typeof window.__kstudio_muse_bridge_cleanup === 'function') window.__kstudio_muse_bridge_cleanup();${turnSucceeded ? " window.__kstudio_last_activity_at = Date.now();" : ""}`,
         )
         .catch(() => {});
       await client.send("Runtime.removeBinding", { name: DOM_BINDING_NAME }).catch(() => {});
     }
     } finally {
-      this.lastActivityAt = Date.now();
+      if (turnSucceeded) {
+        this.lastActivityAt = Date.now();
+        this.hasEstablishedFreshPage = true;
+      }
       this.resumeIdleWatchAfterTurn();
     }
   }
 
   async close(): Promise<void> {
     this.closed = true;
+    this.hasEstablishedFreshPage = false;
     this.lifecycleGen += 1;
     this.quotaEpoch += 1;
     this.cachedSubscriptionActionId = null;

@@ -16,6 +16,7 @@ import {
   computeStableDelta,
   detectSidebarIntrusion,
   parseMuseSubscriptionActionResponse,
+  shouldReloadChromeTabForTurn,
 } from "../../dist/agent/muse-chrome-transport.js";
 import { MuseService, MuseThreadNotFoundError } from "../../dist/agent/muse.js";
 import { MuseAuditStore } from "../../dist/agent/muse-watcher.js";
@@ -9270,6 +9271,357 @@ test("Round 2 GPT regressions: H1/H2/M1/M3/M4/L1 and all 6 mandatory security te
       await rTransport.close();
       await rSrv.close();
     }
+  }
+});
+
+test("shouldReloadChromeTabForTurn: cold-start, pageTimeOrigin/pageAgeMs staleness, active multi-turn, and legacy mocks", () => {
+  const now = 1_798_425_000_000;
+  const idleMs = 5 * 60_000;
+
+  // 1. Cold-start attaching to pre-existing tab loaded before transport existed -> MUST reload even if < idleReloadMs
+  assert.deepEqual(
+    shouldReloadChromeTabForTurn({
+      nowMs: now,
+      transportCreatedAt: now - 5_000,
+      hasEstablishedFreshPage: false,
+      lastActivityAt: now - 5_000,
+      idleReloadMs: idleMs,
+      needsReloadBeforeNextTurn: false,
+      pageTimeOrigin: now - 10_000,
+      pageAgeMs: 10_000,
+      pageLastActivityAt: now - 8_000,
+    }),
+    { reload: true, reason: "cold_start_preexisting_tab" },
+  );
+
+  // 2. Stale pageTimeOrigin >= idleReloadMs without recent pageLastActivityAt -> reload
+  assert.deepEqual(
+    shouldReloadChromeTabForTurn({
+      nowMs: now,
+      transportCreatedAt: now - 10 * 60_000,
+      hasEstablishedFreshPage: false,
+      lastActivityAt: now - 1_000,
+      idleReloadMs: idleMs,
+      needsReloadBeforeNextTurn: false,
+      pageTimeOrigin: now - idleMs - 1_000,
+      pageAgeMs: idleMs + 1_000,
+      pageLastActivityAt: null,
+    }),
+    { reload: true, reason: "page_time_origin_idle_timeout" },
+  );
+
+  // 3. Stale pageAgeMs when pageTimeOrigin is null -> reload
+  assert.deepEqual(
+    shouldReloadChromeTabForTurn({
+      nowMs: now,
+      transportCreatedAt: now - 10_000,
+      hasEstablishedFreshPage: false,
+      lastActivityAt: now - 10_000,
+      idleReloadMs: idleMs,
+      needsReloadBeforeNextTurn: false,
+      pageTimeOrigin: null,
+      pageAgeMs: idleMs + 500,
+      pageLastActivityAt: null,
+    }),
+    { reload: true, reason: "page_age_idle_timeout" },
+  );
+
+  // 4. Active multi-turn after initial fresh page established -> MUST NOT reload even when pageTimeOrigin is old
+  assert.deepEqual(
+    shouldReloadChromeTabForTurn({
+      nowMs: now,
+      transportCreatedAt: now - 20 * 60_000,
+      hasEstablishedFreshPage: true,
+      lastActivityAt: now - 15_000,
+      idleReloadMs: idleMs,
+      needsReloadBeforeNextTurn: false,
+      pageTimeOrigin: now - 20 * 60_000,
+      pageAgeMs: 20 * 60_000,
+      pageLastActivityAt: now - 15_000,
+    }),
+    { reload: false, reason: null },
+  );
+
+  // 5. RAM idle timeout elapses after established page -> reload
+  assert.deepEqual(
+    shouldReloadChromeTabForTurn({
+      nowMs: now,
+      transportCreatedAt: now - 20 * 60_000,
+      hasEstablishedFreshPage: true,
+      lastActivityAt: now - idleMs,
+      idleReloadMs: idleMs,
+      needsReloadBeforeNextTurn: false,
+      pageTimeOrigin: now - 20 * 60_000,
+      pageAgeMs: 20 * 60_000,
+      pageLastActivityAt: now - 1_000,
+    }),
+    { reload: true, reason: "ram_idle_timeout" },
+  );
+
+  // 6. idleReloadMs: 0 suppresses cold-start/idle reloads but honors explicit flags & DOM delivery error
+  assert.deepEqual(
+    shouldReloadChromeTabForTurn({
+      nowMs: now,
+      transportCreatedAt: now - 1_000,
+      hasEstablishedFreshPage: false,
+      lastActivityAt: now - 1_000,
+      idleReloadMs: 0,
+      needsReloadBeforeNextTurn: false,
+      pageTimeOrigin: now - 60 * 60_000,
+    }),
+    { reload: false, reason: null },
+  );
+  assert.deepEqual(
+    shouldReloadChromeTabForTurn({
+      nowMs: now,
+      transportCreatedAt: now - 1_000,
+      hasEstablishedFreshPage: true,
+      lastActivityAt: now,
+      idleReloadMs: 0,
+      needsReloadBeforeNextTurn: true,
+      pageTimeOrigin: now,
+    }),
+    { reload: true, reason: "needs_reload_flag" },
+  );
+  assert.deepEqual(
+    shouldReloadChromeTabForTurn({
+      nowMs: now,
+      transportCreatedAt: now - 1_000,
+      hasEstablishedFreshPage: true,
+      lastActivityAt: now,
+      idleReloadMs: 0,
+      needsReloadBeforeNextTurn: false,
+      hasDeliveryError: true,
+      pageTimeOrigin: now,
+    }),
+    { reload: true, reason: "dom_delivery_error" },
+  );
+
+  // 7. Legacy mocks omitting pageTimeOrigin / pageAgeMs fall back to RAM-only idle tracking
+  assert.deepEqual(
+    shouldReloadChromeTabForTurn({
+      nowMs: now,
+      transportCreatedAt: now - 1_000,
+      hasEstablishedFreshPage: false,
+      lastActivityAt: now - 1_000,
+      idleReloadMs: idleMs,
+      needsReloadBeforeNextTurn: false,
+    }),
+    { reload: false, reason: null },
+  );
+});
+
+test("ChromeCdpMuseTransport: reloads pre-existing tabs on cold-start/restart and skips reload on active follow-ups", async () => {
+  const tid = "11112222-3333-4444-5555-666677778888";
+  let curPath = `/thread/${tid}`;
+  let curUrl = `https://muse.ai${curPath}`;
+  let routeKey = "thread";
+  let reloadCalls = 0;
+  let preReloadMarker = null;
+  let bridgeToken = "";
+  let sent = false;
+  let latestSnap = null;
+  let lastEmit = null;
+  let mockTimeOrigin = Date.now() - 10 * 60_000;
+  let mockLastActivityAt = null;
+  let stampedActivityCount = 0;
+
+  const makeSnap = (over = {}) => ({
+    token: bridgeToken,
+    url: curUrl,
+    path: curPath,
+    threadId: curPath.startsWith("/thread/") && curPath !== "/thread/new" ? tid : null,
+    routeKey,
+    slotState: "closed",
+    hasStop: false,
+    hasLogin: false,
+    connStatus: "",
+    unreadCount: 0,
+    userItems: [],
+    assistantItems: [],
+    sidebarRows: [],
+    switcherUnread: false,
+    ...over,
+  });
+
+  const srv = await createFakeCdpServer({
+    getUrl: () => curUrl,
+    onCommand: (method, params, { emit }) => {
+      lastEmit = emit;
+      if (method === "Page.reload") {
+        reloadCalls += 1;
+        preReloadMarker = null;
+        mockTimeOrigin = Date.now();
+        mockLastActivityAt = null;
+        setTimeout(() => emit("Page.frameNavigated", { frame: { url: curUrl } }), 20);
+        return {};
+      }
+      if (method === "Runtime.evaluate") {
+        const expr = params.expression || "";
+        const mm = expr.match(/window\.__kstudio_pre_reload_marker = "([a-f0-9]+)"/);
+        if (mm) {
+          preReloadMarker = mm[1];
+          return { result: { value: true } };
+        }
+        if (expr.includes("window.__kstudio_pre_reload_marker ?? null")) {
+          return { result: { value: preReloadMarker } };
+        }
+        if (expr.includes("window.__kstudio_last_activity_at = Date.now()")) {
+          mockLastActivityAt = Date.now();
+          stampedActivityCount += 1;
+          return { result: { value: true } };
+        }
+        if (expr.includes("shellReady") && expr.includes("hasComposeBtn")) {
+          return {
+            result: {
+              value: {
+                url: curUrl,
+                path: curPath,
+                hasLogin: false,
+                shellReady: true,
+                hasTextarea: true,
+                hasComposeBtn: true,
+                routeKey,
+                msgCount: 0,
+                hasStop: false,
+                hasDeliveryError: false,
+                pageTimeOrigin: mockTimeOrigin,
+                pageAgeMs: Math.max(0, Date.now() - mockTimeOrigin),
+                pageLastActivityAt: mockLastActivityAt,
+              },
+            },
+          };
+        }
+        if (
+          expr.includes("__kstudio_muse_bridge_cleanup") &&
+          !expr.includes("if (typeof window.__kstudio_muse_bridge_cleanup === 'function')")
+        ) {
+          const tm = expr.match(/"bridgeToken":"([a-f0-9]+)"/);
+          if (tm) bridgeToken = tm[1];
+          latestSnap = makeSnap();
+          return { result: { value: latestSnap } };
+        }
+        if (expr.includes("HTMLTextAreaElement.prototype")) {
+          sent = false;
+          return { result: { value: { ok: true, msgCount: 0 } } };
+        }
+        if (expr.includes("__kstudio_wait_send_ready")) return { result: { value: true } };
+        if (expr.includes("__kstudio_check_send_accepted")) {
+          return {
+            result: {
+              value: sent
+                ? { status: "accepted" }
+                : {
+                    status: "pending",
+                    taMissing: false,
+                    msgCount: 0,
+                    msgCountIncreased: false,
+                    slotOpen: true,
+                    sendEnabled: true,
+                    draftMatches: true,
+                    hasRect: true,
+                    x: 100,
+                    y: 100,
+                  },
+            },
+          };
+        }
+        if (expr.includes("chat_send_message") && expr.includes(".click()")) {
+          sent = true;
+          setTimeout(() => {
+            if (curPath === "/thread/new") {
+              curPath = `/thread/${tid}`;
+              curUrl = `https://muse.ai${curPath}`;
+              routeKey = "thread";
+            }
+            latestSnap = makeSnap({
+              userItems: [{ id: `u-${Date.now()}`, busy: false, textPreview: "ping", textLen: 4 }],
+              assistantItems: [
+                { id: `a-${Date.now()}`, turnId: null, busy: false, streaming: false, markdown: "pong", imageSrcs: [] },
+              ],
+            });
+            lastEmit?.("Runtime.bindingCalled", {
+              name: "__kstudio_dom_event",
+              payload: JSON.stringify(latestSnap),
+            });
+          }, 30);
+          return { result: { value: true } };
+        }
+        if (expr.includes("__kstudio_muse_snapshot")) return { result: { value: latestSnap ?? makeSnap() } };
+        return { result: { value: { url: curUrl, title: "Chat — Muse" } } };
+      }
+      return {};
+    },
+  });
+
+  try {
+    // (i) Existing thread cold-start reload, active follow-up skip, and post-restart reload
+    const t1 = new ChromeCdpMuseTransport({
+      cdpUrl: srv.cdpUrl,
+      accountId: "acc-cold-start-1",
+      settleQuietMs: 50,
+      idleReloadMs: 60_000,
+      existingThreadHydrateMs: 50,
+      postDispatchAckTimeoutMs: 500,
+    });
+    try {
+      await t1.runTurn({ threadId: tid, prompt: "ping", signal: AbortSignal.timeout(4000) }, {});
+      assert.equal(reloadCalls, 1, "first turn on pre-existing tab must reload");
+      assert.ok(stampedActivityCount >= 1 && mockLastActivityAt !== null, "must stamp window.__kstudio_last_activity_at on success");
+
+      // Artificially age pageTimeOrigin past 60s while pageLastActivityAt & RAM lastActivityAt stay fresh
+      mockTimeOrigin = Date.now() - 120_000;
+      await t1.runTurn({ threadId: tid, prompt: "ping", signal: AbortSignal.timeout(4000) }, {});
+      assert.equal(reloadCalls, 1, "active follow-up turn must not reload when last activity is fresh");
+    } finally {
+      await t1.close();
+    }
+
+    // Simulate server restart: new transport instance attaches to tab whose pageTimeOrigin < createdAt,
+    // even though pageLastActivityAt is only ~2s old
+    const savedOrigin = Date.now() - 2_000;
+    mockTimeOrigin = savedOrigin;
+    mockLastActivityAt = Date.now() - 100;
+    await delay(30);
+    const t2 = new ChromeCdpMuseTransport({
+      cdpUrl: srv.cdpUrl,
+      accountId: "acc-cold-start-2",
+      settleQuietMs: 50,
+      idleReloadMs: 60_000,
+      existingThreadHydrateMs: 50,
+      postDispatchAckTimeoutMs: 500,
+    });
+    try {
+      await t2.runTurn({ threadId: tid, prompt: "ping", signal: AbortSignal.timeout(4000) }, {});
+      assert.equal(reloadCalls, 2, "new transport after restart must reload pre-existing tab even with recent pageLastActivityAt");
+    } finally {
+      await t2.close();
+    }
+
+    // (ii) Pre-existing /thread/new draft tab reloads on cold-start before sending
+    curPath = "/thread/new";
+    curUrl = `https://muse.ai${curPath}`;
+    routeKey = "draft";
+    reloadCalls = 0;
+    mockTimeOrigin = Date.now() - 10_000;
+    mockLastActivityAt = null;
+    await delay(20);
+    const tDraft = new ChromeCdpMuseTransport({
+      cdpUrl: srv.cdpUrl,
+      accountId: "acc-cold-start-draft",
+      settleQuietMs: 50,
+      idleReloadMs: 60_000,
+      existingThreadHydrateMs: 50,
+      postDispatchAckTimeoutMs: 500,
+    });
+    try {
+      await tDraft.runTurn({ threadId: null, prompt: "ping", signal: AbortSignal.timeout(4000) }, {});
+      assert.equal(reloadCalls, 1, "fresh transport attaching to pre-existing /thread/new must reload before sending");
+    } finally {
+      await tDraft.close();
+    }
+  } finally {
+    await srv.close();
   }
 });
 
