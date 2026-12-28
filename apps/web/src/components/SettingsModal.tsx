@@ -1628,7 +1628,7 @@ export function SettingsModal({
                   <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400" />
                 </div>
                 {selectedNode && (
-                  <span className="hidden sm:inline-flex items-center gap-1.5 ml-auto text-[11px] font-mono text-zinc-500 shrink-0">
+                  <span className="inline-flex items-center gap-1.5 ml-auto text-[11px] font-mono text-zinc-500 shrink-0">
                     <span
                       className={`w-1.5 h-1.5 rounded-full ${
                         selectedNode.online ? "bg-emerald-400" : "bg-zinc-600"
@@ -1659,22 +1659,18 @@ export function SettingsModal({
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2 min-w-0">
                       <span className="text-xs font-semibold text-zinc-200 shrink-0">
-                        Node Override
+                        Model mặc định của node
                       </span>
-                      {nodeInheritModel ? (
+                      {nodeInheritModel && (
                         <span
                           title={globalDefaultSummary.fullText}
-                          className="inline-flex items-center gap-1.5 text-[11px] font-mono text-zinc-100 px-2 py-0.5 rounded-full bg-zinc-700 truncate max-w-52"
+                          className="inline-flex items-center gap-1.5 text-[11px] text-zinc-400 truncate max-w-52"
                         >
                           <DefaultProviderLogo
                             adapterId={defaultSelection.adapterId}
                             className="size-3.5 shrink-0"
                           />
-                          <span className="truncate">{globalDefaultSummary.fullText}</span>
-                        </span>
-                      ) : (
-                        <span className="px-2 py-0.5 rounded-full bg-amber-400 text-zinc-950 text-[10px] font-mono font-medium">
-                          Custom
+                          <span className="truncate">Đang dùng: {globalDefaultSummary.fullText}</span>
                         </span>
                       )}
                     </div>
@@ -1691,7 +1687,7 @@ export function SettingsModal({
                             : "text-zinc-400 hover:text-zinc-200"
                         }`}
                       >
-                        Inherit
+                        Kế thừa
                       </Button>
                       <Button
                         variant="bare"
@@ -1709,7 +1705,7 @@ export function SettingsModal({
                             : "text-zinc-400 hover:text-zinc-200"
                         }`}
                       >
-                        Custom
+                        Tùy chỉnh
                       </Button>
                     </div>
                   </div>
@@ -1727,11 +1723,16 @@ export function SettingsModal({
                 </div>
 
                 {/* Node facts */}
-                <div className="p-3 rounded-xl bg-agy-surface/60 border border-white/[0.07]">
-                  <div className="text-[10px] font-mono uppercase tracking-wider text-zinc-500 mb-1.5">
-                    Node facts
-                  </div>
-                  <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-[11px] font-mono">
+                <details className="group p-3 rounded-xl bg-agy-surface/60 border border-white/[0.07]">
+                  <summary className="flex items-center gap-2 cursor-pointer list-none [&::-webkit-details-marker]:hidden text-xs font-medium text-zinc-300">
+                    <ChevronDown aria-hidden="true" className="w-3.5 h-3.5 text-zinc-500 transition-transform group-open:rotate-180" />
+                    Thông tin node
+                    <span className="ml-auto text-[11px] font-mono text-zinc-500 truncate">
+                      {selectedNode.hostname ?? selectedNode.id}
+                      {selectedNode.localIps?.[0] ? ` · ${selectedNode.localIps[0]}` : ""}
+                    </span>
+                  </summary>
+                  <dl className="mt-2 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-[11px] font-mono">
                     <dt className="text-zinc-500">id</dt>
                     <dd className="text-zinc-300 truncate">{selectedNode.id}</dd>
                     <dt className="text-zinc-500">host</dt>
@@ -1759,8 +1760,11 @@ export function SettingsModal({
                         : "—"}
                     </dd>
                   </dl>
+                </details>
                 </div>
-                </div>
+
+                {/* Right: system prompt + advanced */}
+                <div className="flex flex-col gap-3">
 
                 <div className="p-3 rounded-xl bg-agy-surface/60 border border-white/[0.07] space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1783,7 +1787,7 @@ export function SettingsModal({
                       className="h-7 px-2 gap-1 text-[11px]"
                     >
                       <RotateCcw aria-hidden="true" className="w-3 h-3" />
-                      <span>Clear</span>
+                      <span>Xóa</span>
                     </Button>
                   </div>
 
@@ -1796,19 +1800,30 @@ export function SettingsModal({
                     className="w-full min-h-24 max-h-48 resize-y bg-agy-canvas border border-white/[0.09] rounded-lg px-3 py-2 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-amber-400/50 leading-relaxed"
                   />
 
-                  <div className="rounded-lg bg-agy-code/60 border border-white/[0.06] overflow-hidden">
-                    <div className="px-2.5 py-1.5 border-b border-white/[0.05] text-[10px] font-mono text-zinc-500">
-                      Effective prompt ({nodeComposedPrompt.length.toLocaleString()} chars)
-                    </div>
-                    <pre className="px-2.5 py-2 text-[10.5px] font-mono text-zinc-400 whitespace-pre-wrap break-words max-h-44 overflow-y-auto overscroll-contain">
+                  <details className="group rounded-lg bg-agy-code/60 border border-white/[0.06] overflow-hidden">
+                    <summary className="flex items-center gap-2 px-2.5 py-1.5 cursor-pointer list-none [&::-webkit-details-marker]:hidden text-[11px] text-zinc-400 hover:text-zinc-200">
+                      <ChevronDown aria-hidden="true" className="w-3.5 h-3.5 text-zinc-500 transition-transform group-open:rotate-180" />
+                      Prompt hiệu lực
+                      <span className="ml-auto font-mono text-[10px] text-zinc-500">
+                        {nodeComposedPrompt.length.toLocaleString()} ký tự
+                      </span>
+                    </summary>
+                    <pre className="px-2.5 py-2 border-t border-white/[0.05] text-[10.5px] font-mono text-zinc-400 whitespace-pre-wrap break-words max-h-44 overflow-y-auto overscroll-contain">
                       {nodeComposedPrompt || "(trống)"}
                     </pre>
-                  </div>
+                  </details>
                 </div>
 
                 {/* Per-node Antigravity CLI (agy acp) binary override */}
-                <div className="p-3 rounded-xl bg-agy-surface/60 border border-white/[0.07] space-y-2">
-                  <div>
+                <details className="group p-3 rounded-xl bg-agy-surface/60 border border-white/[0.07]">
+                  <summary className="flex items-center gap-2 cursor-pointer list-none [&::-webkit-details-marker]:hidden text-xs font-medium text-zinc-300">
+                    <ChevronDown aria-hidden="true" className="w-3.5 h-3.5 text-zinc-500 transition-transform group-open:rotate-180" />
+                    Nâng cao
+                    <span className="ml-auto text-[11px] font-mono text-zinc-500 truncate">
+                      Antigravity CLI binary: {nodeAgyBinary || "agy (PATH)"}
+                    </span>
+                  </summary>
+                  <div className="mt-2 space-y-2">
                     <div className="text-xs font-medium text-zinc-200 flex items-center gap-1.5">
                       <Sparkles aria-hidden="true" className="w-3.5 h-3.5 text-agy-secondary" />
                       <span>Antigravity CLI binary (`agy acp`)</span>
@@ -1817,7 +1832,6 @@ export function SettingsModal({
                       Tuỳ chọn đường dẫn binary <code className="font-mono text-zinc-300">agy</code> trên node này (để trống = dùng{" "}
                       <code className="font-mono text-zinc-300">agy</code> trên PATH). Antigravity chạy native trên máy này (Strict Thin Client — không inject system prompt hay MCP từ Hub).
                     </p>
-                  </div>
                   <input
                     spellCheck={false}
                     autoComplete="off"
@@ -1828,6 +1842,8 @@ export function SettingsModal({
                     placeholder="agy (mặc định theo PATH của node)"
                     className="w-full bg-agy-canvas border border-white/[0.09] rounded-lg px-3 py-2 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40 focus:border-agy-accent/50"
                   />
+                  </div>
+                </details>
                 </div>
               </div>
             )}
