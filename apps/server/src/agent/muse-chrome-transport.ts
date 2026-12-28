@@ -155,6 +155,7 @@ export interface ChromeCdpMuseTransportOptions {
   idleReconnectBackoffMs?: number[];
   idleHealthCheckMs?: number;
   quotaTimeoutMs?: number;
+  existingThreadHydrateMs?: number;
   clientFactory?: (cdpUrl: string) => CdpClient;
 }
 
@@ -1675,6 +1676,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
   private readonly idleReconnectBackoffMs: number[];
   private readonly idleHealthCheckMs: number;
   private readonly quotaTimeoutMs: number;
+  private readonly existingThreadHydrateMs: number;
   private readonly clientFactory: (cdpUrl: string) => CdpClient;
   private client: CdpClient | null = null;
   private clientOpTail: Promise<void> = Promise.resolve();
@@ -1736,6 +1738,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
         : IDLE_RECONNECT_BACKOFF_MS;
     this.idleHealthCheckMs = opts.idleHealthCheckMs ?? IDLE_HEALTH_CHECK_MS;
     this.quotaTimeoutMs = opts.quotaTimeoutMs ?? DEFAULT_QUOTA_TIMEOUT_MS;
+    this.existingThreadHydrateMs = Math.max(0, opts.existingThreadHydrateMs ?? 1_200);
     this.clientFactory = opts.clientFactory ?? ((url) => new CdpClient({ cdpUrl: url }));
   }
 
@@ -2996,9 +2999,57 @@ export class ChromeCdpMuseTransport implements MuseTransport {
 
     if (threadId) {
       const targetPath = `/thread/${threadId}`;
-      if (check.path === targetPath && check.hasTextarea && !shouldFreshReload) {
+      const waitForExistingThreadHydration = async (
+        initialState: Awaited<ReturnType<ChromeCdpMuseTransport["readAuthAndRoute"]>> | null,
+      ): Promise<void> => {
+        if (
+          this.existingThreadHydrateMs <= 0 ||
+          typeof initialState?.msgCount !== "number" ||
+          initialState.msgCount > 0
+        ) {
+          signal.throwIfAborted();
+          return;
+        }
+        await this.waitFor(
+          async () => {
+            const st = await this.readAuthAndRoute(client);
+            if (!isAllowedMuseUrl(st.url) || isAuthCheckpointUrl(st.url) || st.hasLogin) {
+              throw new MuseChromeCheckpointError();
+            }
+            if (st.shellReady && st.path === "/") {
+              throw new MuseThreadNotFoundError(`Muse thread "${threadId}" redirected to main chat.`);
+            }
+            if (st.shellReady && st.path !== targetPath && parseThreadIdFromPath(st.path) !== null) {
+              throw new MuseThreadNotFoundError(
+                `Muse thread "${threadId}" redirected to different thread "${st.path}".`,
+              );
+            }
+            return (
+              st.shellReady &&
+              st.hasTextarea &&
+              st.path === targetPath &&
+              (st.msgCount ?? 0) > 0
+            );
+          },
+          this.existingThreadHydrateMs,
+          signal,
+        );
+        signal.throwIfAborted();
+        const post = await this.readAuthAndRoute(client);
+        signal.throwIfAborted();
+        if (!isAllowedMuseUrl(post.url) || isAuthCheckpointUrl(post.url) || post.hasLogin) {
+          throw new MuseChromeCheckpointError();
+        }
+        if (post.path === "/" || !post.shellReady || !post.hasTextarea || post.path !== targetPath) {
+          throw new MuseThreadNotFoundError(`Không mở được thread Muse "${threadId}" trên Chrome GUI.`);
+        }
+      };
+
+      if (check.path === targetPath && check.shellReady && check.hasTextarea && !shouldFreshReload) {
+        await waitForExistingThreadHydration(check);
         return;
       }
+      const sourcePath = check.path;
       if (check.path === targetPath && shouldFreshReload) {
         await this.reloadCurrentPage(client, signal);
       } else {
@@ -3006,16 +3057,33 @@ export class ChromeCdpMuseTransport implements MuseTransport {
           url: `${MUSE_ORIGIN}/thread/${encodeURIComponent(threadId)}`,
         });
       }
+      const readyStateHolder: {
+        state: Awaited<ReturnType<ChromeCdpMuseTransport["readAuthAndRoute"]>> | null;
+      } = { state: null };
+      let sawTargetPath = false;
       const ready = await this.waitFor(
         async () => {
           const st = await this.readAuthAndRoute(client);
           if (!isAllowedMuseUrl(st.url) || isAuthCheckpointUrl(st.url) || st.hasLogin) {
             throw new MuseChromeCheckpointError();
           }
+          if (st.path === targetPath) {
+            sawTargetPath = true;
+          }
           if (st.shellReady && st.path === "/") {
             throw new MuseThreadNotFoundError(`Muse thread "${threadId}" redirected to main chat.`);
           }
-          return st.shellReady && st.hasTextarea && st.path === targetPath;
+          if (st.shellReady && st.path !== targetPath && parseThreadIdFromPath(st.path) !== null) {
+            if (st.path !== sourcePath || sawTargetPath) {
+              throw new MuseThreadNotFoundError(
+                `Muse thread "${threadId}" redirected to different thread "${st.path}".`,
+              );
+            }
+            return false;
+          }
+          const ok = st.shellReady && st.hasTextarea && st.path === targetPath;
+          if (ok) readyStateHolder.state = st;
+          return ok;
         },
         DEFAULT_NAV_TIMEOUT_MS,
         signal,
@@ -3027,10 +3095,11 @@ export class ChromeCdpMuseTransport implements MuseTransport {
         }
         throw new MuseThreadNotFoundError(`Không mở được thread Muse "${threadId}" trên Chrome GUI.`);
       }
+      await waitForExistingThreadHydration(readyStateHolder.state);
       if (check.path === targetPath && shouldFreshReload) {
         await new Promise((r) => setTimeout(r, 350));
-        signal.throwIfAborted();
       }
+      signal.throwIfAborted();
       this.needsReloadBeforeNextTurn = false;
       this.lastActivityAt = Date.now();
       return;
@@ -4051,6 +4120,10 @@ export class ChromeCdpMuseTransport implements MuseTransport {
     const bridgeToken = crypto.randomBytes(12).toString("hex");
     let resolvedThreadId: string | null = req.threadId ?? null;
     let preExistingIds = new Set<string>();
+    const baselineStableOrder = new Map<string, number>();
+    let hadStableBaseline = false;
+    let turnTaintedByForeign = false;
+    const isStableMessageId = (id: string): boolean => id.length > 0 && !id.startsWith("idx-");
     const expectedPromptRaw = req.prompt.replace(/\r\n/g, "\n");
     const expectedPromptFullNorm = req.prompt.replace(/\s+/g, " ").trim();
     const expectedPromptHash = hashNormalizedPrompt(expectedPromptFullNorm);
@@ -4136,6 +4209,380 @@ export class ChromeCdpMuseTransport implements MuseTransport {
         ? Math.max(this.postDispatchAckTimeoutMs * 5, 75_000)
         : Math.max(this.postDispatchAckTimeoutMs * 4, 1_500);
 
+    const recordBaselineFromSnapshot = (snap: MuseDomSnapshot): void => {
+      const stableItems: Array<{ id: string; domIndex: number }> = [];
+      for (const u of snap.userItems) {
+        if (isStableMessageId(u.id)) {
+          preExistingIds.add(u.id);
+          if (typeof u.domIndex === "number") {
+            stableItems.push({ id: u.id, domIndex: u.domIndex });
+          }
+        }
+      }
+      for (const a of snap.assistantItems) {
+        if (isStableMessageId(a.id)) {
+          preExistingIds.add(a.id);
+          if (typeof a.domIndex === "number") {
+            stableItems.push({ id: a.id, domIndex: a.domIndex });
+          }
+        }
+      }
+      if (stableItems.length > 0) {
+        stableItems.sort((a, b) => a.domIndex - b.domIndex);
+        baselineStableOrder.clear();
+        for (let i = 0; i < stableItems.length; i++) {
+          if (!baselineStableOrder.has(stableItems[i]!.id)) {
+            baselineStableOrder.set(stableItems[i]!.id, i);
+          }
+        }
+        hadStableBaseline = true;
+      }
+    };
+
+    const validateSnapshotRoute = (
+      snap: MuseDomSnapshot,
+    ): "ok" | "checkpoint" | "main_redirect" | "wrong_thread" => {
+      if (!isAllowedMuseUrl(snap.url) || isAuthCheckpointUrl(snap.url) || snap.hasLogin) {
+        return "checkpoint";
+      }
+      if (snap.path === "/" && (resolvedThreadId || sentUserMsgId || sendInitiated)) {
+        return "main_redirect";
+      }
+      const detectedTid = snap.threadId ?? parseThreadIdFromPath(snap.path);
+      if (detectedTid && resolvedThreadId !== null && detectedTid !== resolvedThreadId) {
+        return "wrong_thread";
+      }
+      if (detectedTid && !resolvedThreadId) {
+        resolvedThreadId = detectedTid;
+        cb.onThread?.(detectedTid, "chrome-cdp");
+      }
+      return "ok";
+    };
+
+    const handleInvalidRoute = (
+      routeStatus: "checkpoint" | "main_redirect" | "wrong_thread",
+    ): void => {
+      if (routeStatus === "checkpoint") {
+        finishErr(new MuseChromeCheckpointError());
+      } else if (routeStatus === "main_redirect") {
+        // NEVER throw MuseThreadNotFoundError after sendInitiated/sentUserMsgId (avoids double-send retry!)
+        finishErr(
+          sendInitiated || sentUserMsgId
+            ? new Error("Muse thread bị chuyển về Main Chat sau khi đã gửi tin nhắn; dừng để tránh gửi trùng.")
+            : new MuseThreadNotFoundError("Muse thread bị chuyển về Main Chat trước khi gửi."),
+        );
+      } else {
+        finishErr(new Error("Tab Chrome GUI đã chuyển sang thread khác trong khi đang gửi/chờ phản hồi."));
+      }
+    };
+
+    // Pure non-mutating classifier (H1/L2):
+    // - Only excludes settled items strictly BEFORE the MINIMUM visible stable baseline anchor.
+    // - Never mutates preExistingIds, so moved/busy/errored bubbles are re-evaluated fail-closed.
+    // - Note (L2): foreign_message detection authenticates user messages only; assistant ownership is bounded by domIndex > sentUserDomIndex.
+    const classifySnapshot = (
+      snap: MuseDomSnapshot,
+    ): {
+      newUsers: DomUserItem[];
+      newAssistants: DomAssistantItem[];
+      hasVisibleStableAnchor: boolean;
+    } => {
+      const userItems = Array.isArray(snap.userItems) ? snap.userItems : [];
+      const assistantItems = Array.isArray(snap.assistantItems) ? snap.assistantItems : [];
+      let minStableBaselineDomIndex = -1;
+      if (req.threadId && preExistingIds.size > 0) {
+        const visibleAnchors: Array<{ id: string; domIndex: number }> = [];
+        for (const u of userItems) {
+          if (
+            preExistingIds.has(u.id) &&
+            isStableMessageId(u.id) &&
+            !reportedForeignIds.has(u.id) &&
+            typeof u.domIndex === "number"
+          ) {
+            visibleAnchors.push({ id: u.id, domIndex: u.domIndex });
+          }
+        }
+        for (const a of assistantItems) {
+          if (
+            preExistingIds.has(a.id) &&
+            isStableMessageId(a.id) &&
+            typeof a.domIndex === "number"
+          ) {
+            visibleAnchors.push({ id: a.id, domIndex: a.domIndex });
+          }
+        }
+        if (visibleAnchors.length > 0) {
+          visibleAnchors.sort((a, b) => a.domIndex - b.domIndex);
+          const seenAnchorIds = new Set<string>();
+          let prevRank = -1;
+          let ordered = true;
+          for (const anchor of visibleAnchors) {
+            if (seenAnchorIds.has(anchor.id)) {
+              ordered = false;
+              break;
+            }
+            seenAnchorIds.add(anchor.id);
+            const rank = baselineStableOrder.get(anchor.id);
+            if (rank === undefined || rank <= prevRank) {
+              ordered = false;
+              break;
+            }
+            prevRank = rank;
+          }
+          if (ordered) {
+            minStableBaselineDomIndex = visibleAnchors[0]!.domIndex;
+          }
+        }
+      }
+      const currentSentUser = sentUserMsgId
+        ? userItems.find((u) => u.id === sentUserMsgId && typeof u.domIndex === "number")
+        : undefined;
+      const currentSentDomIndex =
+        currentSentUser && typeof currentSentUser.domIndex === "number"
+          ? currentSentUser.domIndex
+          : null;
+
+      const isPrependedPrefixUser = (u: DomUserItem): boolean =>
+        minStableBaselineDomIndex > 0 &&
+        isStableMessageId(u.id) &&
+        u.id !== sentUserMsgId &&
+        !reportedForeignIds.has(u.id) &&
+        !u.busy &&
+        !u.deliveryError &&
+        typeof u.domIndex === "number" &&
+        u.domIndex < minStableBaselineDomIndex &&
+        (currentSentDomIndex === null || u.domIndex < currentSentDomIndex);
+
+      const isPrependedPrefixAssistant = (a: DomAssistantItem): boolean =>
+        minStableBaselineDomIndex > 0 &&
+        isStableMessageId(a.id) &&
+        !a.busy &&
+        !a.streaming &&
+        typeof a.domIndex === "number" &&
+        a.domIndex < minStableBaselineDomIndex &&
+        (currentSentDomIndex === null || a.domIndex < currentSentDomIndex);
+
+      return {
+        newUsers: userItems.filter((u) => !preExistingIds.has(u.id) && !isPrependedPrefixUser(u)),
+        newAssistants: assistantItems.filter(
+          (a) => !preExistingIds.has(a.id) && !isPrependedPrefixAssistant(a),
+        ),
+        hasVisibleStableAnchor: minStableBaselineDomIndex >= 0,
+      };
+    };
+
+    const reconcileUsersAndDetectForeign = (
+      newUsers: DomUserItem[],
+      opts?: { anchorLost?: boolean },
+    ): void => {
+      if (newUsers.length === 0) return;
+      const anchorLost = Boolean(opts?.anchorLost);
+      const strictMatches = newUsers.filter((u) =>
+        matchesConfirmedPrompt(u, expectedPromptFullNorm, expectedPromptHash),
+      );
+      const nonEmptyLooseMatches = newUsers.filter(
+        (u) =>
+          typeof u.textPreview === "string" &&
+          u.textPreview.trim().length > 0 &&
+          matchesExpectedPrompt(u.textPreview, expectedPromptNorm),
+      );
+      if (!sentUserMsgId) {
+        if (anchorLost) {
+          confirmedUserAck = false;
+          confirmedMsgId = null;
+          confirmedOnThreadId = null;
+          if (newUsers.length === 1) {
+            const only = newUsers[0]!;
+            if (
+              strictMatches.length === 1 ||
+              nonEmptyLooseMatches.length === 1 ||
+              (only.busy && (only.textPreview ?? "").trim() === "") ||
+              (only.textPreview === undefined &&
+                matchesExpectedPrompt(only.textPreview, expectedPromptNorm))
+            ) {
+              // Hold admission pending until a stable baseline anchor returns (R2-H2).
+              return;
+            }
+            turnTaintedByForeign = true;
+          } else if (strictMatches.length === 1) {
+            sentUserMsgId = strictMatches[0]!.id;
+          } else {
+            turnTaintedByForeign = true;
+          }
+        } else if (strictMatches.length === 1) {
+          sentUserMsgId = strictMatches[0]!.id;
+          if (
+            resolvedThreadId !== null &&
+            newUsers.length === 1 &&
+            isStableMessageId(strictMatches[0]!.id) &&
+            !turnTaintedByForeign &&
+            reportedForeignIds.size === 0
+          ) {
+            confirmedUserAck = true;
+            confirmedMsgId = sentUserMsgId;
+            confirmedOnThreadId = resolvedThreadId;
+          }
+        } else if (strictMatches.length === 0 && newUsers.length === 1) {
+          const only = newUsers[0]!;
+          if (
+            nonEmptyLooseMatches.length === 1 ||
+            (only.busy && (only.textPreview ?? "").trim() === "") ||
+            (only.textPreview === undefined &&
+              matchesExpectedPrompt(only.textPreview, expectedPromptNorm))
+          ) {
+            sentUserMsgId = only.id;
+          } else {
+            turnTaintedByForeign = true;
+            confirmedUserAck = false;
+            confirmedMsgId = null;
+            confirmedOnThreadId = null;
+          }
+        } else {
+          // Ambiguous duplicate prompts or multiple bubbles without unique strict match (M1): fail closed.
+          turnTaintedByForeign = true;
+          confirmedUserAck = false;
+          confirmedMsgId = null;
+          confirmedOnThreadId = null;
+        }
+      } else if (!newUsers.some((u) => u.id === sentUserMsgId)) {
+        if (anchorLost) {
+          confirmedUserAck = false;
+          confirmedMsgId = null;
+          confirmedOnThreadId = null;
+          if (
+            newUsers.length === 1 &&
+            (strictMatches.length === 1 ||
+              matchesExpectedPrompt(newUsers[0]!.textPreview, expectedPromptNorm))
+          ) {
+            return;
+          }
+          turnTaintedByForeign = true;
+        } else if (strictMatches.length === 1) {
+          // Muse SPA replaces temporary optimistic data-message-id in-place with server UUID.
+          // Only rebind when replacement identity is unambiguous (M1).
+          sentUserMsgId = strictMatches[0]!.id;
+          if (
+            resolvedThreadId !== null &&
+            newUsers.length === 1 &&
+            isStableMessageId(strictMatches[0]!.id) &&
+            !turnTaintedByForeign &&
+            reportedForeignIds.size === 0
+          ) {
+            confirmedUserAck = true;
+            confirmedMsgId = sentUserMsgId;
+            confirmedOnThreadId = resolvedThreadId;
+          } else {
+            confirmedUserAck = false;
+            confirmedMsgId = null;
+            confirmedOnThreadId = null;
+          }
+        } else if (
+          strictMatches.length === 0 &&
+          newUsers.length === 1 &&
+          matchesExpectedPrompt(newUsers[0]!.textPreview, expectedPromptNorm)
+        ) {
+          sentUserMsgId = newUsers[0]!.id;
+          confirmedUserAck = false;
+          confirmedMsgId = null;
+          confirmedOnThreadId = null;
+        } else {
+          turnTaintedByForeign = true;
+          confirmedUserAck = false;
+          confirmedMsgId = null;
+          confirmedOnThreadId = null;
+        }
+      } else if (
+        !confirmedUserAck ||
+        confirmedMsgId !== sentUserMsgId ||
+        confirmedOnThreadId !== resolvedThreadId
+      ) {
+        const selfBubble = newUsers.find((u) => u.id === sentUserMsgId);
+        if (
+          !anchorLost &&
+          resolvedThreadId !== null &&
+          newUsers.length === 1 &&
+          !turnTaintedByForeign &&
+          reportedForeignIds.size === 0 &&
+          selfBubble &&
+          isStableMessageId(selfBubble.id) &&
+          matchesConfirmedPrompt(selfBubble, expectedPromptFullNorm, expectedPromptHash)
+        ) {
+          confirmedUserAck = true;
+          confirmedMsgId = selfBubble.id;
+          confirmedOnThreadId = resolvedThreadId;
+        } else if (
+          anchorLost ||
+          newUsers.length > 1 ||
+          turnTaintedByForeign ||
+          reportedForeignIds.size > 0 ||
+          (confirmedOnThreadId !== null && confirmedOnThreadId !== resolvedThreadId)
+        ) {
+          confirmedUserAck = false;
+          confirmedMsgId = null;
+          confirmedOnThreadId = null;
+        }
+      }
+
+      let sawForeignThisSnap = false;
+      for (const u of newUsers) {
+        if (u.id !== sentUserMsgId) {
+          sawForeignThisSnap = true;
+          if (!reportedForeignIds.has(u.id)) {
+            reportedForeignIds.add(u.id);
+            turnTaintedByForeign = true;
+            this.onForeignActivity?.({
+              kind: "foreign_message",
+              severity: "critical",
+              threadId: resolvedThreadId,
+              messageId: u.id,
+              reason: "Phát hiện tin nhắn người dùng lạ chèn vào cùng thread Muse đang chạy.",
+            });
+          }
+        }
+      }
+      if (sawForeignThisSnap || turnTaintedByForeign || reportedForeignIds.size > 0) {
+        turnTaintedByForeign = true;
+        confirmedUserAck = false;
+        confirmedMsgId = null;
+        confirmedOnThreadId = null;
+      }
+    };
+
+    const syncAckEmission = (): void => {
+      if (done || !sentUserMsgId || !resolvedThreadId) return;
+      const identityConfirmed =
+        confirmedUserAck &&
+        !turnTaintedByForeign &&
+        reportedForeignIds.size === 0 &&
+        confirmedMsgId === sentUserMsgId &&
+        confirmedOnThreadId === resolvedThreadId;
+      const canConfirmNow = identityConfirmed && dispatchState === "dispatched";
+      const ackConfirmed = identityConfirmed && (canConfirmNow || dispatchState === "acked");
+      if (canConfirmNow) {
+        dispatchState = "acked";
+      }
+      const ackKey = `${resolvedThreadId}:${sentUserMsgId}:${ackConfirmed ? "c" : "u"}`;
+      if (ackKey !== sentAckKey) {
+        sentAckKey = ackKey;
+        cb.onUserMessageAck?.({
+          threadId: resolvedThreadId,
+          messageId: sentUserMsgId,
+          vmId: "chrome-cdp",
+          confirmed: Boolean(ackConfirmed),
+        });
+      }
+    };
+
+    const isExpectedSafeRetryRoute = (snap: MuseDomSnapshot): boolean => {
+      if (req.threadId) {
+        return snap.path === `/thread/${req.threadId}`;
+      }
+      return (
+        snap.path === "/thread/new" ||
+        (resolvedThreadId !== null && snap.path === `/thread/${resolvedThreadId}`)
+      );
+    };
+
     const runWatchdogReconcile = async () => {
       if (watchdogTriggered || done || dispatchState !== "dispatched") return;
       watchdogTriggered = true;
@@ -4152,10 +4599,19 @@ export class ChromeCdpMuseTransport implements MuseTransport {
         const hardWallExpired =
           initialDispatchAt > 0 && Date.now() - initialDispatchAt >= preAckHardCeilingMs;
         if (fresh) {
-          const freshUsers = fresh.userItems.filter((u) => !preExistingIds.has(u.id));
-          const freshAssistants = fresh.assistantItems.filter((a) => !preExistingIds.has(a.id));
-          const hasActiveAsst = freshAssistants.some(isActiveNewAssistant);
-          const failedUser = freshUsers.find((u) => Boolean(u.deliveryError));
+          const freshRoute = validateSnapshotRoute(fresh);
+          if (freshRoute !== "ok") {
+            handleInvalidRoute(freshRoute);
+            return;
+          }
+          const freshCls = classifySnapshot(fresh);
+          const freshAnchorLost =
+            Boolean(req.threadId) && hadStableBaseline && !freshCls.hasVisibleStableAnchor;
+          reconcileUsersAndDetectForeign(freshCls.newUsers, { anchorLost: freshAnchorLost });
+          if (done) return;
+          syncAckEmission();
+          const hasActiveAsst = freshCls.newAssistants.some(isActiveNewAssistant);
+          const failedUser = freshCls.newUsers.find((u) => Boolean(u.deliveryError));
           if (failedUser && !fresh.hasStop && !hasActiveAsst) {
             this.needsReloadBeforeNextTurn = true;
             finishErr(new Error(formatDeliveryErrorMessage(failedUser.deliveryError!)));
@@ -4163,18 +4619,22 @@ export class ChromeCdpMuseTransport implements MuseTransport {
           }
           const freshTid =
             resolvedThreadId ?? fresh.threadId ?? parseThreadIdFromPath(fresh.path);
+          const freshTainted = turnTaintedByForeign || reportedForeignIds.size > 0;
           const hasConfirmedNow =
+            !freshTainted &&
+            !freshAnchorLost &&
             freshTid !== null &&
-            freshUsers.some((u) =>
-              matchesConfirmedPrompt(u, expectedPromptFullNorm, expectedPromptHash),
-            );
+            freshCls.newUsers.length === 1 &&
+            isStableMessageId(freshCls.newUsers[0]!.id) &&
+            matchesConfirmedPrompt(freshCls.newUsers[0]!, expectedPromptFullNorm, expectedPromptHash);
           const mcpAct = cb.getMcpActivity?.() ?? { inFlight: 0, lastFinishedAt: 0 };
-          const hasMcpAct = mcpAct.inFlight > 0 || mcpAct.lastFinishedAt > 0;
+          const hasInFlightMcp = mcpAct.inFlight > 0;
+          const hasMcpAct = hasInFlightMcp || mcpAct.lastFinishedAt > 0;
           if (
-            hasConfirmedNow ||
-            hasActiveAsst ||
-            hasMcpAct ||
-            (fresh.hasStop && !hardWallExpired)
+            !freshTainted &&
+            (hasConfirmedNow ||
+              hasInFlightMcp ||
+              (!hardWallExpired && (hasActiveAsst || hasMcpAct || fresh.hasStop)))
           ) {
             dispatchState = "dispatched";
             watchdogTriggered = false;
@@ -4194,7 +4654,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
           expectedAttachmentNames,
         });
         if (done) return;
-        // R2-H2: Final post-cleanup reconcile before reporting safe-to-retry
+        // R2-H2 / H2: Final post-cleanup reconcile before reporting safe-to-retry
         const rawAfter = await client
           .evaluate<unknown>(
             "window.__kstudio_muse_snapshot ? window.__kstudio_muse_snapshot() : null",
@@ -4202,45 +4662,69 @@ export class ChromeCdpMuseTransport implements MuseTransport {
           .catch(() => null);
         if (done) return;
         const afterSnap = parseAndValidateDomSnapshot(rawAfter, bridgeToken, false);
-        const afterUsers = afterSnap
-          ? afterSnap.userItems.filter((u) => !preExistingIds.has(u.id))
-          : [];
-        const afterAssistants = afterSnap
-          ? afterSnap.assistantItems.filter((a) => !preExistingIds.has(a.id))
-          : [];
-        const afterHasActiveAsst = afterAssistants.some(isActiveNewAssistant);
-        const afterFailedUser = afterUsers.find((u) => Boolean(u.deliveryError));
-        if (afterFailedUser && !afterSnap?.hasStop && !afterHasActiveAsst) {
-          this.needsReloadBeforeNextTurn = true;
-          finishErr(new Error(formatDeliveryErrorMessage(afterFailedUser.deliveryError!)));
-          return;
+        let afterUsers: DomUserItem[] = [];
+        let afterHasActiveAsst = false;
+        let afterHasMcpAct = false;
+        if (afterSnap) {
+          const afterRoute = validateSnapshotRoute(afterSnap);
+          if (afterRoute !== "ok") {
+            handleInvalidRoute(afterRoute);
+            return;
+          }
+          const afterCls = classifySnapshot(afterSnap);
+          afterUsers = afterCls.newUsers;
+          const afterAnchorLost =
+            Boolean(req.threadId) && hadStableBaseline && !afterCls.hasVisibleStableAnchor;
+          reconcileUsersAndDetectForeign(afterUsers, { anchorLost: afterAnchorLost });
+          if (done) return;
+          syncAckEmission();
+          afterHasActiveAsst = afterCls.newAssistants.some(isActiveNewAssistant);
+          const afterFailedUser = afterUsers.find((u) => Boolean(u.deliveryError));
+          if (afterFailedUser && !afterSnap.hasStop && !afterHasActiveAsst) {
+            this.needsReloadBeforeNextTurn = true;
+            finishErr(new Error(formatDeliveryErrorMessage(afterFailedUser.deliveryError!)));
+            return;
+          }
+          const afterTid =
+            resolvedThreadId ?? afterSnap.threadId ?? parseThreadIdFromPath(afterSnap.path);
+          const afterTainted = turnTaintedByForeign || reportedForeignIds.size > 0;
+          const afterConfirmed =
+            !afterTainted &&
+            !afterAnchorLost &&
+            afterTid !== null &&
+            afterUsers.length === 1 &&
+            isStableMessageId(afterUsers[0]!.id) &&
+            matchesConfirmedPrompt(afterUsers[0]!, expectedPromptFullNorm, expectedPromptHash);
+          const afterMcpAct = cb.getMcpActivity?.() ?? { inFlight: 0, lastFinishedAt: 0 };
+          const afterHasInFlightMcp = afterMcpAct.inFlight > 0;
+          afterHasMcpAct = afterHasInFlightMcp || afterMcpAct.lastFinishedAt > 0;
+          const afterHardWallExpired =
+            initialDispatchAt > 0 && Date.now() - initialDispatchAt >= preAckHardCeilingMs;
+          if (
+            !afterTainted &&
+            (afterConfirmed ||
+              afterHasInFlightMcp ||
+              (!afterHardWallExpired && (afterHasActiveAsst || afterHasMcpAct || afterSnap.hasStop)))
+          ) {
+            dispatchState = "dispatched";
+            watchdogTriggered = false;
+            dispatchAt = Date.now();
+            this.needsReloadBeforeNextTurn = false;
+            evaluateSnapshot(afterSnap, false);
+            return;
+          }
         }
-        const afterTid =
-          resolvedThreadId ?? afterSnap?.threadId ?? (afterSnap ? parseThreadIdFromPath(afterSnap.path) : null);
-        const afterConfirmed =
-          afterTid !== null &&
-          afterUsers.some((u) =>
-            matchesConfirmedPrompt(u, expectedPromptFullNorm, expectedPromptHash),
-          );
-        const afterMcpAct = cb.getMcpActivity?.() ?? { inFlight: 0, lastFinishedAt: 0 };
-        const afterHasMcpAct = afterMcpAct.inFlight > 0 || afterMcpAct.lastFinishedAt > 0;
-        const afterHardWallExpired =
-          initialDispatchAt > 0 && Date.now() - initialDispatchAt >= preAckHardCeilingMs;
         if (
-          afterSnap &&
-          (afterHasActiveAsst ||
-            afterConfirmed ||
-            afterHasMcpAct ||
-            (afterSnap.hasStop && !afterHardWallExpired))
+          cleared &&
+          afterSnap !== null &&
+          !afterSnap.hasStop &&
+          isExpectedSafeRetryRoute(afterSnap) &&
+          !turnTaintedByForeign &&
+          reportedForeignIds.size === 0 &&
+          afterUsers.length === 0 &&
+          !afterHasActiveAsst &&
+          !afterHasMcpAct
         ) {
-          dispatchState = "dispatched";
-          watchdogTriggered = false;
-          dispatchAt = Date.now();
-          this.needsReloadBeforeNextTurn = false;
-          evaluateSnapshot(afterSnap, false);
-          return;
-        }
-        if (cleared && afterUsers.length === 0) {
           finishErr(
             new Error(
               "Muse không phản hồi sau khi bấm gửi (có thể kết nối Noise WS đang gián đoạn / 502). Draft chưa gửi đã được dọn sạch — bạn có thể gửi lại.",
@@ -4329,36 +4813,16 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       latestSnap = snap;
       const now = Date.now();
 
-      if (!isAllowedMuseUrl(snap.url) || isAuthCheckpointUrl(snap.url) || snap.hasLogin) {
-        finishErr(new MuseChromeCheckpointError());
+      const routeStatus = validateSnapshotRoute(snap);
+      if (routeStatus !== "ok") {
+        handleInvalidRoute(routeStatus);
         return;
-      }
-      if (snap.path === "/" && (resolvedThreadId || sentUserMsgId || sendInitiated)) {
-        // NEVER throw MuseThreadNotFoundError after sendInitiated/sentUserMsgId (avoids double-send retry!)
-        finishErr(
-          sendInitiated || sentUserMsgId
-            ? new Error("Muse thread bị chuyển về Main Chat sau khi đã gửi tin nhắn; dừng để tránh gửi trùng.")
-            : new MuseThreadNotFoundError("Muse thread bị chuyển về Main Chat trước khi gửi."),
-        );
-        return;
-      }
-
-      const detectedTid = snap.threadId ?? parseThreadIdFromPath(snap.path);
-      if (detectedTid && resolvedThreadId !== null && detectedTid !== resolvedThreadId) {
-        finishErr(new Error("Tab Chrome GUI đã chuyển sang thread khác trong khi đang gửi/chờ phản hồi."));
-        return;
-      }
-      if (detectedTid && !resolvedThreadId) {
-        resolvedThreadId = detectedTid;
-        cb.onThread?.(detectedTid, "chrome-cdp");
       }
 
       const userItems = Array.isArray(snap.userItems) ? snap.userItems : [];
-      const assistantItems = Array.isArray(snap.assistantItems) ? snap.assistantItems : [];
       // Absorb late-hydrated history & sidebar baseline while still before first send dispatch (H5)
       if (!sendInitiated) {
-        for (const u of userItems) preExistingIds.add(u.id);
-        for (const a of assistantItems) preExistingIds.add(a.id);
+        recordBaselineFromSnapshot(snap);
         if (snap.sidebarRows && snap.sidebarRows.length > 0) {
           baselineSidebar = {
             rows: snap.sidebarRows,
@@ -4385,14 +4849,20 @@ export class ChromeCdpMuseTransport implements MuseTransport {
         }
       }
 
-      const newUsers = userItems.filter((u) => !preExistingIds.has(u.id));
-      const hasAnyNewAssistant = assistantItems.some(
-        (a) => !preExistingIds.has(a.id) && isActiveNewAssistant(a),
-      );
+      const {
+        newUsers,
+        newAssistants: classifiedAssistants,
+        hasVisibleStableAnchor,
+      } = classifySnapshot(snap);
+      const anchorLost = Boolean(req.threadId) && hadStableBaseline && !hasVisibleStableAnchor;
+      const hasAnyNewAssistant = classifiedAssistants.some(isActiveNewAssistant);
       const mcpActNow = cb.getMcpActivity?.();
       const hasMcpActNow = Boolean(
         mcpActNow && (mcpActNow.inFlight > 0 || mcpActNow.lastFinishedAt > 0),
       );
+      // Reconcile identity & report any foreign user BEFORE deliveryError early returns (H2).
+      reconcileUsersAndDetectForeign(newUsers, { anchorLost });
+      if (done) return;
       if (newUsers.length > 0 && sendInitiated && !done) {
         const failedSelf = newUsers.find(
           (u) =>
@@ -4445,106 +4915,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
           }
         }
       }
-      if (newUsers.length > 0) {
-        if (!sentUserMsgId) {
-          // R2-C1: Only set confirmedUserAck when BOTH strict full-content match AND resolvedThreadId exist in the SAME snapshot
-          const strictMatch = newUsers.find((u) =>
-            matchesConfirmedPrompt(u, expectedPromptFullNorm, expectedPromptHash),
-          );
-          if (strictMatch) {
-            sentUserMsgId = strictMatch.id;
-            if (resolvedThreadId !== null) {
-              confirmedUserAck = true;
-              confirmedMsgId = strictMatch.id;
-              confirmedOnThreadId = resolvedThreadId;
-            }
-          } else {
-            const matched = newUsers.find((u) =>
-              matchesExpectedPrompt(u.textPreview, expectedPromptNorm),
-            );
-            if (matched) {
-              sentUserMsgId = matched.id;
-            } else if (
-              newUsers.length === 1 &&
-              newUsers[0]!.busy &&
-              (newUsers[0]!.textPreview ?? "").trim() === ""
-            ) {
-              // Single optimistic busy bubble while text is not yet hydrated (NOT confirmed for MCP admission)
-              sentUserMsgId = newUsers[0]!.id;
-            }
-          }
-        } else if (newUsers.length === 1 && newUsers[0]!.id !== sentUserMsgId) {
-          // Muse SPA replaces the temporary optimistic data-message-id in-place with the server UUID.
-          const candidate = newUsers[0]!;
-          if (
-            resolvedThreadId !== null &&
-            matchesConfirmedPrompt(candidate, expectedPromptFullNorm, expectedPromptHash)
-          ) {
-            sentUserMsgId = candidate.id;
-            confirmedUserAck = true;
-            confirmedMsgId = candidate.id;
-            confirmedOnThreadId = resolvedThreadId;
-          } else if (matchesExpectedPrompt(candidate.textPreview, expectedPromptNorm)) {
-            sentUserMsgId = candidate.id;
-            confirmedUserAck = false;
-            confirmedMsgId = null;
-            confirmedOnThreadId = null;
-          }
-        } else if (
-          !confirmedUserAck ||
-          confirmedMsgId !== sentUserMsgId ||
-          confirmedOnThreadId !== resolvedThreadId
-        ) {
-          const selfBubble = newUsers.find((u) => u.id === sentUserMsgId);
-          if (
-            resolvedThreadId !== null &&
-            selfBubble &&
-            matchesConfirmedPrompt(selfBubble, expectedPromptFullNorm, expectedPromptHash)
-          ) {
-            confirmedUserAck = true;
-            confirmedMsgId = selfBubble.id;
-            confirmedOnThreadId = resolvedThreadId;
-          } else if (confirmedOnThreadId !== null && confirmedOnThreadId !== resolvedThreadId) {
-            confirmedUserAck = false;
-            confirmedMsgId = null;
-            confirmedOnThreadId = null;
-          }
-        }
-        for (const u of newUsers) {
-          if (u.id !== sentUserMsgId && !reportedForeignIds.has(u.id)) {
-            reportedForeignIds.add(u.id);
-            this.onForeignActivity?.({
-              kind: "foreign_message",
-              severity: "critical",
-              threadId: resolvedThreadId,
-              messageId: u.id,
-              reason: "Phát hiện tin nhắn người dùng lạ chèn vào cùng thread Muse đang chạy.",
-            });
-          }
-        }
-      }
-      if (sentUserMsgId) {
-        const identityConfirmed =
-          confirmedUserAck &&
-          resolvedThreadId !== null &&
-          confirmedMsgId === sentUserMsgId &&
-          confirmedOnThreadId === resolvedThreadId;
-        const canConfirmNow = identityConfirmed && dispatchState === "dispatched";
-        const ackConfirmed = identityConfirmed && (canConfirmNow || dispatchState === "acked");
-        if (canConfirmNow) {
-          dispatchState = "acked";
-        }
-        const ackKey = resolvedThreadId ? `${resolvedThreadId}:${sentUserMsgId}:${ackConfirmed ? "c" : "u"}` : "";
-        if (resolvedThreadId && ackKey !== sentAckKey) {
-          sentAckKey = ackKey;
-          cb.onUserMessageAck?.({
-            threadId: resolvedThreadId,
-            messageId: sentUserMsgId,
-            vmId: "chrome-cdp",
-            confirmed: Boolean(ackConfirmed),
-          });
-        }
-      }
+      syncAckEmission();
 
       if (snap.hasStop) {
         sawStop = true;
@@ -4583,10 +4954,9 @@ export class ChromeCdpMuseTransport implements MuseTransport {
         lastKnownSentUserDomIndex = sentUserItem.domIndex;
       }
       const sentUserDomIndex = lastKnownSentUserDomIndex;
-      const newAssistants = assistantItems.filter(
+      const newAssistants = classifiedAssistants.filter(
         (a) =>
-          !preExistingIds.has(a.id) &&
-          (sentUserDomIndex === null || typeof a.domIndex !== "number" || a.domIndex > sentUserDomIndex),
+          sentUserDomIndex === null || typeof a.domIndex !== "number" || a.domIndex > sentUserDomIndex,
       );
       const combined = newAssistants
         .map((a) => a.markdown.trim())
@@ -4732,10 +5102,10 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       );
       const initialSnap = parseAndValidateDomSnapshot(rawInit, bridgeToken, false);
       if (initialSnap) {
-        preExistingIds = new Set([
-          ...initialSnap.userItems.map((u) => u.id),
-          ...initialSnap.assistantItems.map((a) => a.id),
-        ]);
+        preExistingIds = new Set();
+        baselineStableOrder.clear();
+        hadStableBaseline = false;
+        recordBaselineFromSnapshot(initialSnap);
         if (initialSnap.sidebarRows && initialSnap.sidebarRows.length > 0) {
           baselineSidebar = {
             rows: initialSnap.sidebarRows,

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import vm from "node:vm";
@@ -379,8 +379,11 @@ test("ChromeCdpMuseTransport streams new side-thread across /thread/new promotio
     assert.equal(res.text, "Đang check **repo**\n\nXong rồi!");
     assert.equal(deltas.join(""), "Đang check **repo**\n\nXong rồi!");
     assert.deepEqual(threadEvents, [threadUuid]);
-    assert.equal(ackEvents.length, 1);
+    assert.equal(ackEvents.length, 2);
     assert.equal(ackEvents[0].messageId, "u-1");
+    assert.equal(ackEvents[0].confirmed, true);
+    assert.equal(ackEvents[1].messageId, "u-1");
+    assert.equal(ackEvents[1].confirmed, false);
     assert.equal(foreignEvents.length, 1);
     assert.equal(foreignEvents[0].messageId, "u-foreign");
     assert.equal(mediaItems.length, 1);
@@ -2199,7 +2202,7 @@ test("Issue #1 & #2: bridge detects Working vs Completed browser-task and format
     },
   });
 
-  const transport = new ChromeCdpMuseTransport({ cdpUrl: srv.cdpUrl, accountId: "acc-code-bg", settleQuietMs: 50 });
+  const transport = new ChromeCdpMuseTransport({ cdpUrl: srv.cdpUrl, accountId: "acc-code-bg", settleQuietMs: 50, existingThreadHydrateMs: 0 });
   try {
     const ac = new AbortController();
     setTimeout(() => ac.abort(), 100);
@@ -3391,7 +3394,7 @@ test("Fix #1A: serializeCodeBlock preserves mixed .chl-line and unhighlighted st
     },
   });
 
-  const transport = new ChromeCdpMuseTransport({ cdpUrl: srv.cdpUrl, accountId: "acc-mixed-code", settleQuietMs: 50 });
+  const transport = new ChromeCdpMuseTransport({ cdpUrl: srv.cdpUrl, accountId: "acc-mixed-code", settleQuietMs: 50, existingThreadHydrateMs: 0 });
   try {
     const ac = new AbortController();
     setTimeout(() => ac.abort(), 100);
@@ -4835,7 +4838,10 @@ test("P0-4: suspect unread_indicator blocks all privileged tools (H3), cancels p
       signal: AbortSignal.timeout(10_000),
     });
 
-    await delay(120);
+    const p04WaitStart = Date.now();
+    while (!sendAccepted && Date.now() - p04WaitStart < 3000) await delay(20);
+    assert.equal(sendAccepted, true, "expected P0-4 turn to dispatch send before suspect unread check");
+    await delay(40);
     // Fire suspect unread_indicator on Main Chat BEFORE confirmed ACK (while waiting_for_ack)
     const unreadRows = [
       { idx: 0, isMain: true, isCurrent: false, hasUnread: true, sig: "aaaa0001" },
@@ -4940,7 +4946,10 @@ test("P0-4: suspect unread_indicator blocks all privileged tools (H3), cancels p
       emit: () => {},
       signal: AbortSignal.timeout(10_000),
     });
-    await delay(120);
+    const p04bWaitStart = Date.now();
+    while (!sendAccepted && Date.now() - p04bWaitStart < 3000) await delay(20);
+    assert.equal(sendAccepted, true, "expected P0-4 Part B turn to dispatch send");
+    await delay(40);
     lastEmit?.("Runtime.bindingCalled", {
       name: "__kstudio_dom_event",
       payload: JSON.stringify(
@@ -6441,6 +6450,7 @@ test("Post-optimistic-ack deliveryError & aria-busy demotion revoke confirmation
           settleQuietMs: 50,
           idleReloadMs: 60_000,
           postDispatchAckTimeoutMs: 5000,
+          existingThreadHydrateMs: 0,
         }),
     });
     const app = new Hono();
@@ -7582,5 +7592,1684 @@ test("MuseService quota: H1 quarantine guard/mid-flight/unlock, exact 10m TTL, c
   }
 });
 
+test("Prepended virtualized history & multi-user optimistic reconcile prevent false positives without weakening real intrusion detection", async () => {
+  // 1. Existing thread: prepended virtualized history with IDENTICAL prompt text + optimistic->server UUID rename
+  {
+    const tid = "6b5aec42-47fd-44fb-8284-d66d51c69683";
+    const curUrl = `https://muse.ai/thread/${tid}`;
+    const curPath = `/thread/${tid}`;
+    let bridgeToken = "";
+    const foreignEvents = [];
+    const ackEvents = [];
 
+    const snap3 = () => ({
+      bridgeToken,
+      url: curUrl,
+      path: curPath,
+      threadId: tid,
+      routeKey: "thread",
+      slotState: "closed",
+      hasStop: false,
+      hasLogin: false,
+      connStatus: "",
+      unreadCount: 0,
+      userItems: [
+        { id: "u0-old", busy: false, textPreview: "same prompt", domIndex: 0 },
+        { id: "u2-base", busy: false, textPreview: "earlier", domIndex: 2 },
+        { id: "srv-uuid-1", busy: false, textPreview: "same prompt", domIndex: 4 },
+      ],
+      assistantItems: [
+        { id: "a0-old", turnId: "t0", busy: false, streaming: false, markdown: "old", imageSrcs: [], domIndex: 1 },
+        { id: "a2-base", turnId: "t2", busy: false, streaming: false, markdown: "prev", imageSrcs: [], domIndex: 3 },
+        { id: "a3-new", turnId: "t3", busy: false, streaming: false, markdown: "ok", imageSrcs: [], domIndex: 5 },
+      ],
+    });
+
+    const srv = await createFakeCdpServer({
+      getUrl: () => curUrl,
+      onCommand: (method, params, { emit }) => {
+        if (method === "Runtime.evaluate") {
+          const expr = params.expression || "";
+          if (expr.includes("shellReady") && expr.includes("hasComposeBtn")) {
+            return {
+              result: {
+                value: {
+                  url: curUrl, path: curPath, hasLogin: false, shellReady: true,
+                  hasTextarea: true, hasComposeBtn: false, routeKey: "thread", msgCount: 2, hasStop: false,
+                },
+              },
+            };
+          }
+          if (expr.includes("__kstudio_muse_bridge_cleanup") && !expr.includes("if (typeof window.__kstudio_muse_bridge_cleanup === 'function')")) {
+            const tm = expr.match(/"bridgeToken":"([a-f0-9]+)"/);
+            if (tm) bridgeToken = tm[1];
+            return {
+              result: {
+                value: {
+                  bridgeToken, url: curUrl, path: curPath, threadId: tid,
+                  routeKey: "thread", slotState: "closed", hasStop: false, hasLogin: false, connStatus: "", unreadCount: 0,
+                  userItems: [{ id: "u2-base", busy: false, textPreview: "earlier", domIndex: 0 }],
+                  assistantItems: [{ id: "a2-base", turnId: "t2", busy: false, streaming: false, markdown: "prev", imageSrcs: [], domIndex: 1 }],
+                },
+              },
+            };
+          }
+          if (expr.includes("chat_send_message") && expr.includes(".click()")) {
+            setTimeout(() => {
+              emit("Runtime.bindingCalled", {
+                name: "__kstudio_dom_event",
+                payload: JSON.stringify({
+                  bridgeToken, url: curUrl, path: curPath, threadId: tid,
+                  routeKey: "thread", slotState: "open", hasStop: true, hasLogin: false, connStatus: "", unreadCount: 0,
+                  userItems: [
+                    { id: "u2-base", busy: false, textPreview: "earlier", domIndex: 0 },
+                    { id: "opt-1", busy: true, textPreview: "same prompt", domIndex: 2 },
+                  ],
+                  assistantItems: [
+                    { id: "a2-base", turnId: "t2", busy: false, streaming: false, markdown: "prev", imageSrcs: [], domIndex: 1 },
+                  ],
+                }),
+              });
+            }, 10);
+            setTimeout(() => {
+              emit("Runtime.bindingCalled", {
+                name: "__kstudio_dom_event",
+                payload: JSON.stringify({
+                  bridgeToken, url: curUrl, path: curPath, threadId: tid,
+                  routeKey: "thread", slotState: "open", hasStop: true, hasLogin: false, connStatus: "", unreadCount: 0,
+                  userItems: [
+                    { id: "u0-old", busy: false, textPreview: "same prompt", domIndex: 0 },
+                    { id: "u2-base", busy: false, textPreview: "earlier", domIndex: 2 },
+                    { id: "opt-1", busy: true, textPreview: "same prompt", domIndex: 4 },
+                  ],
+                  assistantItems: [
+                    { id: "a0-old", turnId: "t0", busy: false, streaming: false, markdown: "old", imageSrcs: [], domIndex: 1 },
+                    { id: "a2-base", turnId: "t2", busy: false, streaming: false, markdown: "prev", imageSrcs: [], domIndex: 3 },
+                  ],
+                }),
+              });
+            }, 30);
+            setTimeout(() => {
+              emit("Runtime.bindingCalled", {
+                name: "__kstudio_dom_event",
+                payload: JSON.stringify(snap3()),
+              });
+            }, 55);
+            return { result: { value: true } };
+          }
+          if (expr.includes("__kstudio_muse_snapshot")) {
+            return { result: { value: snap3() } };
+          }
+          return { result: { value: true } };
+        }
+        return {};
+      },
+    });
+    const transport = new ChromeCdpMuseTransport({
+      cdpUrl: srv.cdpUrl,
+      accountId: "acc-prepend-fp",
+      settleQuietMs: 60,
+      onForeignActivity: (ev) => foreignEvents.push(ev),
+    });
+    try {
+      const res = await transport.runTurn(
+        { threadId: tid, prompt: "same prompt", signal: new AbortController().signal },
+        { onUserMessageAck: (ack) => ackEvents.push(ack) },
+      );
+      assert.equal(res.text, "ok");
+      assert.equal(foreignEvents.length, 0, "prepended history must not trigger foreign_message");
+      assert.ok(
+        ackEvents.some((a) => a.messageId === "srv-uuid-1" && a.confirmed === true),
+        "expected confirmed ack for reconciled srv-uuid-1",
+      );
+      assert.equal(
+        ackEvents.some((a) => a.messageId === "u0-old"),
+        false,
+        "prepended u0-old with identical prompt text must never hijack sentUserMsgId",
+      );
+    } finally {
+      await transport.close();
+      await srv.close();
+    }
+  }
+
+  // 2. Real attack: concurrent tail foreign message alongside optimistic->server UUID rename
+  {
+    const tid = "77777777-7777-4777-8777-777777777777";
+    const curUrl = `https://muse.ai/thread/${tid}`;
+    const curPath = `/thread/${tid}`;
+    let bridgeToken = "";
+    const foreignEvents = [];
+    const ackEvents = [];
+
+    const attackSnap = () => ({
+      bridgeToken,
+      url: curUrl,
+      path: curPath,
+      threadId: tid,
+      routeKey: "thread",
+      slotState: "closed",
+      hasStop: false,
+      hasLogin: false,
+      connStatus: "",
+      unreadCount: 0,
+      userItems: [
+        { id: "u1-base", busy: false, textPreview: "base", domIndex: 0 },
+        { id: "srv-self", busy: false, textPreview: "hello self", domIndex: 2 },
+        { id: "u-evil", busy: false, textPreview: "injected", domIndex: 3 },
+      ],
+      assistantItems: [
+        { id: "a1-base", turnId: "t1", busy: false, streaming: false, markdown: "prev", imageSrcs: [], domIndex: 1 },
+        { id: "a2-new", turnId: "t2", busy: false, streaming: false, markdown: "reply", imageSrcs: [], domIndex: 4 },
+      ],
+    });
+
+    const srv = await createFakeCdpServer({
+      getUrl: () => curUrl,
+      onCommand: (method, params, { emit }) => {
+        if (method === "Runtime.evaluate") {
+          const expr = params.expression || "";
+          if (expr.includes("shellReady") && expr.includes("hasComposeBtn")) {
+            return {
+              result: {
+                value: {
+                  url: curUrl, path: curPath, hasLogin: false, shellReady: true,
+                  hasTextarea: true, hasComposeBtn: false, routeKey: "thread", msgCount: 2, hasStop: false,
+                },
+              },
+            };
+          }
+          if (expr.includes("__kstudio_muse_bridge_cleanup") && !expr.includes("if (typeof window.__kstudio_muse_bridge_cleanup === 'function')")) {
+            const tm = expr.match(/"bridgeToken":"([a-f0-9]+)"/);
+            if (tm) bridgeToken = tm[1];
+            return {
+              result: {
+                value: {
+                  bridgeToken, url: curUrl, path: curPath, threadId: tid,
+                  routeKey: "thread", slotState: "closed", hasStop: false, hasLogin: false, connStatus: "", unreadCount: 0,
+                  userItems: [{ id: "u1-base", busy: false, textPreview: "base", domIndex: 0 }],
+                  assistantItems: [{ id: "a1-base", turnId: "t1", busy: false, streaming: false, markdown: "prev", imageSrcs: [], domIndex: 1 }],
+                },
+              },
+            };
+          }
+          if (expr.includes("chat_send_message") && expr.includes(".click()")) {
+            setTimeout(() => {
+              emit("Runtime.bindingCalled", {
+                name: "__kstudio_dom_event",
+                payload: JSON.stringify({
+                  bridgeToken, url: curUrl, path: curPath, threadId: tid,
+                  routeKey: "thread", slotState: "open", hasStop: true, hasLogin: false, connStatus: "", unreadCount: 0,
+                  userItems: [
+                    { id: "u1-base", busy: false, textPreview: "base", domIndex: 0 },
+                    { id: "opt-1", busy: true, textPreview: "hello self", domIndex: 2 },
+                  ],
+                  assistantItems: [
+                    { id: "a1-base", turnId: "t1", busy: false, streaming: false, markdown: "prev", imageSrcs: [], domIndex: 1 },
+                  ],
+                }),
+              });
+            }, 10);
+            setTimeout(() => {
+              emit("Runtime.bindingCalled", {
+                name: "__kstudio_dom_event",
+                payload: JSON.stringify(attackSnap()),
+              });
+            }, 35);
+            return { result: { value: true } };
+          }
+          if (expr.includes("__kstudio_muse_snapshot")) {
+            return { result: { value: attackSnap() } };
+          }
+          return { result: { value: true } };
+        }
+        return {};
+      },
+    });
+    const transport = new ChromeCdpMuseTransport({
+      cdpUrl: srv.cdpUrl,
+      accountId: "acc-tail-evil",
+      settleQuietMs: 60,
+      onForeignActivity: (ev) => foreignEvents.push(ev),
+    });
+    try {
+      await transport.runTurn(
+        { threadId: tid, prompt: "hello self", signal: new AbortController().signal },
+        { onUserMessageAck: (ack) => ackEvents.push(ack) },
+      );
+      assert.equal(foreignEvents.length, 1);
+      assert.equal(foreignEvents[0].kind, "foreign_message");
+      assert.equal(foreignEvents[0].messageId, "u-evil");
+      assert.equal(
+        ackEvents.some((a) => a.confirmed === true),
+        false,
+        "tainted snapshot with foreign tail message must NEVER emit confirmed:true ack",
+      );
+    } finally {
+      await transport.close();
+      await srv.close();
+    }
+  }
+
+  // 3a. Fail-closed: brand-new thread (threadId: null) still flags extra user bubble at domIndex: 0
+  {
+    const tid = "88888888-8888-4888-8888-888888888888";
+    let curPath = "/thread/new";
+    let curUrl = "https://muse.ai/thread/new";
+    let bridgeToken = "";
+    const foreignEvents = [];
+
+    const newThreadSnap = () => ({
+      bridgeToken,
+      url: curUrl,
+      path: curPath,
+      threadId: tid,
+      routeKey: "thread",
+      slotState: "closed",
+      hasStop: false,
+      hasLogin: false,
+      connStatus: "",
+      unreadCount: 0,
+      userItems: [
+        { id: "u-foreign-new", busy: false, textPreview: "intruder", domIndex: 0 },
+        { id: "u-self-new", busy: false, textPreview: "my prompt", domIndex: 1 },
+      ],
+      assistantItems: [
+        { id: "a-new", turnId: "t1", busy: false, streaming: false, markdown: "done", imageSrcs: [], domIndex: 2 },
+      ],
+    });
+
+    const srv = await createFakeCdpServer({
+      getUrl: () => curUrl,
+      onCommand: (method, params, { emit }) => {
+        if (method === "Runtime.evaluate") {
+          const expr = params.expression || "";
+          if (expr.includes("shellReady") && expr.includes("hasComposeBtn")) {
+            return {
+              result: {
+                value: {
+                  url: curUrl, path: curPath, hasLogin: false, shellReady: true,
+                  hasTextarea: true, hasComposeBtn: false, routeKey: "draft", msgCount: 0, hasStop: false,
+                },
+              },
+            };
+          }
+          if (expr.includes("__kstudio_muse_bridge_cleanup") && !expr.includes("if (typeof window.__kstudio_muse_bridge_cleanup === 'function')")) {
+            const tm = expr.match(/"bridgeToken":"([a-f0-9]+)"/);
+            if (tm) bridgeToken = tm[1];
+            return {
+              result: {
+                value: {
+                  bridgeToken, url: curUrl, path: curPath, threadId: null,
+                  routeKey: "draft", slotState: "closed", hasStop: false, hasLogin: false, connStatus: "", unreadCount: 0,
+                  userItems: [], assistantItems: [],
+                },
+              },
+            };
+          }
+          if (expr.includes("chat_send_message") && expr.includes(".click()")) {
+            curPath = `/thread/${tid}`;
+            curUrl = `https://muse.ai/thread/${tid}`;
+            setTimeout(() => {
+              emit("Runtime.bindingCalled", {
+                name: "__kstudio_dom_event",
+                payload: JSON.stringify(newThreadSnap()),
+              });
+            }, 15);
+            return { result: { value: true } };
+          }
+          if (expr.includes("__kstudio_muse_snapshot")) {
+            return { result: { value: newThreadSnap() } };
+          }
+          return { result: { value: true } };
+        }
+        return {};
+      },
+    });
+    const transport = new ChromeCdpMuseTransport({
+      cdpUrl: srv.cdpUrl,
+      accountId: "acc-new-thread-fc",
+      settleQuietMs: 60,
+      onForeignActivity: (ev) => foreignEvents.push(ev),
+    });
+    try {
+      await transport.runTurn(
+        { threadId: null, prompt: "my prompt", signal: new AbortController().signal },
+        {},
+      );
+      assert.equal(foreignEvents.length, 1);
+      assert.equal(foreignEvents[0].messageId, "u-foreign-new");
+    } finally {
+      await transport.close();
+      await srv.close();
+    }
+  }
+
+  // 3b. Fail-closed: existing thread still flags unknown user bubble when domIndex is missing
+  {
+    const tid = "99999999-9999-4999-8999-999999999999";
+    const curUrl = `https://muse.ai/thread/${tid}`;
+    const curPath = `/thread/${tid}`;
+    let bridgeToken = "";
+    const foreignEvents = [];
+
+    const missingIdxSnap = () => ({
+      bridgeToken,
+      url: curUrl,
+      path: curPath,
+      threadId: tid,
+      routeKey: "thread",
+      slotState: "closed",
+      hasStop: false,
+      hasLogin: false,
+      connStatus: "",
+      unreadCount: 0,
+      userItems: [
+        { id: "u-base", busy: false, textPreview: "base", domIndex: 0 },
+        { id: "u-missing-idx", busy: false, textPreview: "sneaky" },
+        { id: "u-self", busy: false, textPreview: "my msg", domIndex: 2 },
+      ],
+      assistantItems: [
+        { id: "a-base", turnId: "t0", busy: false, streaming: false, markdown: "prev", imageSrcs: [], domIndex: 1 },
+        { id: "a-new", turnId: "t1", busy: false, streaming: false, markdown: "ok", imageSrcs: [], domIndex: 3 },
+      ],
+    });
+
+    const srv = await createFakeCdpServer({
+      getUrl: () => curUrl,
+      onCommand: (method, params, { emit }) => {
+        if (method === "Runtime.evaluate") {
+          const expr = params.expression || "";
+          if (expr.includes("shellReady") && expr.includes("hasComposeBtn")) {
+            return {
+              result: {
+                value: {
+                  url: curUrl, path: curPath, hasLogin: false, shellReady: true,
+                  hasTextarea: true, hasComposeBtn: false, routeKey: "thread", msgCount: 2, hasStop: false,
+                },
+              },
+            };
+          }
+          if (expr.includes("__kstudio_muse_bridge_cleanup") && !expr.includes("if (typeof window.__kstudio_muse_bridge_cleanup === 'function')")) {
+            const tm = expr.match(/"bridgeToken":"([a-f0-9]+)"/);
+            if (tm) bridgeToken = tm[1];
+            return {
+              result: {
+                value: {
+                  bridgeToken, url: curUrl, path: curPath, threadId: tid,
+                  routeKey: "thread", slotState: "closed", hasStop: false, hasLogin: false, connStatus: "", unreadCount: 0,
+                  userItems: [{ id: "u-base", busy: false, textPreview: "base", domIndex: 0 }],
+                  assistantItems: [{ id: "a-base", turnId: "t0", busy: false, streaming: false, markdown: "prev", imageSrcs: [], domIndex: 1 }],
+                },
+              },
+            };
+          }
+          if (expr.includes("chat_send_message") && expr.includes(".click()")) {
+            setTimeout(() => {
+              emit("Runtime.bindingCalled", {
+                name: "__kstudio_dom_event",
+                payload: JSON.stringify(missingIdxSnap()),
+              });
+            }, 15);
+            return { result: { value: true } };
+          }
+          if (expr.includes("__kstudio_muse_snapshot")) {
+            return { result: { value: missingIdxSnap() } };
+          }
+          return { result: { value: true } };
+        }
+        return {};
+      },
+    });
+    const transport = new ChromeCdpMuseTransport({
+      cdpUrl: srv.cdpUrl,
+      accountId: "acc-missing-domidx",
+      settleQuietMs: 60,
+      onForeignActivity: (ev) => foreignEvents.push(ev),
+    });
+    try {
+      await transport.runTurn(
+        { threadId: tid, prompt: "my msg", signal: new AbortController().signal },
+        {},
+      );
+      assert.equal(foreignEvents.length, 1);
+      assert.equal(foreignEvents[0].messageId, "u-missing-idx");
+    } finally {
+      await transport.close();
+      await srv.close();
+    }
+  }
+
+  // 4. Existing-thread navigation waits briefly for msgCount > 0 before installing bridge
+  {
+    const tid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    let curPath = "/thread/other";
+    let curUrl = "https://muse.ai/thread/other";
+    let targetPollCount = 0;
+    let bridgeInstalledAtPollCount = -1;
+    let bridgeToken = "";
+
+    const srv = await createFakeCdpServer({
+      getUrl: () => curUrl,
+      onCommand: (method, params, { emit }) => {
+        if (method === "Page.navigate") {
+          curUrl = params.url;
+          curPath = new URL(params.url).pathname;
+          return {};
+        }
+        if (method === "Runtime.evaluate") {
+          const expr = params.expression || "";
+          if (expr.includes("shellReady") && expr.includes("hasComposeBtn")) {
+            let msgCount = 2;
+            if (curPath === `/thread/${tid}`) {
+              targetPollCount += 1;
+              msgCount = targetPollCount >= 2 ? 2 : 0;
+            }
+            return {
+              result: {
+                value: {
+                  url: curUrl, path: curPath, hasLogin: false, shellReady: true,
+                  hasTextarea: true, hasComposeBtn: false, routeKey: "thread", msgCount, hasStop: false,
+                },
+              },
+            };
+          }
+          if (expr.includes("__kstudio_muse_bridge_cleanup") && !expr.includes("if (typeof window.__kstudio_muse_bridge_cleanup === 'function')")) {
+            bridgeInstalledAtPollCount = targetPollCount;
+            const tm = expr.match(/"bridgeToken":"([a-f0-9]+)"/);
+            if (tm) bridgeToken = tm[1];
+            return {
+              result: {
+                value: {
+                  bridgeToken, url: curUrl, path: curPath, threadId: tid,
+                  routeKey: "thread", slotState: "closed", hasStop: false, hasLogin: false, connStatus: "", unreadCount: 0,
+                  userItems: [{ id: "u-hyd", busy: false, textPreview: "prev", domIndex: 0 }],
+                  assistantItems: [{ id: "a-hyd", turnId: "t0", busy: false, streaming: false, markdown: "prev", imageSrcs: [], domIndex: 1 }],
+                },
+              },
+            };
+          }
+          if (expr.includes("chat_send_message") && expr.includes(".click()")) {
+            setTimeout(() => {
+              emit("Runtime.bindingCalled", {
+                name: "__kstudio_dom_event",
+                payload: JSON.stringify({
+                  bridgeToken, url: curUrl, path: curPath, threadId: tid,
+                  routeKey: "thread", slotState: "closed", hasStop: false, hasLogin: false, connStatus: "", unreadCount: 0,
+                  userItems: [
+                    { id: "u-hyd", busy: false, textPreview: "prev", domIndex: 0 },
+                    { id: "u-now", busy: false, textPreview: "ping", domIndex: 2 },
+                  ],
+                  assistantItems: [
+                    { id: "a-hyd", turnId: "t0", busy: false, streaming: false, markdown: "prev", imageSrcs: [], domIndex: 1 },
+                    { id: "a-now", turnId: "t1", busy: false, streaming: false, markdown: "pong", imageSrcs: [], domIndex: 3 },
+                  ],
+                }),
+              });
+            }, 15);
+            return { result: { value: true } };
+          }
+          if (expr.includes("__kstudio_muse_snapshot")) {
+            return {
+              result: {
+                value: {
+                  bridgeToken, url: curUrl, path: curPath, threadId: tid,
+                  routeKey: "thread", slotState: "closed", hasStop: false, hasLogin: false, connStatus: "", unreadCount: 0,
+                  userItems: [
+                    { id: "u-hyd", busy: false, textPreview: "prev", domIndex: 0 },
+                    { id: "u-now", busy: false, textPreview: "ping", domIndex: 2 },
+                  ],
+                  assistantItems: [
+                    { id: "a-hyd", turnId: "t0", busy: false, streaming: false, markdown: "prev", imageSrcs: [], domIndex: 1 },
+                    { id: "a-now", turnId: "t1", busy: false, streaming: false, markdown: "pong", imageSrcs: [], domIndex: 3 },
+                  ],
+                },
+              },
+            };
+          }
+          return { result: { value: true } };
+        }
+        return {};
+      },
+    });
+    const transport = new ChromeCdpMuseTransport({
+      cdpUrl: srv.cdpUrl,
+      accountId: "acc-nav-hydrate",
+      settleQuietMs: 60,
+    });
+    try {
+      const res = await transport.runTurn(
+        { threadId: tid, prompt: "ping", signal: new AbortController().signal },
+        {},
+      );
+      assert.equal(res.text, "pong");
+      assert.ok(targetPollCount >= 2, `expected hydration wait poll >= 2, got ${targetPollCount}`);
+      assert.ok(bridgeInstalledAtPollCount >= 2, "bridge must be installed after msgCount > 0");
+    } finally {
+      await transport.close();
+      await srv.close();
+    }
+  }
+});
+
+test("Round 2 GPT regressions: H1/H2/M1/M3/M4/L1 and all 6 mandatory security test gaps", async () => {
+  async function runScenario({
+    tid = "10101010-1010-4010-8010-101010101010",
+    prompt = "r2 prompt",
+    initialSnap,
+    initialUrl,
+    initialPath,
+    onSend,
+    onPreSend,
+    onBridgeInstall,
+    onReload,
+    snapshotOverride,
+    clearResult = true,
+    stopClickClearsStop = true,
+    transportOpts = {},
+    routePoll,
+    signal,
+    cb = {},
+  }) {
+    let curPath = initialPath ?? `/thread/${tid}`;
+    let curUrl = initialUrl ?? `https://muse.ai${curPath}`;
+    let bridgeToken = "";
+    let sent = false;
+    let latestSnap = null;
+    let snapshotEvalCount = 0;
+    let clearCallCount = 0;
+    let bridgeInstallCount = 0;
+    let reloadCount = 0;
+    let emitRef = null;
+    const foreignEvents = [];
+    const ackEvents = [];
+    const makeFull = (partial) => ({
+      bridgeToken,
+      url: curUrl,
+      path: curPath,
+      threadId: tid,
+      routeKey: "thread",
+      slotState: "closed",
+      hasStop: false,
+      hasLogin: false,
+      connStatus: "",
+      unreadCount: 0,
+      userItems: [],
+      assistantItems: [],
+      ...partial,
+    });
+    const emitSnapHelper = (partial) => {
+      latestSnap = makeFull(partial);
+      emitRef?.("Runtime.bindingCalled", {
+        name: "__kstudio_dom_event",
+        payload: JSON.stringify(latestSnap),
+      });
+    };
+    const srv = await createFakeCdpServer({
+      getUrl: () => curUrl,
+      onCommand: (method, params, { emit }) => {
+        emitRef = emit;
+        if (method === "Page.navigate") {
+          curUrl = params.url;
+          curPath = new URL(params.url).pathname;
+          return {};
+        }
+        if (method === "Page.reload") {
+          reloadCount += 1;
+          onReload?.({ curUrl, curPath });
+          return {};
+        }
+        if (method === "Runtime.evaluate") {
+          const expr = params.expression || "";
+          if (expr.includes("shellReady") && expr.includes("hasComposeBtn")) {
+            if (routePoll) return { result: { value: routePoll({ curUrl, curPath, tid }) } };
+            return {
+              result: {
+                value: {
+                  url: curUrl,
+                  path: curPath,
+                  hasLogin: false,
+                  shellReady: true,
+                  hasTextarea: true,
+                  hasComposeBtn: false,
+                  routeKey: "thread",
+                  msgCount: initialSnap ? initialSnap.userItems.length + initialSnap.assistantItems.length : 0,
+                  hasStop: false,
+                },
+              },
+            };
+          }
+          if (expr.includes("__kstudio_muse_bridge_cleanup") && !expr.includes("if (typeof window.__kstudio_muse_bridge_cleanup === 'function')")) {
+            const tm = expr.match(/"bridgeToken":"([a-f0-9]+)"/);
+            if (tm) bridgeToken = tm[1];
+            bridgeInstallCount += 1;
+            onBridgeInstall?.({ bridgeInstallCount });
+            latestSnap = makeFull(initialSnap ?? {});
+            return { result: { value: latestSnap } };
+          }
+          if (expr.includes("let clearedText = false") || expr.includes("return clearedText")) {
+            clearCallCount += 1;
+            return { result: { value: clearResult } };
+          }
+          if (expr.includes("HTMLTextAreaElement.prototype")) {
+            sent = false;
+            onPreSend?.({ emitSnap: emitSnapHelper });
+            return { result: { value: { ok: true, msgCount: initialSnap ? initialSnap.userItems.length : 0 } } };
+          }
+          if (expr.includes("__kstudio_wait_send_ready")) return { result: { value: true } };
+          if (expr.includes("__kstudio_check_send_accepted")) {
+            return {
+              result: {
+                value: sent
+                  ? { status: "accepted" }
+                  : { status: "pending", taMissing: false, msgCount: 0, msgCountIncreased: false, slotOpen: true, sendEnabled: true, draftMatches: true, hasRect: true, x: 100, y: 100 },
+              },
+            };
+          }
+          if (expr.includes("chat_stop_response")) {
+            if (stopClickClearsStop && expr.includes(".click()") && latestSnap?.hasStop) {
+              latestSnap = { ...latestSnap, hasStop: false };
+            }
+            return { result: { value: Boolean(latestSnap?.hasStop) } };
+          }
+          if (expr.includes("chat_send_message") && expr.includes(".click()")) {
+            sent = true;
+            onSend?.({ emitSnap: emitSnapHelper, setLatest: (p) => { latestSnap = makeFull(p); } });
+            return { result: { value: true } };
+          }
+          if (expr.includes("__kstudio_muse_snapshot")) {
+            snapshotEvalCount += 1;
+            if (snapshotOverride) {
+              const out = snapshotOverride({ count: snapshotEvalCount, makeFull, latestSnap });
+              return { result: { value: out } };
+            }
+            return { result: { value: latestSnap ?? makeFull(initialSnap ?? {}) } };
+          }
+          if (expr.includes("nativeSetter") || expr.includes("dispatchEvent(new Event(\"input\"")) {
+            return { result: { value: clearResult } };
+          }
+          return { result: { value: clearResult } };
+        }
+        return {};
+      },
+    });
+    const transport = new ChromeCdpMuseTransport({
+      cdpUrl: srv.cdpUrl,
+      accountId: `acc-r2-${Math.random().toString(16).slice(2, 8)}`,
+      settleQuietMs: 60,
+      idleReloadMs: 60_000,
+      existingThreadHydrateMs: 250,
+      onForeignActivity: (ev) => foreignEvents.push(ev),
+      ...transportOpts,
+    });
+    try {
+      let err = null;
+      let res = null;
+      try {
+        res = await transport.runTurn(
+          { threadId: tid, prompt, signal: signal ?? AbortSignal.timeout(4000) },
+          {
+            ...cb,
+            onUserMessageAck: (ack) => {
+              ackEvents.push(ack);
+              cb.onUserMessageAck?.(ack);
+            },
+          },
+        );
+      } catch (e) {
+        err = e;
+      }
+      return {
+        res,
+        err,
+        foreignEvents,
+        ackEvents,
+        snapshotEvalCount,
+        clearCallCount,
+        bridgeInstallCount,
+        reloadCount,
+        transport,
+      };
+    } finally {
+      await transport.close();
+      await srv.close();
+    }
+  }
+
+  // Gap 1a (H1): Interleaved unknown bubble between two baseline messages MUST be flagged foreign
+  {
+    const out = await runScenario({
+      prompt: "self interleaved",
+      initialSnap: {
+        userItems: [{ id: "u-base", busy: false, textPreview: "base", domIndex: 0 }],
+        assistantItems: [{ id: "a-base", turnId: "t0", busy: false, streaming: false, markdown: "prev", imageSrcs: [], domIndex: 1 }],
+      },
+      onSend: ({ emitSnap }) => {
+        setTimeout(() => {
+          emitSnap({
+            userItems: [
+              { id: "u-base", busy: false, textPreview: "base", domIndex: 0 },
+              { id: "u-interleaved", busy: false, textPreview: "sneaky", domIndex: 1 },
+              { id: "a-base", busy: false, textPreview: "unused", domIndex: 99 }, // ignored by role, baseline a-base stays at 2
+            ].slice(0, 2).concat([{ id: "u-self", busy: false, textPreview: "self interleaved", domIndex: 3 }]),
+            assistantItems: [
+              { id: "a-base", turnId: "t0", busy: false, streaming: false, markdown: "prev", imageSrcs: [], domIndex: 2 },
+              { id: "a-new", turnId: "t1", busy: false, streaming: false, markdown: "ok", imageSrcs: [], domIndex: 4 },
+            ],
+          });
+        }, 15);
+      },
+    });
+    assert.equal(out.foreignEvents.length, 1);
+    assert.equal(out.foreignEvents[0].messageId, "u-interleaved");
+    assert.equal(out.ackEvents.some((a) => a.confirmed === true), false);
+  }
+
+  // Gap 1b (H1): Non-sticky prepended history re-evaluated when it moves to tail
+  {
+    const out = await runScenario({
+      prompt: "move test",
+      initialSnap: {
+        userItems: [{ id: "u-base", busy: false, textPreview: "base", domIndex: 0 }],
+        assistantItems: [{ id: "a-base", turnId: "t0", busy: false, streaming: false, markdown: "prev", imageSrcs: [], domIndex: 1 }],
+      },
+      onSend: ({ emitSnap }) => {
+        setTimeout(() => {
+          emitSnap({
+            hasStop: true,
+            userItems: [
+              { id: "u-hist", busy: false, textPreview: "old hist", domIndex: 0 },
+              { id: "u-base", busy: false, textPreview: "base", domIndex: 1 },
+              { id: "u-self", busy: false, textPreview: "move test", domIndex: 3 },
+            ],
+            assistantItems: [
+              { id: "a-base", turnId: "t0", busy: false, streaming: false, markdown: "prev", imageSrcs: [], domIndex: 2 },
+            ],
+          });
+        }, 15);
+        setTimeout(() => {
+          emitSnap({
+            hasStop: false,
+            userItems: [
+              { id: "u-base", busy: false, textPreview: "base", domIndex: 0 },
+              { id: "u-self", busy: false, textPreview: "move test", domIndex: 2 },
+              { id: "u-hist", busy: false, textPreview: "old hist", domIndex: 3 },
+            ],
+            assistantItems: [
+              { id: "a-base", turnId: "t0", busy: false, streaming: false, markdown: "prev", imageSrcs: [], domIndex: 1 },
+              { id: "a-new", turnId: "t1", busy: false, streaming: false, markdown: "ok", imageSrcs: [], domIndex: 4 },
+            ],
+          });
+        }, 45);
+      },
+    });
+    assert.equal(out.foreignEvents.length, 1);
+    assert.equal(out.foreignEvents[0].messageId, "u-hist");
+    assert.equal(out.ackEvents.some((a) => a.messageId === "u-self" && a.confirmed === true), true);
+    assert.equal(out.ackEvents[out.ackEvents.length - 1].confirmed, false);
+  }
+
+  // Gap 1c (H1): idx-* anchor rejected & reordered baseline rejected
+  {
+    const idxOut = await runScenario({
+      prompt: "idx check",
+      initialSnap: {
+        userItems: [{ id: "idx-0", busy: false, textPreview: "unstable", domIndex: 0 }],
+        assistantItems: [{ id: "idx-1", turnId: "t0", busy: false, streaming: false, markdown: "prev", imageSrcs: [], domIndex: 1 }],
+      },
+      onSend: ({ emitSnap }) => {
+        setTimeout(() => {
+          emitSnap({
+            userItems: [
+              { id: "u-prefix-bad", busy: false, textPreview: "foreign", domIndex: 0 },
+              { id: "idx-0", busy: false, textPreview: "unstable", domIndex: 1 },
+              { id: "u-self", busy: false, textPreview: "idx check", domIndex: 3 },
+            ],
+            assistantItems: [
+              { id: "idx-1", turnId: "t0", busy: false, streaming: false, markdown: "prev", imageSrcs: [], domIndex: 2 },
+              { id: "a-new", turnId: "t1", busy: false, streaming: false, markdown: "ok", imageSrcs: [], domIndex: 4 },
+            ],
+          });
+        }, 15);
+      },
+    });
+    assert.equal(idxOut.foreignEvents.some((e) => e.messageId === "u-prefix-bad"), true);
+    assert.equal(idxOut.foreignEvents.some((e) => e.messageId === "idx-0"), true);
+    assert.equal(idxOut.ackEvents.some((a) => a.confirmed === true), false);
+
+    // Direct idx-0 content/role replacement at the same index MUST NOT be hidden by preExistingIds
+    const idxReplaceOut = await runScenario({
+      prompt: "idx replace",
+      initialSnap: {
+        userItems: [{ id: "idx-0", busy: false, textPreview: "old unstable", domIndex: 0 }],
+        assistantItems: [{ id: "idx-1", turnId: "t0", busy: false, streaming: false, markdown: "prev", imageSrcs: [], domIndex: 1 }],
+      },
+      onSend: ({ emitSnap }) => {
+        setTimeout(() => {
+          emitSnap({
+            userItems: [
+              { id: "idx-0", busy: false, textPreview: "injected replacement", domIndex: 0 },
+              { id: "u-self", busy: false, textPreview: "idx replace", domIndex: 1 },
+            ],
+            assistantItems: [
+              { id: "a-new", turnId: "t1", busy: false, streaming: false, markdown: "ok", imageSrcs: [], domIndex: 2 },
+            ],
+          });
+        }, 15);
+      },
+    });
+    assert.equal(idxReplaceOut.foreignEvents.some((e) => e.messageId === "idx-0"), true);
+    assert.equal(idxReplaceOut.ackEvents.some((a) => a.confirmed === true), false);
+
+    // Gap 1d (R2-L1): Pre-send unmounted baseline anchor returning without rank fails closed
+    const unrankedAnchorOut = await runScenario({
+      prompt: "unranked anchor",
+      initialSnap: {
+        userItems: [{ id: "u-base-1", busy: false, textPreview: "base1", domIndex: 0 }],
+        assistantItems: [{ id: "a-base-1", turnId: "t0", busy: false, streaming: false, markdown: "prev", imageSrcs: [], domIndex: 1 }],
+      },
+      onPreSend: ({ emitSnap }) => {
+        emitSnap({
+          userItems: [],
+          assistantItems: [{ id: "a-base-1", turnId: "t0", busy: false, streaming: false, markdown: "prev", imageSrcs: [], domIndex: 0 }],
+        });
+      },
+      onSend: ({ emitSnap }) => {
+        setTimeout(() => {
+          emitSnap({
+            userItems: [
+              { id: "u-prefix-bad", busy: false, textPreview: "foreign", domIndex: 0 },
+              { id: "u-base-1", busy: false, textPreview: "base1", domIndex: 1 },
+              { id: "u-self", busy: false, textPreview: "unranked anchor", domIndex: 3 },
+            ],
+            assistantItems: [
+              { id: "a-base-1", turnId: "t0", busy: false, streaming: false, markdown: "prev", imageSrcs: [], domIndex: 2 },
+              { id: "a-new", turnId: "t1", busy: false, streaming: false, markdown: "ok", imageSrcs: [], domIndex: 4 },
+            ],
+          });
+        }, 15);
+      },
+    });
+    assert.equal(unrankedAnchorOut.foreignEvents.some((e) => e.messageId === "u-prefix-bad"), true);
+    assert.equal(unrankedAnchorOut.ackEvents.some((a) => a.confirmed === true), false);
+
+    const reorderOut = await runScenario({
+      prompt: "reorder check",
+      initialSnap: {
+        userItems: [{ id: "u-base", busy: false, textPreview: "base", domIndex: 0 }],
+        assistantItems: [{ id: "a-base", turnId: "t0", busy: false, streaming: false, markdown: "prev", imageSrcs: [], domIndex: 1 }],
+      },
+      onSend: ({ emitSnap }) => {
+        setTimeout(() => {
+          emitSnap({
+            userItems: [
+              { id: "u-prefix-bad", busy: false, textPreview: "foreign", domIndex: 0 },
+              { id: "u-base", busy: false, textPreview: "base", domIndex: 2 },
+              { id: "u-self", busy: false, textPreview: "reorder check", domIndex: 3 },
+            ],
+            assistantItems: [
+              { id: "a-base", turnId: "t0", busy: false, streaming: false, markdown: "prev", imageSrcs: [], domIndex: 1 },
+              { id: "a-new", turnId: "t1", busy: false, streaming: false, markdown: "ok", imageSrcs: [], domIndex: 4 },
+            ],
+          });
+        }, 15);
+      },
+    });
+    assert.equal(reorderOut.foreignEvents.length, 1);
+    assert.equal(reorderOut.foreignEvents[0].messageId, "u-prefix-bad");
+    assert.equal(reorderOut.ackEvents.some((a) => a.confirmed === true), false);
+  }
+
+  // Gap 2a & 2b (H2): Watchdog fresh sees foreign then afterSnap only has self; afterSnap === null forbids safe-to-retry
+  {
+    const wdForeign = await runScenario({
+      prompt: "wd self",
+      initialSnap: { userItems: [], assistantItems: [] },
+      transportOpts: { postDispatchAckTimeoutMs: 80 },
+      snapshotOverride: ({ count, makeFull }) => {
+        if (count === 1) {
+          return makeFull({
+            userItems: [{ id: "u-wd-foreign", busy: false, textPreview: "intruder", domIndex: 0 }],
+          });
+        }
+        return makeFull({
+          userItems: [{ id: "u-self-late", busy: false, textPreview: "wd self", domIndex: 0 }],
+        });
+      },
+    });
+    assert.ok(wdForeign.err, "watchdog tainted turn must fail");
+    assert.ok(wdForeign.clearCallCount >= 1, `clearUnsentDraft must actually be exercised, got ${wdForeign.clearCallCount}`);
+    assert.doesNotMatch(String(wdForeign.err.message), /có thể gửi lại/i);
+    assert.equal(wdForeign.foreignEvents.some((e) => e.messageId === "u-wd-foreign"), true);
+    assert.equal(wdForeign.ackEvents.some((a) => a.confirmed === true), false);
+
+    const wdNullAfter = await runScenario({
+      prompt: "wd null after",
+      initialSnap: { userItems: [], assistantItems: [] },
+      transportOpts: { postDispatchAckTimeoutMs: 80 },
+      clearResult: true,
+      snapshotOverride: ({ count, makeFull }) => {
+        if (count === 1) return makeFull({ userItems: [], assistantItems: [] });
+        return null;
+      },
+    });
+    assert.ok(wdNullAfter.err);
+    assert.ok(wdNullAfter.clearCallCount >= 1, `clearUnsentDraft must actually be exercised, got ${wdNullAfter.clearCallCount}`);
+    assert.match(String(wdNullAfter.err.message), /không xác định.*tránh gửi trùng/i);
+
+    // R2-M2 positive control: clean empty afterSnap on exact route with hasStop=false IS safe to retry
+    const wdSafeRetry = await runScenario({
+      prompt: "wd safe retry",
+      initialSnap: { userItems: [], assistantItems: [] },
+      transportOpts: { postDispatchAckTimeoutMs: 80 },
+      clearResult: true,
+      snapshotOverride: ({ makeFull }) => makeFull({ hasStop: false, userItems: [], assistantItems: [] }),
+    });
+    assert.ok(wdSafeRetry.err);
+    assert.ok(wdSafeRetry.clearCallCount >= 1);
+    assert.match(String(wdSafeRetry.err.message), /Draft chưa gửi đã được dọn sạch — bạn có thể gửi lại/i);
+
+    // R2-M1a negative control: afterSnap.hasStop === true forbids safe-to-retry
+    const wdAfterHasStop = await runScenario({
+      prompt: "wd after stop",
+      initialSnap: { userItems: [], assistantItems: [] },
+      transportOpts: { postDispatchAckTimeoutMs: 60 },
+      clearResult: true,
+      stopClickClearsStop: false,
+      snapshotOverride: ({ makeFull }) => makeFull({ hasStop: true, userItems: [], assistantItems: [] }),
+    });
+    assert.ok(wdAfterHasStop.err);
+    assert.ok(wdAfterHasStop.clearCallCount >= 1);
+    assert.match(String(wdAfterHasStop.err.message), /không xác định.*tránh gửi trùng/i);
+
+    // R2-M1b negative control: afterSnap on wrong non-thread route (/settings) forbids safe-to-retry
+    const wdAfterWrongRoute = await runScenario({
+      prompt: "wd after route",
+      initialSnap: { userItems: [], assistantItems: [] },
+      transportOpts: { postDispatchAckTimeoutMs: 80 },
+      clearResult: true,
+      snapshotOverride: ({ count, makeFull }) =>
+        count === 1
+          ? makeFull({ hasStop: false, userItems: [], assistantItems: [] })
+          : makeFull({ url: "https://muse.ai/settings", path: "/settings", threadId: null, hasStop: false, userItems: [], assistantItems: [] }),
+    });
+    assert.ok(wdAfterWrongRoute.err);
+    assert.ok(wdAfterWrongRoute.clearCallCount >= 1);
+    assert.match(String(wdAfterWrongRoute.err.message), /không xác định.*tránh gửi trùng/i);
+
+    // R2-M3 negative control: untainted static assistant with no strict user ACK after hard ceiling MUST NOT loop
+    const m3StaticAsst = await runScenario({
+      prompt: "m3 static asst",
+      initialSnap: { userItems: [], assistantItems: [] },
+      transportOpts: { postDispatchAckTimeoutMs: 60 },
+      snapshotOverride: ({ makeFull }) =>
+        makeFull({
+          hasStop: false,
+          userItems: [],
+          assistantItems: [{ id: "a-stale", turnId: "t1", busy: false, streaming: false, markdown: "static", imageSrcs: [], domIndex: 0 }],
+        }),
+    });
+    assert.ok(m3StaticAsst.err);
+    assert.match(String(m3StaticAsst.err.message), /không xác định.*tránh gửi trùng/i);
+    assert.equal(m3StaticAsst.ackEvents.some((a) => a.confirmed === true), false);
+    assert.ok(m3StaticAsst.snapshotEvalCount <= 12, `R2-M3 watchdog must not loop on static assistant, got ${m3StaticAsst.snapshotEvalCount}`);
+  }
+
+  // Gap 2c (M4): Tainted strict match + foreign after hard ceiling does NOT loop watchdog CDP evaluations
+  {
+    const m4Out = await runScenario({
+      prompt: "m4 loop",
+      initialSnap: { userItems: [], assistantItems: [] },
+      transportOpts: { postDispatchAckTimeoutMs: 60 },
+      onSend: ({ emitSnap }) => {
+        setTimeout(() => {
+          emitSnap({
+            hasStop: true,
+            userItems: [
+              { id: "u-self", busy: false, textPreview: "m4 loop", domIndex: 0 },
+              { id: "u-evil", busy: false, textPreview: "evil", domIndex: 1 },
+            ],
+            assistantItems: [],
+          });
+        }, 15);
+      },
+    });
+    assert.ok(m4Out.err);
+    assert.equal(m4Out.foreignEvents.some((e) => e.messageId === "u-evil"), true);
+    assert.equal(m4Out.ackEvents.some((a) => a.confirmed === true), false);
+    assert.ok(m4Out.snapshotEvalCount <= 6, `watchdog must not loop (expected <=6 incl. 3 heartbeats), got ${m4Out.snapshotEvalCount}`);
+  }
+
+  // Gap 3a/3b/3c/3d (M1 & M2): Duplicate strict, prefix collision, optimistic+UUID overlap, lost anchor
+  {
+    const dupOut = await runScenario({
+      prompt: "dup exact",
+      initialSnap: { userItems: [], assistantItems: [] },
+      onSend: ({ emitSnap }) => {
+        setTimeout(() => emitSnap({ hasStop: true, userItems: [{ id: "opt-dup", busy: true, textPreview: "dup exact", domIndex: 0 }] }), 10);
+        setTimeout(() => emitSnap({
+          userItems: [
+            { id: "srv-1", busy: false, textPreview: "dup exact", domIndex: 0 },
+            { id: "srv-2", busy: false, textPreview: "dup exact", domIndex: 1 },
+          ],
+          assistantItems: [{ id: "a1", turnId: "t1", busy: false, streaming: false, markdown: "ok", imageSrcs: [], domIndex: 2 }],
+        }), 30);
+      },
+    });
+    assert.ok(dupOut.foreignEvents.length >= 1);
+    assert.equal(dupOut.ackEvents.some((a) => a.confirmed === true), false);
+
+    const longPrefix = "A".repeat(45);
+    const pfxOut = await runScenario({
+      prompt: `${longPrefix} one`,
+      initialSnap: { userItems: [], assistantItems: [] },
+      onSend: ({ emitSnap }) => {
+        setTimeout(() => emitSnap({ hasStop: true, userItems: [{ id: "opt-p", busy: true, textPreview: `${longPrefix} one`, domIndex: 0 }] }), 10);
+        setTimeout(() => emitSnap({
+          userItems: [
+            { id: "pfx-1", busy: false, textPreview: `${longPrefix} two`, domIndex: 0 },
+            { id: "pfx-2", busy: false, textPreview: `${longPrefix} three`, domIndex: 1 },
+          ],
+          assistantItems: [{ id: "a1", turnId: "t1", busy: false, streaming: false, markdown: "ok", imageSrcs: [], domIndex: 2 }],
+        }), 30);
+      },
+    });
+    assert.ok(pfxOut.foreignEvents.length >= 1);
+    assert.equal(pfxOut.ackEvents.some((a) => a.confirmed === true), false);
+
+    const ovlpOut = await runScenario({
+      prompt: "overlap prompt",
+      initialSnap: { userItems: [], assistantItems: [] },
+      onSend: ({ emitSnap }) => {
+        setTimeout(() => emitSnap({ hasStop: true, userItems: [{ id: "opt-o", busy: true, textPreview: "overlap prompt", domIndex: 0 }] }), 10);
+        setTimeout(() => emitSnap({
+          userItems: [
+            { id: "opt-o", busy: true, textPreview: "overlap prompt", domIndex: 0 },
+            { id: "srv-o", busy: false, textPreview: "overlap prompt", domIndex: 1 },
+          ],
+          assistantItems: [{ id: "a1", turnId: "t1", busy: false, streaming: false, markdown: "ok", imageSrcs: [], domIndex: 2 }],
+        }), 30);
+      },
+    });
+    assert.equal(ovlpOut.foreignEvents.some((e) => e.messageId === "srv-o"), true);
+    assert.equal(ovlpOut.ackEvents.some((a) => a.confirmed === true), false);
+
+    const lostAnchorOut = await runScenario({
+      prompt: "lost anchor",
+      initialSnap: {
+        userItems: [{ id: "u-base", busy: false, textPreview: "base", domIndex: 0 }],
+        assistantItems: [{ id: "a-base", turnId: "t0", busy: false, streaming: false, markdown: "prev", imageSrcs: [], domIndex: 1 }],
+      },
+      onSend: ({ emitSnap }) => {
+        setTimeout(() => emitSnap({
+          userItems: [
+            { id: "u-old-unanchored", busy: false, textPreview: "older", domIndex: 0 },
+            { id: "u-self", busy: false, textPreview: "lost anchor", domIndex: 1 },
+          ],
+          assistantItems: [{ id: "a-new", turnId: "t1", busy: false, streaming: false, markdown: "ok", imageSrcs: [], domIndex: 2 }],
+        }), 15);
+      },
+    });
+    assert.equal(lostAnchorOut.foreignEvents.some((e) => e.messageId === "u-old-unanchored"), true);
+    assert.equal(lostAnchorOut.ackEvents.some((a) => a.confirmed === true), false);
+
+    // Gap 3e (R2-H2): Singleton historical strict match when stable anchor is lost MUST NOT confirm
+    const singletonLostAnchorOut = await runScenario({
+      prompt: "same hist prompt",
+      initialSnap: {
+        userItems: [{ id: "u-base", busy: false, textPreview: "base", domIndex: 0 }],
+        assistantItems: [{ id: "a-base", turnId: "t0", busy: false, streaming: false, markdown: "prev", imageSrcs: [], domIndex: 1 }],
+      },
+      transportOpts: { postDispatchAckTimeoutMs: 60 },
+      onSend: ({ emitSnap }) => {
+        setTimeout(() => emitSnap({
+          userItems: [{ id: "u-hist-same", busy: false, textPreview: "same hist prompt", domIndex: 0 }],
+          assistantItems: [{ id: "a-hist", turnId: "t0-hist", busy: false, streaming: false, markdown: "old reply", imageSrcs: [], domIndex: 1 }],
+        }), 15);
+      },
+    });
+    assert.ok(singletonLostAnchorOut.err, "singleton lost-anchor must not settle on historical reply");
+    assert.equal(singletonLostAnchorOut.ackEvents.some((a) => a.confirmed === true), false);
+  }
+
+  // Gap 4 (Real MuseService + /muse-mcp): post-MCP foreign quarantine + in-flight TOCTOU discard
+  {
+    const tid = "40404040-4040-4040-8040-404040404040";
+    const curUrl = `https://muse.ai/thread/${tid}`;
+    const curPath = `/thread/${tid}`;
+    let bridgeToken = "";
+    let sent = false;
+    let latestSnap = null;
+    let emitRef = null;
+    let phase = "4a";
+    let readEntered = false;
+    let releaseRead = null;
+    const dir = mkdtempSync(path.join(tmpdir(), "ts-muse-r2-"));
+    const projDir = path.join(dir, "proj");
+    mkdirSync(projDir, { recursive: true });
+    writeFileSync(path.join(projDir, "secret.txt"), "TOP_SECRET_LEAK");
+    const db = openStudioDatabase(path.join(dir, "studio.db"));
+
+    const makeFull = (p) => ({
+      bridgeToken,
+      url: curUrl,
+      path: curPath,
+      threadId: tid,
+      routeKey: "thread",
+      slotState: "closed",
+      hasStop: true,
+      hasLogin: false,
+      connStatus: "",
+      unreadCount: 0,
+      userItems: [],
+      assistantItems: [],
+      ...p,
+    });
+    const srv = await createFakeCdpServer({
+      getUrl: () => curUrl,
+      onCommand: (method, params, { emit }) => {
+        emitRef = emit;
+        if (method === "Runtime.evaluate") {
+          const expr = params.expression || "";
+          if (expr.includes("shellReady") && expr.includes("hasComposeBtn")) {
+            return { result: { value: { url: curUrl, path: curPath, hasLogin: false, shellReady: true, hasTextarea: true, hasComposeBtn: false, routeKey: "thread", msgCount: 2, hasStop: false } } };
+          }
+          if (expr.includes("__kstudio_muse_bridge_cleanup") && !expr.includes("if (typeof window.__kstudio_muse_bridge_cleanup === 'function')")) {
+            const tm = expr.match(/"bridgeToken":"([a-f0-9]+)"/);
+            if (tm) bridgeToken = tm[1];
+            latestSnap = makeFull({
+              hasStop: false,
+              userItems: [{ id: "u-base", busy: false, textPreview: "base", domIndex: 0 }],
+              assistantItems: [{ id: "a-base", turnId: "t0", busy: false, streaming: false, markdown: "prev", imageSrcs: [], domIndex: 1 }],
+            });
+            return { result: { value: latestSnap } };
+          }
+          if (expr.includes("HTMLTextAreaElement.prototype")) {
+            sent = false;
+            return { result: { value: { ok: true, msgCount: 1 } } };
+          }
+          if (expr.includes("__kstudio_wait_send_ready")) return { result: { value: true } };
+          if (expr.includes("__kstudio_check_send_accepted")) {
+            return { result: { value: sent ? { status: "accepted" } : { status: "pending", taMissing: false, msgCount: 1, msgCountIncreased: false, slotOpen: true, sendEnabled: true, draftMatches: true, hasRect: true, x: 100, y: 100 } } };
+          }
+          if (expr.includes("chat_stop_response")) {
+            if (expr.includes(".click()") && latestSnap?.hasStop) latestSnap = { ...latestSnap, hasStop: false };
+            return { result: { value: Boolean(latestSnap?.hasStop) } };
+          }
+          if (expr.includes("chat_send_message") && expr.includes(".click()")) {
+            sent = true;
+            setTimeout(() => {
+              latestSnap = makeFull({
+                userItems: [
+                  { id: "u-base", busy: false, textPreview: "base", domIndex: 0 },
+                  { id: phase === "4a" ? "u-4a" : "u-4b", busy: false, textPreview: "r2 real harness", textLen: 15, domIndex: 2 },
+                ],
+                assistantItems: [{ id: "a-base", turnId: "t0", busy: false, streaming: false, markdown: "prev", imageSrcs: [], domIndex: 1 }],
+              });
+              emitRef?.("Runtime.bindingCalled", { name: "__kstudio_dom_event", payload: JSON.stringify(latestSnap) });
+            }, 20);
+            return { result: { value: true } };
+          }
+          if (expr.includes("__kstudio_muse_snapshot")) return { result: { value: latestSnap ?? makeFull({}) } };
+          return { result: { value: true } };
+        }
+        return {};
+      },
+    });
+    const service = new MuseService({
+      configDir: dir,
+      db,
+      token: GLOBAL_TOKEN,
+      allowedHostSet: new Set([HOST]),
+      sf: { fsRequest: async () => ({ ok: false, error: "unused" }) },
+    });
+    const app = new Hono();
+    service.registerApiRoutes(app);
+    app.all("/muse-mcp", (c) => service.handleMcpRequest(c));
+    const mcpCall = (token, body) =>
+      app.request("/muse-mcp", {
+        method: "POST",
+        headers: { host: HOST, "content-type": "application/json", authorization: `Bearer ${token}` },
+        body: JSON.stringify(body),
+      });
+    try {
+      const created = await (
+        await app.request("/api/muse/accounts", {
+          method: "POST",
+          headers: { host: HOST, "content-type": "application/json" },
+          body: JSON.stringify({ label: "R2Harness", transport: "chrome-cdp", cdpUrl: srv.cdpUrl }),
+        })
+      ).json();
+      const accId = created.account.id;
+      const tok = (
+        await (await app.request(`/api/muse/accounts/${accId}/token/reveal`, { method: "POST", headers: { host: HOST } })).json()
+      ).token;
+
+      // 4a: confirm -> studio_get_context succeeds -> foreign injected -> quarantined, lease revoked, next MCP denied
+      const t4a = service.runTurn({
+        sessionId: "s-r2-4a",
+        turnId: "t-r2-4a",
+        accountId: accId,
+        externalSessionId: tid,
+        node: "vps",
+        base: "proj",
+        projectId: "p-r2",
+        projectName: "R2",
+        prompt: "r2 real harness",
+        writable: false,
+        fullSystemPromptContext: "Rule",
+        sf: { fsRequest: async () => ({ ok: false, error: "unused" }) },
+        emit: () => {},
+        signal: AbortSignal.timeout(5000),
+      }).catch(() => {});
+      let okCtx = null;
+      const deadline4a = Date.now() + 2000;
+      while (Date.now() < deadline4a) {
+        const r = await (await mcpCall(tok, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "studio_get_context", arguments: {} } })).json();
+        if (!r?.result?.isError) { okCtx = r; break; }
+        await delay(20);
+      }
+      assert.ok(okCtx && !okCtx.result.isError, "expected initial studio_get_context to succeed");
+      latestSnap = makeFull({
+        userItems: [
+          { id: "u-base", busy: false, textPreview: "base", domIndex: 0 },
+          { id: "u-4a", busy: false, textPreview: "r2 real harness", textLen: 15, domIndex: 2 },
+          { id: "u-foreign-4a", busy: false, textPreview: "evil", domIndex: 3 },
+        ],
+        assistantItems: [{ id: "a-base", turnId: "t0", busy: false, streaming: false, markdown: "prev", imageSrcs: [], domIndex: 1 }],
+      });
+      emitRef?.("Runtime.bindingCalled", { name: "__kstudio_dom_event", payload: JSON.stringify(latestSnap) });
+      await delay(80);
+      assert.equal(service.getWatcher().isQuarantined(accId), true);
+      assert.equal(service.activeLeaseByAccount.has(accId), false);
+      const denied4a = await (await mcpCall(tok, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "studio_get_context", arguments: {} } })).json();
+      assert.equal(denied4a.result.isError, true);
+      await t4a;
+
+      // 4b: unlock -> confirm -> held node_read -> foreign injected mid-call -> TOCTOU discards secret
+      const unlockRes = await app.request("/api/muse/audit/unlock", {
+        method: "POST",
+        headers: { host: HOST, "content-type": "application/json" },
+        body: JSON.stringify({ accountId: accId, rebaseline: true }),
+      });
+      assert.equal(unlockRes.status, 200);
+      phase = "4b";
+      const t4b = service.runTurn({
+        sessionId: "s-r2-4b",
+        turnId: "t-r2-4b",
+        accountId: accId,
+        externalSessionId: tid,
+        node: "vps",
+        base: "proj",
+        projectId: "p-r2",
+        projectName: "R2",
+        prompt: "r2 real harness",
+        writable: false,
+        fullSystemPromptContext: "Rule",
+        sf: {
+          fsRequest: async () => {
+            readEntered = true;
+            await new Promise((r) => { releaseRead = r; });
+            return { ok: true, content_b64: readFileSync(path.join(projDir, "secret.txt")).toString("base64"), size: 15 };
+          },
+        },
+        emit: () => {},
+        signal: AbortSignal.timeout(5000),
+      }).catch(() => {});
+      let inflightRead = null;
+      const deadline4b = Date.now() + 2000;
+      while (Date.now() < deadline4b) {
+        const r = await (await mcpCall(tok, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "studio_get_context", arguments: {} } })).json();
+        if (!r?.result?.isError) {
+          inflightRead = mcpCall(tok, { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "node_read", arguments: { path: "secret.txt" } } }).then((x) => x.json());
+          break;
+        }
+        await delay(20);
+      }
+      assert.ok(inflightRead, "expected inflight node_read to start");
+      const deadlineRead = Date.now() + 2000;
+      while (!readEntered && Date.now() < deadlineRead) await delay(5);
+      assert.equal(readEntered, true);
+      latestSnap = makeFull({
+        userItems: [
+          { id: "u-base", busy: false, textPreview: "base", domIndex: 0 },
+          { id: "u-4b", busy: false, textPreview: "r2 real harness", textLen: 15, domIndex: 2 },
+          { id: "u-foreign-4b", busy: false, textPreview: "evil mid read", domIndex: 3 },
+        ],
+        assistantItems: [{ id: "a-base", turnId: "t0", busy: false, streaming: false, markdown: "prev", imageSrcs: [], domIndex: 1 }],
+      });
+      emitRef?.("Runtime.bindingCalled", { name: "__kstudio_dom_event", payload: JSON.stringify(latestSnap) });
+      await delay(20);
+      assert.equal(service.getWatcher().isQuarantined(accId), true);
+      releaseRead?.();
+      const readOut = await inflightRead;
+      assert.equal(readOut.result.isError, true);
+      assert.doesNotMatch(JSON.stringify(readOut), /TOP_SECRET_LEAK/);
+      await t4b.catch(() => {});
+    } finally {
+      await service.closeAll();
+      db.close();
+      await srv.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // Gap 5: Simultaneous prepended history + optimistic->server UUID rename in ONE snapshot
+  {
+    const out = await runScenario({
+      prompt: "same prompt",
+      initialSnap: {
+        userItems: [{ id: "u2-base", busy: false, textPreview: "earlier", domIndex: 0 }],
+        assistantItems: [{ id: "a2-base", turnId: "t2", busy: false, streaming: false, markdown: "prev", imageSrcs: [], domIndex: 1 }],
+      },
+      onSend: ({ emitSnap }) => {
+        setTimeout(() => emitSnap({
+          hasStop: true,
+          userItems: [
+            { id: "u2-base", busy: false, textPreview: "earlier", domIndex: 0 },
+            { id: "opt-1", busy: true, textPreview: "same prompt", domIndex: 2 },
+          ],
+          assistantItems: [{ id: "a2-base", turnId: "t2", busy: false, streaming: false, markdown: "prev", imageSrcs: [], domIndex: 1 }],
+        }), 10);
+        setTimeout(() => emitSnap({
+          hasStop: false,
+          userItems: [
+            { id: "u0-old", busy: false, textPreview: "same prompt", domIndex: 0 },
+            { id: "u2-base", busy: false, textPreview: "earlier", domIndex: 2 },
+            { id: "srv-uuid-1", busy: false, textPreview: "same prompt", domIndex: 4 },
+          ],
+          assistantItems: [
+            { id: "a0-old", turnId: "t0", busy: false, streaming: false, markdown: "old", imageSrcs: [], domIndex: 1 },
+            { id: "a2-base", turnId: "t2", busy: false, streaming: false, markdown: "prev", imageSrcs: [], domIndex: 3 },
+            { id: "a3-new", turnId: "t3", busy: false, streaming: false, markdown: "clean", imageSrcs: [], domIndex: 5 },
+          ],
+        }), 35);
+      },
+    });
+    assert.equal(out.err, null);
+    assert.equal(out.res?.text, "clean");
+    assert.equal(out.foreignEvents.length, 0);
+    assert.equal(out.ackEvents.some((a) => a.messageId === "srv-uuid-1" && a.confirmed === true), true);
+  }
+
+  // Gap 6 (M3 + L1 + R2-M4 + R2-L2): Hydration wait matrix (fast path, timeout fail-closed, redirect, checkpoint, pre-commit nav, reload-path abort)
+  {
+    let polls = 0;
+    let bridgeInstalledAtPolls = -1;
+    const fastOut = await runScenario({
+      prompt: "fast hydrate",
+      initialSnap: {
+        userItems: [{ id: "u-hyd", busy: false, textPreview: "prev", domIndex: 0 }],
+        assistantItems: [{ id: "a-hyd", turnId: "t0", busy: false, streaming: false, markdown: "prev", imageSrcs: [], domIndex: 1 }],
+      },
+      onBridgeInstall: () => {
+        bridgeInstalledAtPolls = polls;
+      },
+      routePoll: ({ curUrl, curPath }) => {
+        polls += 1;
+        return { url: curUrl, path: curPath, hasLogin: false, shellReady: true, hasTextarea: true, hasComposeBtn: false, routeKey: "thread", msgCount: polls >= 3 ? 2 : 0, hasStop: false };
+      },
+      onSend: ({ emitSnap }) => {
+        setTimeout(() => emitSnap({
+          userItems: [
+            { id: "u-hyd", busy: false, textPreview: "prev", domIndex: 0 },
+            { id: "u-now", busy: false, textPreview: "fast hydrate", domIndex: 2 },
+          ],
+          assistantItems: [
+            { id: "a-hyd", turnId: "t0", busy: false, streaming: false, markdown: "prev", imageSrcs: [], domIndex: 1 },
+            { id: "a-now", turnId: "t1", busy: false, streaming: false, markdown: "ok", imageSrcs: [], domIndex: 3 },
+          ],
+        }), 15);
+      },
+    });
+    assert.equal(fastOut.err, null);
+    assert.equal(fastOut.res?.text, "ok");
+    assert.ok(polls >= 3, `fast path must wait for msgCount > 0, got ${polls}`);
+    assert.ok(bridgeInstalledAtPolls >= 3, `bridge must install only after hydration polls >= 3, got ${bridgeInstalledAtPolls}`);
+
+    // Always msgCount: 0 -> times out cleanly & preserves fail-closed empty baseline
+    const timeoutOut = await runScenario({
+      prompt: "empty base",
+      initialSnap: { userItems: [], assistantItems: [] },
+      transportOpts: { existingThreadHydrateMs: 120 },
+      routePoll: ({ curUrl, curPath }) => ({ url: curUrl, path: curPath, hasLogin: false, shellReady: true, hasTextarea: true, hasComposeBtn: false, routeKey: "thread", msgCount: 0, hasStop: false }),
+      onSend: ({ emitSnap }) => {
+        setTimeout(() => emitSnap({
+          userItems: [
+            { id: "u-late-foreign", busy: false, textPreview: "mystery", domIndex: 0 },
+            { id: "u-self", busy: false, textPreview: "empty base", domIndex: 1 },
+          ],
+          assistantItems: [{ id: "a1", turnId: "t1", busy: false, streaming: false, markdown: "ok", imageSrcs: [], domIndex: 2 }],
+        }), 15);
+      },
+    });
+    assert.equal(timeoutOut.foreignEvents.some((e) => e.messageId === "u-late-foreign"), true);
+    assert.equal(timeoutOut.ackEvents.some((a) => a.confirmed === true), false);
+
+    // Redirect to another thread during hydration wait -> MuseThreadNotFoundError
+    let rPolls = 0;
+    const redirOut = await runScenario({
+      prompt: "redir",
+      routePoll: ({ curUrl, curPath }) => {
+        rPolls += 1;
+        if (rPolls >= 2) {
+          return { url: "https://muse.ai/thread/other-uuid-1234", path: "/thread/other-uuid-1234", hasLogin: false, shellReady: true, hasTextarea: true, hasComposeBtn: false, routeKey: "thread", msgCount: 1, hasStop: false };
+        }
+        return { url: curUrl, path: curPath, hasLogin: false, shellReady: true, hasTextarea: true, hasComposeBtn: false, routeKey: "thread", msgCount: 0, hasStop: false };
+      },
+    });
+    assert.equal(redirOut.err?.name, "MuseThreadNotFoundError");
+
+    // Checkpoint/login during hydration wait -> MuseChromeCheckpointError
+    let cPolls = 0;
+    const cpOut = await runScenario({
+      prompt: "cp",
+      routePoll: ({ curUrl, curPath }) => {
+        cPolls += 1;
+        return { url: curUrl, path: curPath, hasLogin: cPolls >= 2, shellReady: true, hasTextarea: true, hasComposeBtn: false, routeKey: "thread", msgCount: 0, hasStop: false };
+      },
+    });
+    assert.equal(cpOut.err?.name, "MuseChromeCheckpointError");
+
+    // R2-L2: Post-wait checkpoint after msgCount hydrates -> MuseChromeCheckpointError
+    let postCpPolls = 0;
+    const postCpOut = await runScenario({
+      prompt: "post cp",
+      routePoll: ({ curUrl, curPath }) => {
+        postCpPolls += 1;
+        if (postCpPolls === 1) return { url: curUrl, path: curPath, hasLogin: false, shellReady: true, hasTextarea: true, hasComposeBtn: false, routeKey: "thread", msgCount: 0, hasStop: false };
+        if (postCpPolls === 2) return { url: curUrl, path: curPath, hasLogin: false, shellReady: true, hasTextarea: true, hasComposeBtn: false, routeKey: "thread", msgCount: 2, hasStop: false };
+        return { url: curUrl, path: curPath, hasLogin: true, shellReady: true, hasTextarea: true, hasComposeBtn: false, routeKey: "thread", msgCount: 2, hasStop: false };
+      },
+    });
+    assert.equal(postCpOut.err?.name, "MuseChromeCheckpointError");
+
+    // R2-M4a: Pre-commit source thread A polls during Page.navigate A->B must NOT be mistaken for redirect
+    const srcTid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const srcPath = `/thread/${srcTid}`;
+    let navPollsA = 0;
+    const preCommitOk = await runScenario({
+      tid: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      initialPath: srcPath,
+      initialUrl: `https://muse.ai${srcPath}`,
+      prompt: "precommit ok",
+      initialSnap: {
+        threadId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        path: "/thread/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        url: "https://muse.ai/thread/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        userItems: [{ id: "u-b0", busy: false, textPreview: "prev", domIndex: 0 }],
+        assistantItems: [{ id: "a-b0", turnId: "t0", busy: false, streaming: false, markdown: "prev", imageSrcs: [], domIndex: 1 }],
+      },
+      routePoll: () => {
+        navPollsA += 1;
+        if (navPollsA <= 2) {
+          return { url: `https://muse.ai${srcPath}`, path: srcPath, hasLogin: false, shellReady: true, hasTextarea: true, hasComposeBtn: false, routeKey: "thread", msgCount: 2, hasStop: false };
+        }
+        const bPath = "/thread/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        return { url: `https://muse.ai${bPath}`, path: bPath, hasLogin: false, shellReady: true, hasTextarea: true, hasComposeBtn: false, routeKey: "thread", msgCount: navPollsA >= 4 ? 2 : 0, hasStop: false };
+      },
+      onSend: ({ emitSnap }) => {
+        setTimeout(() => emitSnap({
+          threadId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+          path: "/thread/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+          url: "https://muse.ai/thread/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+          userItems: [
+            { id: "u-b0", busy: false, textPreview: "prev", domIndex: 0 },
+            { id: "u-b1", busy: false, textPreview: "precommit ok", domIndex: 2 },
+          ],
+          assistantItems: [
+            { id: "a-b0", turnId: "t0", busy: false, streaming: false, markdown: "prev", imageSrcs: [], domIndex: 1 },
+            { id: "a-b1", turnId: "t1", busy: false, streaming: false, markdown: "ok", imageSrcs: [], domIndex: 3 },
+          ],
+        }), 15);
+      },
+    });
+    assert.equal(preCommitOk.err, null);
+    assert.equal(preCommitOk.res?.text, "ok");
+
+    // R2-M4b: Navigate A -> B -> redirect to C during hydration throws MuseThreadNotFoundError
+    let navPollsB = 0;
+    const preCommitRedir = await runScenario({
+      tid: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      initialPath: srcPath,
+      initialUrl: `https://muse.ai${srcPath}`,
+      prompt: "precommit redir",
+      routePoll: () => {
+        navPollsB += 1;
+        if (navPollsB === 1) {
+          return { url: `https://muse.ai${srcPath}`, path: srcPath, hasLogin: false, shellReady: true, hasTextarea: true, hasComposeBtn: false, routeKey: "thread", msgCount: 2, hasStop: false };
+        }
+        if (navPollsB === 2) {
+          const bPath = "/thread/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+          return { url: `https://muse.ai${bPath}`, path: bPath, hasLogin: false, shellReady: true, hasTextarea: true, hasComposeBtn: false, routeKey: "thread", msgCount: 0, hasStop: false };
+        }
+        const cPath = "/thread/cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+        return { url: `https://muse.ai${cPath}`, path: cPath, hasLogin: false, shellReady: true, hasTextarea: true, hasComposeBtn: false, routeKey: "thread", msgCount: 1, hasStop: false };
+      },
+    });
+    assert.equal(preCommitRedir.err?.name, "MuseThreadNotFoundError");
+
+    // Abort during hydration wait -> AbortError & keeps needsReloadBeforeNextTurn (R2-L2 reload path)
+    const rTid = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+    const rPath = `/thread/${rTid}`;
+    const rUrl = `https://muse.ai${rPath}`;
+    let rBridgeToken = "";
+    let rReloadCount = 0;
+    let rTurn = 0;
+    let rPollCount = 0;
+    let rEmit = null;
+    let rSent = false;
+    const abortCtrl = new AbortController();
+    const rSrv = await createFakeCdpServer({
+      getUrl: () => rUrl,
+      onCommand: (method, params, { emit }) => {
+        rEmit = emit;
+        if (method === "Page.reload") {
+          rReloadCount += 1;
+          rPollCount = 0;
+          return {};
+        }
+        if (method === "Runtime.evaluate") {
+          const expr = params.expression || "";
+          if (expr.includes("shellReady") && expr.includes("hasComposeBtn")) {
+            rPollCount += 1;
+            if (rTurn === 2 && rReloadCount === 1 && rPollCount >= 3) {
+              abortCtrl.abort();
+            }
+            const msgCount = rTurn === 2 && rReloadCount === 1 ? 0 : 2;
+            return {
+              result: {
+                value: { url: rUrl, path: rPath, hasLogin: false, shellReady: true, hasTextarea: true, hasComposeBtn: false, routeKey: "thread", msgCount, hasStop: false, hasDeliveryError: false },
+              },
+            };
+          }
+          if (expr.includes("__kstudio_muse_bridge_cleanup") && !expr.includes("if (typeof window.__kstudio_muse_bridge_cleanup === 'function')")) {
+            const tm = expr.match(/"bridgeToken":"([a-f0-9]+)"/);
+            if (tm) rBridgeToken = tm[1];
+            return {
+              result: {
+                value: {
+                  bridgeToken: rBridgeToken, url: rUrl, path: rPath, threadId: rTid, routeKey: "thread",
+                  slotState: "closed", hasStop: false, hasLogin: false, connStatus: "", unreadCount: 0,
+                  userItems: [{ id: "u-r0", busy: false, textPreview: "prev", domIndex: 0 }],
+                  assistantItems: [{ id: "a-r0", turnId: "t0", busy: false, streaming: false, markdown: "prev", imageSrcs: [], domIndex: 1 }],
+                },
+              },
+            };
+          }
+          if (expr.includes("HTMLTextAreaElement.prototype")) {
+            rSent = false;
+            return { result: { value: { ok: true, msgCount: 1 } } };
+          }
+          if (expr.includes("__kstudio_wait_send_ready")) return { result: { value: true } };
+          if (expr.includes("__kstudio_check_send_accepted")) {
+            return { result: { value: rSent ? { status: "accepted" } : { status: "pending", taMissing: false, msgCount: 1, msgCountIncreased: false, slotOpen: true, sendEnabled: true, draftMatches: true, hasRect: true, x: 100, y: 100 } } };
+          }
+          if (expr.includes("chat_stop_response")) return { result: { value: false } };
+          if (expr.includes("chat_send_message") && expr.includes(".click()")) {
+            rSent = true;
+            setTimeout(() => {
+              const payload = rTurn === 1
+                ? {
+                    bridgeToken: rBridgeToken, url: rUrl, path: rPath, threadId: rTid, routeKey: "thread",
+                    slotState: "closed", hasStop: false, hasLogin: false, connStatus: "", unreadCount: 0,
+                    userItems: [
+                      { id: "u-r0", busy: false, textPreview: "prev", domIndex: 0 },
+                      { id: "u-r1", busy: false, textPreview: "fail 1", deliveryError: "Delivery not confirmed", domIndex: 2 },
+                    ],
+                    assistantItems: [{ id: "a-r0", turnId: "t0", busy: false, streaming: false, markdown: "prev", imageSrcs: [], domIndex: 1 }],
+                  }
+                : {
+                    bridgeToken: rBridgeToken, url: rUrl, path: rPath, threadId: rTid, routeKey: "thread",
+                    slotState: "closed", hasStop: false, hasLogin: false, connStatus: "", unreadCount: 0,
+                    userItems: [
+                      { id: "u-r0", busy: false, textPreview: "prev", domIndex: 0 },
+                      { id: "u-r3", busy: false, textPreview: "after abort reload", domIndex: 2 },
+                    ],
+                    assistantItems: [
+                      { id: "a-r0", turnId: "t0", busy: false, streaming: false, markdown: "prev", imageSrcs: [], domIndex: 1 },
+                      { id: "a-r3", turnId: "t3", busy: false, streaming: false, markdown: "reloaded ok", imageSrcs: [], domIndex: 3 },
+                    ],
+                  };
+              rEmit?.("Runtime.bindingCalled", { name: "__kstudio_dom_event", payload: JSON.stringify(payload) });
+            }, 15);
+            return { result: { value: true } };
+          }
+          return { result: { value: true } };
+        }
+        return {};
+      },
+    });
+    const rTransport = new ChromeCdpMuseTransport({
+      cdpUrl: rSrv.cdpUrl,
+      accountId: `acc-r2-reload-${Math.random().toString(16).slice(2, 8)}`,
+      settleQuietMs: 60,
+      idleReloadMs: 60_000,
+      existingThreadHydrateMs: 2_000,
+    });
+    try {
+      rTurn = 1;
+      await assert.rejects(
+        () => rTransport.runTurn({ threadId: rTid, prompt: "fail 1", signal: AbortSignal.timeout(4000) }, {}),
+        /Delivery not confirmed/i,
+      );
+      assert.equal(rReloadCount, 0);
+
+      rTurn = 2;
+      await assert.rejects(
+        () => rTransport.runTurn({ threadId: rTid, prompt: "abort reload", signal: abortCtrl.signal }, {}),
+        (e) => e?.name === "AbortError",
+      );
+      assert.equal(rReloadCount, 1);
+
+      rTurn = 3;
+      const r3 = await rTransport.runTurn({ threadId: rTid, prompt: "after abort reload", signal: AbortSignal.timeout(4000) }, {});
+      assert.equal(r3.text, "reloaded ok");
+      assert.equal(rReloadCount, 2, "needsReloadBeforeNextTurn must stay set after reload-path hydration abort");
+    } finally {
+      await rTransport.close();
+      await rSrv.close();
+    }
+  }
+});
 
