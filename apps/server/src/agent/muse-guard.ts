@@ -123,7 +123,7 @@ const TOKEN_REPLACEMENTS: Array<{ regex: RegExp; replace: string }> = [
   { regex: /(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{30,}/g, replace: "[REDACTED_SECRET]" },
   { regex: /(?<![A-Za-z0-9_-])LTAI[A-Za-z0-9]{12,}/g, replace: "[REDACTED_SECRET]" },
   { regex: /(?<![A-Za-z0-9_-])(?:sf|sfn|sfj|sfw|knode|knc)_[A-Za-z0-9_-]{12,}/g, replace: "[REDACTED_SECRET]" },
-  { regex: /(?<![A-Za-z0-9_-])(?:ts-(?:conv|sub|mcp|todo|widget|extmcp|skills)|(?:node|ext)-mcp)-[A-Za-z0-9_-]{16,}/g, replace: "[REDACTED_SECRET]" },
+  { regex: /(?<![A-Za-z0-9_-])(?:ts-(?:conv|sub|mcp|todo|widget|extmcp|skills|hq)|(?:node|ext)-mcp)-[A-Za-z0-9_-]{16,}/g, replace: "[REDACTED_SECRET]" },
   { regex: /hatch_sess=[A-Za-z0-9._~%+/-]{16,}/g, replace: "hatch_sess=[REDACTED_SECRET]" },
   { regex: /\bBearer\s+[A-Za-z0-9._~+/=-]{16,}\b/g, replace: "Bearer [REDACTED_TOKEN]" },
   { regex: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, replace: "[REDACTED_JWT]" },
@@ -216,6 +216,9 @@ export function isWriteProtectedMusePath(relPath: string): boolean {
     const seg = segments[i]!;
     if (WRITE_PROTECTED_SEGMENTS.has(seg)) return true;
     if (seg === ".github" && (segments[i + 1] === "workflows" || segments[i + 1] === "actions")) {
+      return true;
+    }
+    if (seg === "scripts" && (segments[i + 1] ?? "").startsWith("deploy")) {
       return true;
     }
   }

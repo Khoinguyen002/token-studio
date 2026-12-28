@@ -3,7 +3,128 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-const CURRENT_SCHEMA_VERSION = 24;
+const CURRENT_SCHEMA_VERSION = 26;
+
+function ensureHqTaskAndApprovalTables(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS hq_tasks (
+      id TEXT PRIMARY KEY,
+      chief_session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+      chief_turn_id TEXT NOT NULL,
+      widget_id TEXT NOT NULL,
+      parent_task_id TEXT REFERENCES hq_tasks(id) ON DELETE SET NULL,
+      project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+      assigned_role TEXT NOT NULL CHECK(assigned_role IN ('lead', 'devops', 'worker')),
+      lead_session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+      worker_session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+      worker_turn_id TEXT,
+      role_path TEXT NOT NULL DEFAULT 'Chief',
+      status TEXT NOT NULL,
+      headline TEXT NOT NULL DEFAULT '',
+      metrics_line TEXT,
+      files_changed_json TEXT NOT NULL DEFAULT '[]',
+      needs_deploy INTEGER NOT NULL DEFAULT 0 CHECK(needs_deploy IN (0, 1)),
+      deploy_scope TEXT,
+      commit_sha TEXT,
+      pending_post_restart_json TEXT,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_hq_tasks_chief
+      ON hq_tasks(chief_session_id, updated_at DESC);
+
+    CREATE INDEX IF NOT EXISTS idx_hq_tasks_status
+      ON hq_tasks(status, project_id);
+
+    CREATE TABLE IF NOT EXISTS hq_approvals (
+      id TEXT PRIMARY KEY,
+      task_id TEXT NOT NULL REFERENCES hq_tasks(id) ON DELETE CASCADE,
+      chief_session_id TEXT NOT NULL,
+      chief_turn_id TEXT NOT NULL,
+      widget_id TEXT NOT NULL,
+      project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+      kind TEXT NOT NULL CHECK(kind IN ('deploy', 'restart', 'ops_mutating')),
+      summary TEXT NOT NULL,
+      payload_json TEXT NOT NULL,
+      status TEXT NOT NULL CHECK(status IN ('pending', 'approved', 'rejected', 'expired')),
+      decision_note TEXT,
+      created_at INTEGER NOT NULL,
+      resolved_at INTEGER
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_hq_approvals_pending
+      ON hq_approvals(status, created_at DESC);
+  `);
+
+  const turnCols = db.prepare("PRAGMA table_info(turns)").all() as Array<{ name?: string }>;
+  const turnColNames = new Set(turnCols.map((c) => String(c.name ?? "")));
+  if (!turnColNames.has("hq_reply_ref_json")) {
+    db.exec("ALTER TABLE turns ADD COLUMN hq_reply_ref_json TEXT;");
+  }
+}
+
+function ensureHqCoreTables(db: DatabaseSync): void {
+  const sessionCols = db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name?: string }>;
+  const sessionColNames = new Set(sessionCols.map((c) => String(c.name ?? "")));
+  if (!sessionColNames.has("hq_role")) {
+    db.exec(
+      "ALTER TABLE sessions ADD COLUMN hq_role TEXT CHECK(hq_role IS NULL OR hq_role IN ('chief', 'lead', 'devops', 'worker'));",
+    );
+  }
+  if (!sessionColNames.has("hq_agent_id")) {
+    db.exec("ALTER TABLE sessions ADD COLUMN hq_agent_id TEXT;");
+  }
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_sessions_hq_role
+      ON sessions(hq_role, project_id, archived);
+
+    CREATE TABLE IF NOT EXISTS hq_agent_profiles (
+      id TEXT PRIMARY KEY,
+      role TEXT NOT NULL CHECK(role IN ('chief', 'lead', 'devops')),
+      project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+      adapter_id TEXT NOT NULL CHECK(adapter_id <> 'muse'),
+      account_id TEXT,
+      model TEXT NOT NULL,
+      thinking_level TEXT,
+      system_prompt_override TEXT,
+      approval_policy TEXT NOT NULL DEFAULT 'always_ask',
+      compact_token_threshold INTEGER NOT NULL DEFAULT 80000,
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS hq_project_runbooks (
+      project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+      deploy_script TEXT,
+      runbook_markdown TEXT NOT NULL DEFAULT '',
+      require_restart_globs_json TEXT NOT NULL DEFAULT '["apps/server/**","packages/**"]',
+      web_only_globs_json TEXT NOT NULL DEFAULT '["apps/web/**"]',
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS hq_project_locks (
+      project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+      owner_task_id TEXT NOT NULL,
+      owner_session_id TEXT NOT NULL,
+      owner_role TEXT NOT NULL CHECK(owner_role IN ('worker', 'devops')),
+      reason TEXT NOT NULL,
+      acquired_at INTEGER NOT NULL,
+      heartbeat_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS hq_pending_restarts (
+      id TEXT PRIMARY KEY,
+      project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+      devops_session_id TEXT NOT NULL,
+      caller_session_id TEXT,
+      sha TEXT NOT NULL,
+      scope TEXT NOT NULL,
+      verify_commands_json TEXT NOT NULL DEFAULT '[]',
+      created_at INTEGER NOT NULL
+    );
+  `);
+}
 
 function ensureMuseAuditTables(db: DatabaseSync): void {
   db.exec(`
@@ -866,6 +987,14 @@ export function openStudioDatabase(dbPath: string): DatabaseSync {
         ensureMuseAuditTables(db);
       }
 
+      if (currentVersion < 25) {
+        ensureHqCoreTables(db);
+      }
+
+      if (currentVersion < 26) {
+        ensureHqTaskAndApprovalTables(db);
+      }
+
       db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
     });
   }
@@ -896,6 +1025,8 @@ export function openStudioDatabase(dbPath: string): DatabaseSync {
   ensureTurnsFtsTable(db);
   ensureSessionTodosTable(db);
   ensureMuseAuditTables(db);
+  ensureHqCoreTables(db);
+  ensureHqTaskAndApprovalTables(db);
   repairLocalProjectScratchWorkDirs(db);
 
   const projCols = db.prepare("PRAGMA table_info(projects)").all() as Array<{ name?: string }>;
@@ -905,6 +1036,11 @@ export function openStudioDatabase(dbPath: string): DatabaseSync {
 
   tightenFilePermissions(dbPath);
   return db;
+}
+
+export function recoverStaleHqLocks(db: DatabaseSync): number {
+  const info = db.prepare("DELETE FROM hq_project_locks").run();
+  return Number(info.changes ?? 0);
 }
 
 export function recoverOrphanedBackgroundTasks(db: DatabaseSync): number {

@@ -1,6 +1,11 @@
 import { TurnWidgetSchema } from "./widgets.js";
 import { z } from "zod";
 import {
+  HqApprovalItemSchema,
+  HqProjectLockSchema,
+  HqTaskReceiptSchema,
+} from "./hq.js";
+import {
   AgyPendingElicitationSchema,
   AgySessionRuntimeStateSchema,
   PermissionDecisionSchema,
@@ -382,6 +387,19 @@ export const StudioEventSchema = z.discriminatedUnion("type", [
     type: z.literal("muse_watch_status"),
     accountId: z.string(),
     watch: MuseAuditSummarySchema,
+  }),
+  z.object({
+    type: z.literal("hq_task_updated"),
+    task: HqTaskReceiptSchema,
+  }),
+  z.object({
+    type: z.literal("hq_approval_updated"),
+    approval: HqApprovalItemSchema,
+  }),
+  z.object({
+    type: z.literal("hq_lock_updated"),
+    projectId: z.string(),
+    lock: HqProjectLockSchema.nullable(),
   }),
 ]);
 

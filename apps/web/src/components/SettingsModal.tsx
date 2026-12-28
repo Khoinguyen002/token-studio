@@ -33,6 +33,7 @@ import {
   Save,
   ScrollText,
   Server,
+  ShieldCheck,
   SlidersHorizontal,
   Smartphone,
   Sparkles,
@@ -62,6 +63,7 @@ import {
 } from "../lib/defaultModel";
 import { lazyWithRetry } from "../lib/lazyWithRetry";
 import { AndroidAppSettingsTab } from "./AndroidAppSettingsTab";
+import { HqSettingsTab } from "./hq/HqSettingsTab";
 import { DefaultModelPicker, DefaultProviderLogo } from "./DefaultModelPicker";
 import { McpSettingsTab, RulesSettingsTab, SkillsSettingsTab } from "./ExtensionsSettingsTabs";
 import { handleTabListKeyDown } from "./ui/InlineConfirm";
@@ -90,6 +92,7 @@ export type SettingsDomainSubTab =
 
 export type SettingsTab =
   | "global"
+  | "hq"
   | "projects"
   | "observability"
   | "notifications"
@@ -892,6 +895,7 @@ export function SettingsModal({
 
   const tabs: Array<{ id: SettingsTab; label: string; icon: typeof Globe; badge?: string }> = [
     { id: "global", label: "Global", icon: Globe },
+    { id: "hq", label: "Đội ngũ HQ", icon: ShieldCheck },
     { id: "nodes", label: "Nodes", icon: Server },
     {
       id: "projects",
@@ -1873,6 +1877,13 @@ export function SettingsModal({
           </div>
         )}
 
+        {activeTab === "hq" && (
+          <HqSettingsTab
+            projects={projects}
+            providerModelsCatalog={providerModelsCatalog}
+            onToast={onToast}
+          />
+        )}
         {activeTab === "notifications" && <NotificationsSettingsTab onToast={onToast} />}
         {activeTab === "tts" && <TtsSettingsTab onToast={onToast} />}
         {activeTab === "mobile" && <AndroidAppSettingsTab onToast={onToast} />}
@@ -1897,11 +1908,13 @@ export function SettingsModal({
                     ? "Thay đổi được lưu ngay"
                 : activeTab === "observability"
                   ? "Observability & LLM wire — chỉ đọc"
-                  : activeTab === "tts"
-                    ? "Voice / Text-to-Speech (lưu trong từng mục)"
-                    : activeTab === "notifications" || activeTab === "mobile"
-                      ? "Thông báo & ứng dụng Android"
-                      : "Đang chỉnh sửa cấp Global"}
+                  : activeTab === "hq"
+                    ? "Cấu hình @devops, Runbooks & Project Write Locks (lưu trong từng mục)"
+                    : activeTab === "tts"
+                      ? "Voice / Text-to-Speech (lưu trong từng mục)"
+                      : activeTab === "notifications" || activeTab === "mobile"
+                        ? "Thông báo & ứng dụng Android"
+                        : "Đang chỉnh sửa cấp Global"}
         </span>
         <div className="flex items-center gap-2 shrink-0 ml-auto">
           <Button variant="secondary" size="md" onClick={onClose}>
@@ -1935,6 +1948,7 @@ export function SettingsModal({
             ) : null
           ) : (activeTab === "global" && globalSubTab !== "general") ||
             activeTab === "observability" ||
+            activeTab === "hq" ||
             activeTab === "notifications" ||
             activeTab === "tts" ||
             activeTab === "mobile" ? null : (

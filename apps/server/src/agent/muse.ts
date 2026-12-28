@@ -73,6 +73,7 @@ import type { ConversationsMcpServer } from "../conversations/mcp-server.js";
 import { getBuiltinMcpServers } from "../extensions/builtins.js";
 import { isBuiltinMcpEnabled, isSkillsMcpEnabled } from "../extensions/manager.js";
 import type { ExtMcpProxy } from "../extensions/mcp-proxy.js";
+import type { DevOpsRunner } from "../hq/devops-runner.js";
 import type { TaskMcpServer } from "../tasks/mcp-server.js";
 import type { TodoMcpServer } from "../todos/mcp-server.js";
 import type { WidgetMcpServer } from "../widgets/mcp-server.js";
@@ -216,6 +217,8 @@ export const MUSE_EXT_MCP_TOOL_NAMES = [
   "mcp_call_tool",
 ] as const;
 
+export const MUSE_DEVOPS_TOOL_NAMES = ["ask_devops"] as const;
+
 const SKILL_TOOL_DEFINITIONS = getSkillsToolDefinitions({ withLeaseToken: true });
 
 const LEASE_TOKEN_PROP = {
@@ -236,6 +239,36 @@ function withLeaseToken(schema: {
     additionalProperties: false as const,
   };
 }
+
+const DEVOPS_TOOL_DEFINITIONS = [
+  {
+    name: "ask_devops",
+    description:
+      "Delegate deploy, pre-deploy check, or prod verification for the active project to the persistent @devops agent (uses the saved project runbook / deploy script instead of cold-starting a subagent). action='deploy' ALWAYS requires explicit user approval even in Sandbox mode. Read-only action='check'/'verify' runs without modal approval.",
+    inputSchema: withLeaseToken({
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["deploy", "check", "verify"] },
+        files: {
+          type: "array",
+          items: { type: "string" },
+          maxItems: 100,
+          description: "Exact relative file paths to stage, commit, and deploy (required for action='deploy').",
+        },
+        commitMessage: {
+          type: "string",
+          description: "Conventional Commit message (required for action='deploy').",
+        },
+        notes: {
+          type: "string",
+          description: "Optional brief context for @devops.",
+        },
+      },
+      required: ["action"],
+      additionalProperties: false,
+    }),
+  },
+];
 
 const ALL_TOOL_DEFINITIONS = [
   {
@@ -870,6 +903,12 @@ const WriteArgs = z.object({
 const ListSubagentModelsArgs = z.object({
   provider: z.enum(["agy-acp", "codex-openai", "claude-code", "codex"]).optional(),
   refresh: z.boolean().optional(),
+});
+const AskDevOpsArgs = z.object({
+  action: z.enum(["deploy", "check", "verify"]),
+  files: z.array(z.string().trim().min(1).max(500)).max(100).optional(),
+  commitMessage: z.string().trim().min(1).max(200).optional(),
+  notes: z.string().trim().max(4_000).optional(),
 });
 const SpawnSubagentArgs = z.object({
   role: z.string().trim().min(1).max(60),
@@ -2292,6 +2331,7 @@ export interface MuseServiceOptions {
   loggerBus?: LoggerBus;
   attachmentsDirResolver?: (sessionId: string) => string;
   subagentManager?: MuseSubagentBridge;
+  hqDevOpsRunner?: DevOpsRunner;
   conversationsMcpServer?: ConversationsMcpServer;
   todoMcpServer?: TodoMcpServer;
   widgetMcpServer?: WidgetMcpServer;
@@ -2499,7 +2539,7 @@ export interface MuseRunInput {
   onSendStarted?: () => void;
 }
 
-type ApprovalKind = "edit" | "write" | "mkdir" | "delete" | "subagent";
+type ApprovalKind = "edit" | "write" | "mkdir" | "delete" | "subagent" | "devops";
 
 interface ApprovalItem {
   id: string;
@@ -2935,6 +2975,7 @@ export class MuseService {
   private readonly transportFactory?: (accountId: string, authFile: string) => MuseTransport;
   private lifecycleHooks: MuseLifecycleHooks;
   private subagentManager: MuseSubagentBridge | null = null;
+  private hqDevOpsRunner: DevOpsRunner | null = null;
   private conversationsMcpServer: ConversationsMcpServer | null = null;
   private todoMcpServer: TodoMcpServer | null = null;
   private widgetMcpServer: WidgetMcpServer | null = null;
@@ -2981,6 +3022,7 @@ export class MuseService {
     this.getStoredConfig = opts.getStoredConfig ?? loadStoredConfig;
     this.attachmentsDirResolver = opts.attachmentsDirResolver ?? ensureAttachmentsDir;
     this.subagentManager = opts.subagentManager ?? null;
+    this.hqDevOpsRunner = opts.hqDevOpsRunner ?? null;
     this.conversationsMcpServer = opts.conversationsMcpServer ?? null;
     this.todoMcpServer = opts.todoMcpServer ?? null;
     this.widgetMcpServer = opts.widgetMcpServer ?? null;
@@ -3045,6 +3087,10 @@ export class MuseService {
     this.subagentManager = manager;
   }
 
+  setHqDevOpsRunner(runner: DevOpsRunner | null): void {
+    this.hqDevOpsRunner = runner;
+  }
+
   setMcpBridges(bridges: {
     conversationsMcpServer?: ConversationsMcpServer | null;
     todoMcpServer?: TodoMcpServer | null;
@@ -3095,6 +3141,7 @@ export class MuseService {
       ...STUDIO_CONTEXT_TOOL_DEFINITIONS,
     ];
     if (this.subagentManager) tools.push(...SUBAGENT_TOOL_DEFINITIONS);
+    if (this.hqDevOpsRunner) tools.push(...DEVOPS_TOOL_DEFINITIONS);
     if (isSkillsMcpEnabled(stored)) tools.push(...SKILL_TOOL_DEFINITIONS);
     // Keep built-in bridge tool schemas in the stable superset so toggling them in Settings
     // takes effect immediately inside executeTool + turn prompt without connector refresh.
@@ -5534,6 +5581,9 @@ export class MuseService {
           const skillsHintPlanner = skillsMcpEnabled
             ? " và 3 tool đọc skills/rules (skill_list, skill_read, skill_read_file)"
             : "";
+          const devopsHintWritable = this.hqDevOpsRunner
+            ? " Khi user yêu cầu commit/push/deploy/verify prod, ưu tiên gọi `ask_devops` (agent @devops chuyên biệt có sẵn runbook project, action='deploy' luôn cần user bấm duyệt) thay vì cold-start `spawn_subagent` mới."
+            : "";
           const modeTag = input.writable
             ? input.sandboxExec
               ? " · mode: sandbox (auto-edit + docker npm/pnpm)"
@@ -5541,7 +5591,7 @@ export class MuseService {
             : " · mode: read-only · role: planner";
           const modeInstruction = input.writable
             ? input.sandboxExec && !input.isSubagent
-              ? `Vai trò của bạn trong K Studio đang chạy ở chế độ SANDBOX (tự động duyệt sửa/tạo/xoá file trong project qua node_edit, node_edit_batch, node_write, node_mkdir, node_delete và chạy lệnh npm/pnpm offline qua node_sandbox_exec trong Docker --network=none, .env bị che, .git chỉ đọc). MẶC ĐỊNH TỰ CODE TRỰC TIẾP: hãy tự đọc repo, tự sửa/tạo/xoá file bằng các tool connector k-studio${skillsHintWritable} kèm đúng leaseToken trên và tự chạy kiểm chứng (pnpm typecheck, pnpm test, npm/pnpm script) qua node_sandbox_exec — KHÔNG đẩy việc viết/sửa code sang subagent dù task chạm nhiều file. Chỉ dùng spawn_subagent trong 3 trường hợp: (1) cần review chéo / kiểm tra rủi ro sau khi tự code (ưu tiên gọi với permissionMode='plan' cho thay đổi lớn, bảo mật hoặc kiến trúc quan trọng); (2) user yêu cầu trực tiếp giao việc/chạy song song; (3) tác vụ vượt giới hạn Sandbox (cần mạng như pnpm install, toolchain ngoài Node/pnpm như go/python, chạy lệnh ngoài npm/pnpm, hoặc git commit/push/build/deploy). Khi thực sự cần gọi subagent: kiểm tra list_subagents trước — nếu đã có subagent đang mở thuộc cùng task thì ƯU TIÊN tái sử dụng qua send_to_subagent để giữ context; chỉ gọi list_subagent_models rồi spawn_subagent khi chưa có subagent phù hợp (ưu tiên provider/model đứng đầu — pinned: true / pinnedModel nếu user không chỉ định khác, tránh provider/account có quotaStatus='exhausted' hoặc đang cooldownUntil, tối đa permissionMode='acceptEdits', KHÔNG chọn adapterId='muse'), rồi kết thúc lượt để Hub đánh thức khi subagent xong. KHÔNG đóng subagent ngay sau mỗi bước trung gian — chỉ gọi close_subagent khi toàn bộ luồng việc đã hoàn tất hẳn hoặc khi chuyển sang task hoàn toàn khác. Khi cần gửi file build/binary (như APK, ZIP, PDF <=10MB) cho user tải trực tiếp trong chat, dùng node_pull_attachment kèm leaseToken rồi dán nguyên văn link markdown trả về (KHÔNG upload lên host công cộng bên ngoài). KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt.`
+              ? `Vai trò của bạn trong K Studio đang chạy ở chế độ SANDBOX (tự động duyệt sửa/tạo/xoá file trong project qua node_edit, node_edit_batch, node_write, node_mkdir, node_delete và chạy lệnh npm/pnpm offline qua node_sandbox_exec trong Docker --network=none, .env bị che, .git chỉ đọc). MẶC ĐỊNH TỰ CODE TRỰC TIẾP: hãy tự đọc repo, tự sửa/tạo/xoá file bằng các tool connector k-studio${skillsHintWritable} kèm đúng leaseToken trên và tự chạy kiểm chứng (pnpm typecheck, pnpm test, npm/pnpm script) qua node_sandbox_exec — KHÔNG đẩy việc viết/sửa code sang subagent dù task chạm nhiều file. Chỉ dùng spawn_subagent trong 3 trường hợp: (1) cần review chéo / kiểm tra rủi ro sau khi tự code (ưu tiên gọi với permissionMode='plan' cho thay đổi lớn, bảo mật hoặc kiến trúc quan trọng); (2) user yêu cầu trực tiếp giao việc/chạy song song; (3) tác vụ vượt giới hạn Sandbox (cần mạng như pnpm install, toolchain ngoài Node/pnpm như go/python, chạy lệnh ngoài npm/pnpm, hoặc git commit/push/build/deploy).${devopsHintWritable} Khi thực sự cần gọi subagent: kiểm tra list_subagents trước — nếu đã có subagent đang mở thuộc cùng task thì ƯU TIÊN tái sử dụng qua send_to_subagent để giữ context; chỉ gọi list_subagent_models rồi spawn_subagent khi chưa có subagent phù hợp (ưu tiên provider/model đứng đầu — pinned: true / pinnedModel nếu user không chỉ định khác, tránh provider/account có quotaStatus='exhausted' hoặc đang cooldownUntil, tối đa permissionMode='acceptEdits', KHÔNG chọn adapterId='muse'), rồi kết thúc lượt để Hub đánh thức khi subagent xong. KHÔNG đóng subagent ngay sau mỗi bước trung gian — chỉ gọi close_subagent khi toàn bộ luồng việc đã hoàn tất hẳn hoặc khi chuyển sang task hoàn toàn khác. Khi cần gửi file build/binary (như APK, ZIP, PDF <=10MB) cho user tải trực tiếp trong chat, dùng node_pull_attachment kèm leaseToken rồi dán nguyên văn link markdown trả về (KHÔNG upload lên host công cộng bên ngoài). KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt.`
               : `Khi cần xem/tìm/sửa code trong workspace hiện tại, gọi tool của connector k-studio kèm đúng leaseToken trên${skillsHintWritable}. Khi cần gửi file binary/tải về (<=10MB) cho user trong chat, dùng node_pull_attachment rồi dán nguyên văn link markdown trả về (KHÔNG upload lên host bên ngoài). KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Nếu chỉ trò chuyện bình thường thì trả lời thẳng. Trả lời ngắn gọn bằng tiếng Việt.`
             : canOrchestrateSubagents
               ? `Vai trò của bạn trong K Studio là Planner / Orchestrator / Reviewer CHỈ ĐỌC (không có quyền tự ghi/sửa/xoá file hay chạy lệnh shell). Dùng 9 tool đọc của connector k-studio (node_tree, node_list, node_glob, node_grep, node_read, node_pull_attachment, node_git_status, node_git_diff, node_git_log)${skillsHintPlanner} kèm đúng leaseToken trên để kiểm chứng repo. Trong chế độ PLAN (chỉ đọc), subagent cũng chỉ được chạy ở permissionMode='plan' (KHÔNG được spawn acceptEdits/ghi code/build/commit/deploy cho tới khi user chuyển session sang Sandbox hoặc Accept Edits). Khi cần giao việc nghiên cứu/review song song: trước khi spawn mới hãy kiểm tra list_subagents — nếu đã có subagent đang mở thuộc cùng task thì ƯU TIÊN giữ ấm và tái sử dụng lại qua send_to_subagent; chỉ gọi list_subagent_models (đã sắp theo thứ tự provider của người dùng, mỗi provider có thể có pinnedModel / model có pinned: true và quotaStatus/cooldownUntil từ cache — tránh chọn provider/account đang exhausted hoặc cooldown) rồi gọi spawn_subagent khi chưa có subagent phù hợp (bắt buộc permissionMode='plan', KHÔNG chọn adapterId='muse'). Chọn model theo thứ tự ưu tiên: (1) nếu người dùng đã chỉ định target qua /subagent hoặc nêu rõ model/provider thì truyền đúng adapterId/accountId/model/thinkingLevel đó; (2) nếu không, ƯU TIÊN dùng pinnedModel (model có pinned: true) của provider khả dụng đầu tiên có ghim model trong list_subagent_models (truyền đúng adapterId, model và accountId nếu có); (3) nếu chưa provider nào ghim model thì mới chọn model mặc định phù hợp. Sau khi gọi spawn_subagent hoặc send_to_subagent, KẾT THÚC LƯỢT ngay (chạy bất đồng bộ) — K Studio sẽ tự đánh thức bạn kèm [SUBAGENT NOTIFICATION] khi subagent xong để bạn tổng hợp hoặc review lại bằng node_git_diff / node_read / read_subagent. KHÔNG đóng subagent ngay sau mỗi bước trung gian — chỉ gọi close_subagent khi toàn bộ luồng việc đã hoàn tất hẳn hoặc khi chuyển sang task hoàn toàn khác. Khi cần gửi file kết quả/binary (APK, ZIP, PDF <=10MB) cho user tải trực tiếp trong chat, dùng node_pull_attachment rồi dán nguyên văn link markdown trả về (KHÔNG upload lên host công cộng). KHÔNG gọi node_edit/node_edit_batch/node_write/node_mkdir/node_delete/node_sandbox_exec. KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt.`
@@ -7866,6 +7916,79 @@ export class MuseService {
           return mcpToolOk(
             redactObjectDeep({ providers: sanitizeSubagentModelsForMuse(providers) }, this.redactContext),
           );
+        } catch (err) {
+          return errOut(err instanceof Error ? err.message : String(err));
+        }
+      }
+
+      case "ask_devops": {
+        if (lease.isSubagent) return errOut("Muse subagent cannot invoke @devops.");
+        if (!this.hqDevOpsRunner) return errOut("@devops runner is not available.");
+        if (!lease.projectId) {
+          return errOut("ask_devops requires a project session bound to a remote node.");
+        }
+        const parsed = AskDevOpsArgs.safeParse(rawArgs);
+        if (!parsed.success) return errOut("Invalid args for ask_devops.");
+        if (lease.signal.aborted) return errOut("Muse lease aborted.");
+        if (isSuspectBlockedNow()) return errOut(SUSPECT_BLOCKED_ERR);
+
+        const files = parsed.data.files ?? [];
+        for (const f of files) {
+          if (isBlockedMusePath(f) || isWriteProtectedMusePath(f)) {
+            return errOut(`Blocked sensitive or protected path in ask_devops files: ${f}`);
+          }
+        }
+
+        if (parsed.data.action === "deploy") {
+          if (!lease.writable) {
+            return errOut(
+              "Muse plan mode (read-only) cannot deploy. Switch the session to Sandbox/Accept Edits mode first.",
+            );
+          }
+          if (files.length === 0) {
+            return errOut("ask_devops action='deploy' requires non-empty files list.");
+          }
+          if (!parsed.data.commitMessage) {
+            return errOut("ask_devops action='deploy' requires commitMessage.");
+          }
+          const approvalDetails = [
+            `Project: ${lease.projectName}`,
+            `Action: deploy`,
+            `Commit: ${parsed.data.commitMessage}`,
+            `Files (${files.length}):`,
+            ...files.map((f) => `- ${f}`),
+            ...(parsed.data.notes ? ["", `Notes: ${parsed.data.notes}`] : []),
+          ].join("\n");
+          // Always require explicit human approval for Muse-initiated deploy, even in Sandbox mode.
+          const approved = await this.enqueueApproval(
+            lease,
+            {
+              kind: "devops",
+              path: lease.projectName,
+              text: approvalDetails,
+              summary: `Deploy ${lease.projectName}: ${parsed.data.commitMessage}`,
+            },
+            reqSignal,
+          );
+          if (!approved) return errOut("User denied DevOps deploy.");
+        }
+
+        if (lease.signal.aborted) return errOut("Muse lease aborted.");
+        if (isSuspectBlockedNow()) return errOut(SUSPECT_BLOCKED_ERR);
+
+        try {
+          const res = await this.hqDevOpsRunner.dispatch({
+            projectId: lease.projectId,
+            action: parsed.data.action,
+            files: files.length > 0 ? files : undefined,
+            commitMessage: parsed.data.commitMessage ? this.sanitizeMsg(parsed.data.commitMessage) : undefined,
+            notes: parsed.data.notes ? this.sanitizeMsg(parsed.data.notes) : undefined,
+            callerSessionId: lease.sessionId,
+            callerTurnId: lease.turnId,
+            fromMuse: true,
+            approvedByOwner: parsed.data.action === "deploy",
+          });
+          return mcpToolOk(redactObjectDeep(res, this.redactContext));
         } catch (err) {
           return errOut(err instanceof Error ? err.message : String(err));
         }

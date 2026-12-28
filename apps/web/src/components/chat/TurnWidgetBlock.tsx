@@ -1,7 +1,16 @@
 import { useEffect, useState } from "react";
 import { Check, ExternalLink, Globe, Link2, SendHorizontal, Sparkles } from "lucide-react";
-import type { TurnCardWidget, TurnWidget } from "@studio/protocol";
+import type { HqReplyRef, TurnCardWidget, TurnWidget } from "@studio/protocol";
+import { HqApprovalCard } from "../hq/HqApprovalCard";
+import { HqTaskCard, type HqPeekTarget } from "../hq/HqTaskCard";
 import { findPickedOptionIndex, sanitizeWidgetUrl } from "./turn-widgets";
+
+export interface TurnWidgetHqHandlers {
+  onPeek?: (target: HqPeekTarget) => void;
+  onReplyCard?: (ref: HqReplyRef) => void;
+  onDecideApproval?: (approvalId: string, decision: "approve" | "reject") => Promise<void> | void;
+  onDeployTask?: (taskId: string) => Promise<void> | void;
+}
 
 function Card({ widget }: { widget: TurnCardWidget }) {
   const url = sanitizeWidgetUrl(widget.url);
@@ -28,12 +37,13 @@ function Card({ widget }: { widget: TurnCardWidget }) {
   );
 }
 
-export function TurnWidgetList({ turnId, widgets, canQuickReply, nextTurnPrompt, onQuickReply }: {
+export function TurnWidgetList({ turnId, widgets, canQuickReply, nextTurnPrompt, onQuickReply, hqHandlers }: {
   turnId: string;
   widgets: TurnWidget[];
   canQuickReply: boolean;
   nextTurnPrompt?: string;
   onQuickReply?: (prompt: string) => void;
+  hqHandlers?: TurnWidgetHqHandlers;
 }) {
   const [sendingKey, setSendingKey] = useState<string | null>(null);
   useEffect(() => setSendingKey(null), [turnId, canQuickReply]);
@@ -42,7 +52,30 @@ export function TurnWidgetList({ turnId, widgets, canQuickReply, nextTurnPrompt,
   return (
     <div className="space-y-3 py-2">
       {widgets.map((widget) => {
-        if (widget.kind === "card") return <Card key={widget.id} widget={widget} />;
+        if (widget.kind === "card") {
+          if (widget.cardKind === "hq_approval") {
+            return (
+              <HqApprovalCard
+                key={widget.id}
+                widget={widget}
+                onDecide={hqHandlers?.onDecideApproval}
+                onReplyCard={hqHandlers?.onReplyCard}
+              />
+            );
+          }
+          if (widget.cardKind === "hq_task" || widget.cardKind === "hq_deploy") {
+            return (
+              <HqTaskCard
+                key={widget.id}
+                widget={widget}
+                onPeek={hqHandlers?.onPeek}
+                onReplyCard={hqHandlers?.onReplyCard}
+                onDeployTask={hqHandlers?.onDeployTask}
+              />
+            );
+          }
+          return <Card key={widget.id} widget={widget} />;
+        }
         const picked = canQuickReply ? -1 : findPickedOptionIndex(widget.options, nextTurnPrompt);
         return (
           <div key={widget.id}>

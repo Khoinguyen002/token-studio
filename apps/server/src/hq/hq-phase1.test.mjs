@@ -1,0 +1,407 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { execFileSync } from "node:child_process";
+import {
+  UpsertHqAgentProfileSchema,
+  HqTrustedAdapterIdSchema,
+} from "@studio/protocol";
+import {
+  closeStudioDatabase,
+  openStudioDatabase,
+  recoverStaleHqLocks,
+} from "../../dist/db/database.js";
+import { StudioRepository } from "../../dist/db/repository.js";
+import {
+  isWriteProtectedMusePath,
+  redactMuseText,
+} from "../../dist/agent/muse-guard.js";
+import { buildMuseSandboxDockerCommand } from "../../dist/agent/muse-sandbox.js";
+import { ProjectWriteLockManager } from "../../dist/hq/lock-manager.js";
+import {
+  HqRegistryService,
+  TOKEN_STUDIO_DEFAULT_DEPLOY_SCRIPT,
+} from "../../dist/hq/registry.js";
+import { DevOpsRunner } from "../../dist/hq/devops-runner.js";
+import { detectScope } from "../../../../scripts/deploy.mjs";
+
+function makeTempDb() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "studio-hq-p1-"));
+  const dbPath = path.join(dir, "studio.db");
+  const db = openStudioDatabase(dbPath);
+  const repo = new StudioRepository(db);
+  return {
+    dir,
+    dbPath,
+    db,
+    repo,
+    cleanup() {
+      closeStudioDatabase(db);
+      fs.rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+test("DB migration v25 is idempotent, preserves sessions kind CHECK, and rejects muse in hq_agent_profiles", () => {
+  const ctx = makeTempDb();
+  try {
+    const verRow = ctx.db.prepare("PRAGMA user_version").get();
+    assert.ok(Number(verRow?.user_version) >= 25);
+
+    // Re-opening existing DB should succeed cleanly.
+    closeStudioDatabase(ctx.db);
+    const db2 = openStudioDatabase(ctx.dbPath);
+    const repo2 = new StudioRepository(db2);
+    const verRow2 = db2.prepare("PRAGMA user_version").get();
+    assert.ok(Number(verRow2?.user_version) >= 25);
+
+    // sessions CHECK(kind IN ('project','conversation')) remains intact.
+    assert.throws(() => {
+      db2
+        .prepare(
+          `INSERT INTO sessions (id, kind, project_id, work_dir, is_scratch, title, adapter_id, model, permission_mode, pinned, archived, created_at, updated_at, last_message_at)
+           VALUES ('bad', 'hq', NULL, '/tmp', 1, 'bad', 'codex', 'm', 'plan', 0, 0, 1, 1, 1)`,
+        )
+        .run();
+    });
+
+    // Zod rejects muse for HQ profiles.
+    assert.equal(HqTrustedAdapterIdSchema.safeParse("muse").success, false);
+    assert.equal(
+      UpsertHqAgentProfileSchema.safeParse({
+        id: "devops",
+        role: "devops",
+        projectId: null,
+        adapterId: "muse",
+        model: "Muse Web",
+      }).success,
+      false,
+    );
+
+    // SQLite CHECK rejects muse directly too.
+    assert.throws(() => {
+      db2
+        .prepare(
+          `INSERT INTO hq_agent_profiles (id, role, project_id, adapter_id, model, approval_policy, compact_token_threshold, updated_at)
+           VALUES ('devops', 'devops', NULL, 'muse', 'Muse Web', 'always_ask', 80000, 1)`,
+        )
+        .run();
+    });
+
+    const saved = repo2.upsertHqAgentProfile({
+      id: "devops",
+      role: "devops",
+      projectId: null,
+      adapterId: "codex-openai",
+      model: "gpt-6.3-astra",
+      thinkingLevel: "low",
+      approvalPolicy: "always_ask",
+      compactTokenThreshold: 80_000,
+    });
+    assert.equal(saved.adapterId, "codex-openai");
+    assert.equal(saved.model, "gpt-6.3-astra");
+    closeStudioDatabase(db2);
+    // Avoid double close in finally
+    ctx.db = openStudioDatabase(ctx.dbPath);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test("listSessions hides chief/lead/devops by default, shows worker and normal sessions", () => {
+  const ctx = makeTempDb();
+  try {
+    const proj = ctx.repo.createProject({ name: "token-studio", path: "token-studio", nodeId: "vps-1" });
+    const normal = ctx.repo.createSession({
+      kind: "project",
+      projectId: proj.id,
+      workDir: proj.path,
+      isScratch: false,
+      nodeId: "vps-1",
+      title: "Normal chat",
+      adapterId: "codex-openai",
+      model: "gpt-6.3-astra",
+      permissionMode: "acceptEdits",
+    });
+    const worker = ctx.repo.createSession({
+      kind: "project",
+      projectId: proj.id,
+      workDir: proj.path,
+      isScratch: false,
+      nodeId: "vps-1",
+      title: "Worker chat",
+      adapterId: "codex-openai",
+      model: "gpt-6.3-astra",
+      permissionMode: "acceptEdits",
+      hqRole: "worker",
+      hqAgentId: "worker:1",
+    });
+    const devops = ctx.repo.createSession({
+      kind: "project",
+      projectId: proj.id,
+      workDir: proj.path,
+      isScratch: false,
+      nodeId: "vps-1",
+      title: "@devops",
+      adapterId: "codex-openai",
+      model: "gpt-6.3-astra",
+      permissionMode: "acceptEdits",
+      hqRole: "devops",
+      hqAgentId: `devops:${proj.id}`,
+    });
+    const lead = ctx.repo.createSession({
+      kind: "project",
+      projectId: proj.id,
+      workDir: proj.path,
+      isScratch: false,
+      nodeId: "vps-1",
+      title: "Lead",
+      adapterId: "codex-openai",
+      model: "gpt-6.3-astra",
+      permissionMode: "plan",
+      hqRole: "lead",
+      hqAgentId: `lead:${proj.id}`,
+    });
+    const chief = ctx.repo.createSession({
+      kind: "conversation",
+      projectId: null,
+      workDir: "/tmp/hq-chief",
+      isScratch: true,
+      nodeId: "vps-1",
+      title: "Chief HQ",
+      adapterId: "codex-openai",
+      model: "gpt-6.3-astra",
+      permissionMode: "plan",
+      hqRole: "chief",
+      hqAgentId: "chief",
+    });
+
+    const visibleIds = ctx.repo.listSessions().map((s) => s.id).sort();
+    assert.deepEqual(visibleIds, [normal.id, worker.id].sort());
+
+    const allIds = ctx.repo.listSessions({ includeHqSystem: true }).map((s) => s.id).sort();
+    assert.deepEqual(allIds, [normal.id, worker.id, devops.id, lead.id, chief.id].sort());
+
+    const onlyDevops = ctx.repo.listSessions({ hqRole: "devops" }).map((s) => s.id);
+    assert.deepEqual(onlyDevops, [devops.id]);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test("ProjectWriteLockManager handles acquire, conflict, TTL expiry, releaseBySession, and boot recovery", () => {
+  const ctx = makeTempDb();
+  try {
+    const proj = ctx.repo.createProject({ name: "app", path: "app", nodeId: "vps-1" });
+    const lockMgr = new ProjectWriteLockManager(ctx.repo, { defaultTtlMs: 5000, heartbeatMs: 60_000 });
+
+    const r1 = lockMgr.acquire({
+      projectId: proj.id,
+      ownerTaskId: "task-1",
+      ownerSessionId: "sess-1",
+      ownerRole: "worker",
+      reason: "editing",
+    });
+    assert.equal(r1.ok, true);
+
+    const r2 = lockMgr.acquire({
+      projectId: proj.id,
+      ownerTaskId: "task-2",
+      ownerSessionId: "sess-2",
+      ownerRole: "devops",
+      reason: "deploy",
+    });
+    assert.equal(r2.ok, false);
+    if (!r2.ok) {
+      assert.equal(r2.holder.ownerTaskId, "task-1");
+      assert.equal(r2.holder.ownerRole, "worker");
+    }
+
+    // Expired lock is reaped automatically on next acquire.
+    const expiredAt = Date.now() - 10;
+    ctx.db.prepare("UPDATE hq_project_locks SET expires_at = ? WHERE project_id = ?").run(expiredAt, proj.id);
+    const r3 = lockMgr.acquire({
+      projectId: proj.id,
+      ownerTaskId: "task-2",
+      ownerSessionId: "sess-2",
+      ownerRole: "devops",
+      reason: "deploy",
+    });
+    assert.equal(r3.ok, true);
+
+    assert.equal(lockMgr.releaseBySession("sess-2"), 1);
+    assert.equal(lockMgr.getLock(proj.id), null);
+
+    // Boot recovery clears any leftover locks.
+    lockMgr.acquire({
+      projectId: proj.id,
+      ownerTaskId: "task-3",
+      ownerSessionId: "sess-3",
+      ownerRole: "devops",
+      reason: "stale",
+    });
+    assert.equal(recoverStaleHqLocks(ctx.db), 1);
+    assert.equal(lockMgr.listLocks().length, 0);
+    lockMgr.disposeAll();
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test("muse-guard and muse-sandbox protect scripts/deploy* and redact ts-hq-* tokens", () => {
+  assert.equal(isWriteProtectedMusePath("scripts/deploy.mjs"), true);
+  assert.equal(isWriteProtectedMusePath("./scripts/deploy-prod.sh"), true);
+  assert.equal(isWriteProtectedMusePath("apps/web/src/App.tsx"), false);
+
+  const redacted = redactMuseText("Authorization: Bearer ts-hq-abcdef1234567890abcdef");
+  assert.ok(redacted.redactedCount >= 1);
+  assert.equal(redacted.text.includes("ts-hq-abcdef1234567890abcdef"), false);
+
+  const cmd = buildMuseSandboxDockerCommand({
+    containerName: "muse-test",
+    image: "studio-muse-sandbox:node22",
+    bin: "pnpm",
+    args: ["typecheck"],
+    subCwd: "",
+    timeoutSec: 30,
+  });
+  assert.ok(cmd.includes("is_protected_deploy_file()"));
+  assert.ok(cmd.includes('scripts/deploy*|*/scripts/deploy*'));
+  assert.ok(cmd.includes('-v "$entry:/workspace/$rel:ro"'));
+});
+
+test("scripts/deploy.mjs detectScope and --help work cleanly", () => {
+  assert.equal(detectScope(["apps/web/src/App.tsx"]), "web_only");
+  assert.equal(detectScope(["apps/server/src/index.ts"]), "server_restart");
+  assert.equal(detectScope(["packages/protocol/src/hq.ts"]), "server_restart");
+  assert.equal(detectScope(["services/sf/main.go"]), "sf_binary");
+  assert.equal(detectScope(["docs/rfc-chief-hq.md"]), "docs_only");
+
+  const helpOut = execFileSync("node", ["scripts/deploy.mjs", "--help"], { encoding: "utf8" });
+  assert.ok(helpOut.includes("--dry-run"));
+  assert.ok(helpOut.includes("--verify-only"));
+});
+
+test("HqRegistryService + DevOpsRunner reuse warm session, seed token-studio runbook, report lock conflict, and recover pending restarts", async () => {
+  const ctx = makeTempDb();
+  try {
+    const proj = ctx.repo.createProject({ name: "token-studio", path: "token-studio", nodeId: "vps-1" });
+    ctx.repo.upsertHqAgentProfile({
+      id: "devops",
+      role: "devops",
+      projectId: null,
+      adapterId: "codex-openai",
+      model: "gpt-6.3-astra",
+      thinkingLevel: "low",
+      approvalPolicy: "always_ask",
+      compactTokenThreshold: 80_000,
+    });
+
+    const lockMgr = new ProjectWriteLockManager(ctx.repo);
+    const registry = new HqRegistryService(ctx.repo);
+    const seededRb = registry.getEffectiveRunbook(proj);
+    assert.equal(seededRb.deployScript, TOKEN_STUDIO_DEFAULT_DEPLOY_SCRIPT);
+    assert.ok(seededRb.runbookMarkdown.includes("scripts/deploy.mjs"));
+
+    const calls = [];
+    const execCalls = [];
+    const runner = new DevOpsRunner(ctx.repo, registry, lockMgr, {
+      sessionHost: {
+        async runTurn(params, opts) {
+          calls.push(params);
+          const turn = ctx.repo.createTurn({
+            id: `turn-${calls.length}`,
+            sessionId: params.sessionId,
+            prompt: params.prompt,
+            trigger: params.trigger,
+            adapterId: params.adapterId,
+            model: params.model,
+            permissionMode: params.permissionMode,
+            status: "running",
+            startedAt: Date.now(),
+          });
+          opts?.onAccepted?.({ turnId: turn.id, seq: turn.seq, status: "running" });
+          ctx.repo.finishTurn(turn.id, {
+            thinking: "",
+            text: 'Deploy xong\n```json\n{"ok":true,"sha":"abc1234","restarted":false}\n```',
+            tools: [],
+            blocks: [],
+            permissions: [],
+            status: "completed",
+            finishedAt: Date.now(),
+            durationMs: 100,
+          });
+        },
+        getRuntimeDefaultsSafe: () => ({ apiKey: "" }),
+      },
+      sfClient: {
+        async exec(nodeId, command) {
+          execCalls.push({ nodeId, command });
+          return { exitCode: 0, output: "active\n200\nServer listening\n" };
+        },
+      },
+    });
+
+    const res1 = await runner.dispatch({
+      projectId: proj.id,
+      action: "deploy",
+      files: ["apps/web/src/App.tsx"],
+      commitMessage: "feat(web): tweak",
+    });
+    assert.equal(res1.ok, true);
+    assert.equal(res1.sha, "abc1234");
+    assert.equal(res1.restarted, false);
+    assert.ok(res1.devopsSessionId);
+    assert.ok(calls[0].prompt.includes("scripts/deploy.mjs"));
+    assert.ok(calls[0].prompt.includes("do NOT re-read full AGENTS.md"));
+
+    // Second dispatch reuses the exact same warm session.
+    const res2 = await runner.dispatch({
+      projectId: proj.id,
+      action: "verify",
+    });
+    assert.equal(res2.ok, true);
+    assert.equal(res2.devopsSessionId, res1.devopsSessionId);
+    assert.equal(lockMgr.getLock(proj.id), null);
+
+    // Lock conflict returns status: "conflict".
+    lockMgr.acquire({
+      projectId: proj.id,
+      ownerTaskId: "worker-busy",
+      ownerSessionId: "sess-worker",
+      ownerRole: "worker",
+      reason: "editing files",
+    });
+    const conflictRes = await runner.dispatch({
+      projectId: proj.id,
+      action: "deploy",
+      files: ["apps/web/src/App.tsx"],
+      commitMessage: "chore: blocked",
+    });
+    assert.equal(conflictRes.ok, false);
+    assert.equal(conflictRes.status, "conflict");
+    assert.equal(conflictRes.lockHolder?.ownerTaskId, "worker-busy");
+    lockMgr.release(proj.id, "worker-busy");
+
+    // Pending restart recovery runs verify commands and removes DB row.
+    ctx.repo.createPendingRestart({
+      projectId: proj.id,
+      devopsSessionId: res1.devopsSessionId,
+      callerSessionId: null,
+      sha: "def5678",
+      scope: "server_restart",
+      verifyCommands: ["echo ok"],
+    });
+    const recRes = await runner.recoverPendingRestartsOnBoot();
+    assert.equal(recRes.length, 1);
+    assert.equal(recRes[0].ok, true);
+    assert.equal(execCalls.length, 1);
+    assert.equal(ctx.repo.listPendingRestarts().length, 0);
+
+    lockMgr.disposeAll();
+  } finally {
+    ctx.cleanup();
+  }
+});

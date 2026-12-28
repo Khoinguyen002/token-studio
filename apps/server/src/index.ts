@@ -28,6 +28,7 @@ import {
   openStudioDatabase,
   recoverInterruptedTurns,
   recoverOrphanedBackgroundTasks,
+  recoverStaleHqLocks,
 } from "./db/database.js";
 import { StudioRepository } from "./db/repository.js";
 import { LoggerBus } from "./logging/bus.js";
@@ -70,6 +71,13 @@ import { TaskMcpServer } from "./tasks/mcp-server.js";
 import { ScheduleManager } from "./tasks/schedule-manager.js";
 import { BackgroundTaskManager } from "./tasks/task-manager.js";
 import { WakeupDispatcher } from "./tasks/wakeup-dispatcher.js";
+import { DevOpsRunner } from "./hq/devops-runner.js";
+import { HqApprovalService } from "./hq/approval-service.js";
+import { HqMcpServer } from "./hq/mcp-server.js";
+import { HqOrchestrator } from "./hq/orchestrator.js";
+import { ProjectWriteLockManager } from "./hq/lock-manager.js";
+import { HqRegistryService } from "./hq/registry.js";
+import { registerHqRoutes } from "./hq/routes.js";
 import { ensureAttachmentsDir } from "./workspace/security.js";
 import { attachWebSocketHandler } from "./ws/handler.js";
 
@@ -117,6 +125,10 @@ const recoveredTasks = recoverOrphanedBackgroundTasks(db);
 if (recoveredTasks > 0) {
   console.log(`[token-studio] Marked ${recoveredTasks} orphaned background task(s) on boot.`);
 }
+const recoveredLocks = recoverStaleHqLocks(db);
+if (recoveredLocks > 0) {
+  console.log(`[token-studio] Cleared ${recoveredLocks} stale HQ project write lock(s) on boot.`);
+}
 
 const repo = new StudioRepository(db);
 const sfClient = new SfClient(config.sfHub);
@@ -163,6 +175,7 @@ let subagentMcpRef: SubagentMcpServer | null = null;
 let todoMcpRef: TodoMcpServer | null = null;
 let widgetMcpRef: WidgetMcpServer | null = null;
 let skillsMcpRef: SkillsMcpServer | null = null;
+let hqMcpRef: HqMcpServer | null = null;
 let museServiceRef: MuseService | null = null;
 let ttsServiceRef: TtsService | null = null;
 const redactContext: RedactContext = {
@@ -247,6 +260,11 @@ const redactContext: RedactContext = {
     }
     if (skillsMcpRef) {
       out.push(...skillsMcpRef.getActiveEphemeralSecrets());
+    }
+    if (hqMcpRef) {
+      for (const value of hqMcpRef.getActiveEphemeralSecrets()) {
+        out.push({ value, mask: `ts-hq-…${value.slice(-4)}` });
+      }
     }
     if (museServiceRef) {
       out.push(...museServiceRef.getActiveEphemeralSecrets());
@@ -492,6 +510,68 @@ const subagentManager = new SubagentManager({
 });
 museService.setSubagentManager(subagentManager);
 
+const hqLockManager = new ProjectWriteLockManager(repo, {
+  loggerBus,
+  onLockChanged: (projectId, lock) => {
+    sessionManager.broadcastEvent({ type: "hq_lock_updated", projectId, lock });
+  },
+});
+const hqRegistry = new HqRegistryService(repo, {
+  subagentManager,
+  sessionHost: {
+    compactSession: (params) => sessionManager.compactSession(params),
+    getRuntimeDefaultsSafe: () => sessionManager.getRuntimeDefaultsSafe(),
+  },
+  loggerBus,
+});
+const hqDevOpsRunner = new DevOpsRunner(repo, hqRegistry, hqLockManager, {
+  sessionHost: {
+    runTurn: (params, opts) => sessionManager.runTurn(params, opts),
+    getRuntimeDefaultsSafe: () => sessionManager.getRuntimeDefaultsSafe(),
+  },
+  sfClient,
+  loggerBus,
+});
+const hqApprovalService = new HqApprovalService(repo, hqRegistry, hqDevOpsRunner, hqLockManager, {
+  sessionHost: {
+    upsertTurnWidget: (sessionId, turnId, widget) =>
+      sessionManager.upsertTurnWidget(sessionId, turnId, widget),
+    broadcastEvent: (ev) => sessionManager.broadcastEvent(ev),
+    abortTurn: (sessionId) => sessionManager.abortTurn(sessionId),
+    countActiveTurns: () => sessionManager.getActiveTurnCount(),
+  },
+  loggerBus,
+});
+const hqOrchestrator = new HqOrchestrator({
+  repo,
+  registry: hqRegistry,
+  lockManager: hqLockManager,
+  devopsRunner: hqDevOpsRunner,
+  approvalService: hqApprovalService,
+  sessionHost: {
+    runTurn: (params, opts) => sessionManager.runTurn(params, opts),
+    abortTurn: (sessionId) => sessionManager.abortTurn(sessionId),
+    compactSession: (params) => sessionManager.compactSession(params),
+    upsertTurnWidget: (sessionId, turnId, widget) =>
+      sessionManager.upsertTurnWidget(sessionId, turnId, widget),
+    getActiveTurnCount: () => sessionManager.getActiveTurnCount(),
+    getRuntimeDefaultsSafe: () => sessionManager.getRuntimeDefaultsSafe(),
+  },
+  broadcast: (ev) => sessionManager.broadcastEvent(ev),
+  loggerBus,
+});
+const hqMcpServer = new HqMcpServer({
+  portProvider: getListeningPort,
+  repo,
+  registry: hqRegistry,
+  lockManager: hqLockManager,
+  approvalService: hqApprovalService,
+  orchestrator: hqOrchestrator,
+  countActiveTurns: () => sessionManager.getActiveTurnCount(),
+});
+hqMcpRef = hqMcpServer;
+museService.setHqDevOpsRunner(hqDevOpsRunner);
+
 const subagentMcpServer = new SubagentMcpServer({
   portProvider: getListeningPort,
   manager: subagentManager,
@@ -536,6 +616,7 @@ sessionManager.setTaskServices({
   todoMcpServer,
   widgetMcpServer,
   skillsMcpServer,
+  hqMcpServer,
   subagentManager,
   sfClient,
   agyManager,
@@ -620,6 +701,12 @@ const deps: ServerDeps = {
   subagentMcpServer,
   todoMcpServer,
   skillsMcpServer,
+  hqRegistry,
+  hqLockManager,
+  hqDevOpsRunner,
+  hqApprovalService,
+  hqOrchestrator,
+  hqMcpServer,
   cfAccessVerifier,
   notifications,
   androidReleases,
@@ -638,6 +725,7 @@ registerOpenAiCompatRoutes(app, deps);
 registerProjectRoutes(app, deps);
 registerSessionRoutes(app, deps);
 registerTaskRoutes(app, deps);
+registerHqRoutes(app, deps);
 registerWorkspaceRoutes(app, deps);
 museService.registerApiRoutes(app);
 registerNodeRoutes(app, deps);
@@ -657,6 +745,7 @@ app.all("/internal/subagent-mcp", (c) => subagentMcpServer.handleRequest(c));
 app.all("/internal/todo-mcp", (c) => todoMcpServer.handleRequest(c));
 app.all("/internal/widget-mcp", (c) => widgetMcpServer.handleRequest(c));
 app.all("/internal/skills-mcp", (c) => skillsMcpServer.handleRequest(c));
+app.all("/internal/hq-mcp", (c) => hqMcpServer.handleRequest(c));
 app.all("/muse-mcp", (c) => museService.handleMcpRequest(c));
 
 // Static fallback for production build (apps/web/dist)
@@ -741,6 +830,7 @@ server.listen(config.port, "127.0.0.1", () => {
     data: { port: config.port, openAiCompatConfigured: openAiCompatService.isConfigured() },
   });
   museService.startWatchers();
+  void hqDevOpsRunner.recoverPendingRestartsOnBoot();
 });
 
 let shuttingDown = false;
@@ -759,6 +849,9 @@ const shutdown = async () => {
   todoMcpServer.disposeAll();
   widgetMcpServer.disposeAll();
   skillsMcpServer.disposeAll();
+  hqOrchestrator.disposeAll();
+  hqMcpServer.disposeAll();
+  hqLockManager.disposeAll();
   sfClient.dispose();
   llmProxy.disposeAll();
   codexOpenAiService.disposeAll();

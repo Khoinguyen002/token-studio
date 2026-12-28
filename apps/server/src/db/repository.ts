@@ -5,8 +5,23 @@ import type { DatabaseSync } from "node:sqlite";
 import type {
   AdapterId,
   AttachedContext,
+  HqAgentProfile,
+  HqApprovalItem,
+  HqApprovalKind,
+  HqApprovalPayload,
+  HqApprovalStatus,
+  HqDeployScope,
+  HqPeekTurnResponse,
+  HqPendingRestartRecord,
+  HqProjectLock,
+  HqReplyRef,
+  HqRole,
+  HqTaskAssignedRole,
+  HqTaskRecord,
+  HqTaskStatus,
   PermissionMode,
   ProjectRecord,
+  ProjectRunbook,
   QueuedMessage,
   SessionDetail,
   SessionKind,
@@ -27,8 +42,12 @@ import type {
   TodoStatus,
   TurnStatus,
   TurnTrigger,
+  TurnWidget,
+  UpsertHqAgentProfile,
+  UpsertProjectRunbook,
   UsageMetrics,
 } from "@studio/protocol";
+import { upsertTurnWidgetBlock } from "@studio/protocol";
 import { extractSearchableToolsText, withTransaction } from "./database.js";
 import { getFastGitBranch } from "../workspace/security.js";
 
@@ -86,6 +105,8 @@ interface RawSessionRow {
   subagent_closed?: number | null;
   subagent_count?: number | null;
   running_subagent_count?: number | null;
+  hq_role?: string | null;
+  hq_agent_id?: string | null;
 }
 
 export interface SubagentSessionRow extends SessionSummary {
@@ -145,6 +166,7 @@ interface RawTurnRow {
   started_at: number;
   finished_at: number | null;
   duration_ms: number | null;
+  hq_reply_ref_json?: string | null;
 }
 
 function escapeLike(input: string): string {
@@ -255,6 +277,14 @@ function mapSessionRow(row: RawSessionRow): SessionSummary {
     ...(row.running_subagent_count != null
       ? { runningSubagentCount: Number(row.running_subagent_count) }
       : {}),
+    hqRole:
+      row.hq_role === "chief" ||
+      row.hq_role === "lead" ||
+      row.hq_role === "devops" ||
+      row.hq_role === "worker"
+        ? (row.hq_role as HqRole)
+        : null,
+    hqAgentId: row.hq_agent_id ? String(row.hq_agent_id) : null,
   };
 }
 
@@ -326,6 +356,7 @@ function mapTurnRow(row: RawTurnRow): StoredTurn {
     startedAt: Number(row.started_at),
     finishedAt: row.finished_at != null ? Number(row.finished_at) : undefined,
     durationMs: row.duration_ms != null ? Number(row.duration_ms) : undefined,
+    hqReplyRef: safeJsonParse<HqReplyRef | null>(row.hq_reply_ref_json ?? null, null),
   };
 }
 
@@ -609,6 +640,8 @@ export class StudioRepository {
     search?: string;
     includeArchived?: boolean;
     includeSubagents?: boolean;
+    includeHqSystem?: boolean;
+    hqRole?: HqRole;
     parentSessionId?: string;
     nodeId?: string;
     adapterId?: AdapterId;
@@ -627,6 +660,13 @@ export class StudioRepository {
       params.push(filters.parentSessionId);
     } else if (!filters.includeSubagents) {
       where.push("s.session_type = 'main'");
+    }
+
+    if (filters.hqRole) {
+      where.push("s.hq_role = ?");
+      params.push(filters.hqRole);
+    } else if (!filters.includeHqSystem && !filters.parentSessionId) {
+      where.push("(s.hq_role IS NULL OR s.hq_role = 'worker')");
     }
 
     if (filters.view === "conversations") {
@@ -1139,10 +1179,14 @@ export class StudioRepository {
     parentTurnId?: string | null;
     subagentRole?: string | null;
     subagentClosed?: boolean;
+    hqRole?: HqRole | null;
+    hqAgentId?: string | null;
   }): SessionSummary {
     const id = input.id ?? crypto.randomUUID();
     const now = Date.now();
     const sessionType: SessionType = input.sessionType === "sub" ? "sub" : "main";
+    const hqRole = input.hqRole ?? null;
+    const hqAgentId = input.hqAgentId ?? null;
 
     withTransaction(this.db, () => {
       this.db
@@ -1152,8 +1196,9 @@ export class StudioRepository {
              adapter_id, account_id, model, thinking_level, permission_mode,
              external_session_id, external_session_adapter_id, external_session_account_id,
              session_type, parent_session_id, parent_turn_id, subagent_role, subagent_closed,
+             hq_role, hq_agent_id,
              pinned, archived, created_at, updated_at, last_message_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)`,
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)`,
         )
         .run(
           id,
@@ -1176,12 +1221,14 @@ export class StudioRepository {
           input.parentTurnId ?? null,
           input.subagentRole ?? null,
           input.subagentClosed ? 1 : 0,
+          hqRole,
+          hqAgentId,
           now,
           now,
           now,
         );
 
-      if (input.projectId && sessionType !== "sub") {
+      if (input.projectId && sessionType !== "sub" && (!hqRole || hqRole === "worker")) {
         this.db
           .prepare(`UPDATE projects SET updated_at = ? WHERE id = ?`)
           .run(now, input.projectId);
@@ -1503,6 +1550,7 @@ export class StudioRepository {
     permissionMode: PermissionMode;
     status: TurnStatus;
     startedAt: number;
+    hqReplyRef?: HqReplyRef | null;
   }): StoredTurn {
     return withTransaction(this.db, () => {
       const seqRow = this.db
@@ -1516,8 +1564,8 @@ export class StudioRepository {
              id, session_id, seq, trigger, prompt, attached_context_json,
              adapter_id, account_id, model, thinking_level, permission_mode,
              thinking, text, tools_json, blocks_json, permissions_json,
-             usage_json, error, status, started_at, finished_at, duration_ms
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '[]', '[]', '[]', NULL, NULL, ?, ?, NULL, NULL)`,
+             usage_json, error, status, started_at, finished_at, duration_ms, hq_reply_ref_json
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '[]', '[]', '[]', NULL, NULL, ?, ?, NULL, NULL, ?)`,
         )
         .run(
           input.id,
@@ -1535,6 +1583,7 @@ export class StudioRepository {
           input.permissionMode,
           input.status,
           input.startedAt,
+          input.hqReplyRef ? JSON.stringify(input.hqReplyRef) : null,
         );
 
       if (input.syncSessionPrefs === false) {
@@ -2680,6 +2729,729 @@ export class StudioRepository {
         });
       }
       return { removed, items: removed > 0 ? this.listSessionTodos(sessionId) : items };
+    });
+  }
+
+  // ---- HQ Core (Profiles, Runbooks, Warm Sessions, Project Write Locks, Pending Restarts) ----
+
+  private mapHqProfileRow(row: Record<string, unknown>): HqAgentProfile {
+    return {
+      id: String(row.id),
+      role: String(row.role) as HqAgentProfile["role"],
+      projectId: row.project_id ? String(row.project_id) : null,
+      adapterId: String(row.adapter_id) as HqAgentProfile["adapterId"],
+      accountId: row.account_id ? String(row.account_id) : null,
+      model: String(row.model),
+      thinkingLevel: row.thinking_level ? String(row.thinking_level) : null,
+      systemPromptOverride:
+        row.system_prompt_override != null ? String(row.system_prompt_override) : null,
+      approvalPolicy: (row.approval_policy
+        ? String(row.approval_policy)
+        : "always_ask") as HqAgentProfile["approvalPolicy"],
+      compactTokenThreshold: Number(row.compact_token_threshold ?? 80_000),
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  listHqAgentProfiles(): HqAgentProfile[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM hq_agent_profiles ORDER BY role ASC, id ASC`)
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapHqProfileRow(r));
+  }
+
+  getHqAgentProfile(id: string): HqAgentProfile | null {
+    const row = this.db
+      .prepare(`SELECT * FROM hq_agent_profiles WHERE id = ?`)
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapHqProfileRow(row) : null;
+  }
+
+  upsertHqAgentProfile(input: UpsertHqAgentProfile): HqAgentProfile {
+    if ((input.adapterId as string) === "muse") {
+      throw new Error("Chief, Lead, and DevOps profiles cannot use muse adapter.");
+    }
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO hq_agent_profiles (
+           id, role, project_id, adapter_id, account_id, model,
+           thinking_level, system_prompt_override, approval_policy,
+           compact_token_threshold, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           role = excluded.role,
+           project_id = excluded.project_id,
+           adapter_id = excluded.adapter_id,
+           account_id = excluded.account_id,
+           model = excluded.model,
+           thinking_level = excluded.thinking_level,
+           system_prompt_override = excluded.system_prompt_override,
+           approval_policy = excluded.approval_policy,
+           compact_token_threshold = excluded.compact_token_threshold,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        input.id,
+        input.role,
+        input.projectId ?? null,
+        input.adapterId,
+        input.accountId ?? null,
+        input.model,
+        input.thinkingLevel ?? null,
+        input.systemPromptOverride ?? null,
+        input.approvalPolicy ?? "always_ask",
+        input.compactTokenThreshold ?? 80_000,
+        now,
+      );
+    return this.getHqAgentProfile(input.id)!;
+  }
+
+  deleteHqAgentProfile(id: string): boolean {
+    const info = this.db.prepare(`DELETE FROM hq_agent_profiles WHERE id = ?`).run(id);
+    return Number(info.changes ?? 0) > 0;
+  }
+
+  private mapProjectRunbookRow(row: Record<string, unknown>): ProjectRunbook {
+    return {
+      projectId: String(row.project_id),
+      deployScript: row.deploy_script != null ? String(row.deploy_script) : null,
+      runbookMarkdown: String(row.runbook_markdown ?? ""),
+      requireRestartGlobs: safeJsonParse<string[]>(
+        typeof row.require_restart_globs_json === "string"
+          ? row.require_restart_globs_json
+          : null,
+        ["apps/server/**", "packages/**"],
+      ),
+      webOnlyGlobs: safeJsonParse<string[]>(
+        typeof row.web_only_globs_json === "string" ? row.web_only_globs_json : null,
+        ["apps/web/**"],
+      ),
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  getProjectRunbook(projectId: string): ProjectRunbook | null {
+    const row = this.db
+      .prepare(`SELECT * FROM hq_project_runbooks WHERE project_id = ?`)
+      .get(projectId) as Record<string, unknown> | undefined;
+    return row ? this.mapProjectRunbookRow(row) : null;
+  }
+
+  listProjectRunbooks(): ProjectRunbook[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM hq_project_runbooks ORDER BY updated_at DESC`)
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapProjectRunbookRow(r));
+  }
+
+  upsertProjectRunbook(input: UpsertProjectRunbook): ProjectRunbook {
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO hq_project_runbooks (
+           project_id, deploy_script, runbook_markdown,
+           require_restart_globs_json, web_only_globs_json, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(project_id) DO UPDATE SET
+           deploy_script = excluded.deploy_script,
+           runbook_markdown = excluded.runbook_markdown,
+           require_restart_globs_json = excluded.require_restart_globs_json,
+           web_only_globs_json = excluded.web_only_globs_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        input.projectId,
+        input.deployScript ?? null,
+        input.runbookMarkdown ?? "",
+        JSON.stringify(input.requireRestartGlobs ?? ["apps/server/**", "packages/**"]),
+        JSON.stringify(input.webOnlyGlobs ?? ["apps/web/**"]),
+        now,
+      );
+    return this.getProjectRunbook(input.projectId)!;
+  }
+
+  findHqSession(opts: {
+    hqRole: HqRole;
+    hqAgentId: string;
+    projectId?: string | null;
+  }): SessionSummary | null {
+    const row = opts.projectId
+      ? (this.db
+          .prepare(
+            `SELECT s.*, p.name AS project_name,
+               (SELECT COUNT(*) FROM turns t WHERE t.session_id = s.id) AS turn_count,
+               0 AS running_task_count,
+               0 AS active_schedule_count
+             FROM sessions s
+             LEFT JOIN projects p ON p.id = s.project_id
+             WHERE s.archived = 0 AND s.hq_role = ? AND s.hq_agent_id = ? AND s.project_id = ?
+             ORDER BY s.last_message_at DESC
+             LIMIT 1`,
+          )
+          .get(opts.hqRole, opts.hqAgentId, opts.projectId) as unknown as RawSessionRow | undefined)
+      : (this.db
+          .prepare(
+            `SELECT s.*, p.name AS project_name,
+               (SELECT COUNT(*) FROM turns t WHERE t.session_id = s.id) AS turn_count,
+               0 AS running_task_count,
+               0 AS active_schedule_count
+             FROM sessions s
+             LEFT JOIN projects p ON p.id = s.project_id
+             WHERE s.archived = 0 AND s.hq_role = ? AND s.hq_agent_id = ? AND s.project_id IS NULL
+             ORDER BY s.last_message_at DESC
+             LIMIT 1`,
+          )
+          .get(opts.hqRole, opts.hqAgentId) as unknown as RawSessionRow | undefined);
+    return row ? mapSessionRow(row) : null;
+  }
+
+  private mapHqLockRow(row: Record<string, unknown>): HqProjectLock {
+    return {
+      projectId: String(row.project_id),
+      ownerTaskId: String(row.owner_task_id),
+      ownerSessionId: String(row.owner_session_id),
+      ownerRole: String(row.owner_role) as HqProjectLock["ownerRole"],
+      reason: String(row.reason),
+      acquiredAt: Number(row.acquired_at),
+      heartbeatAt: Number(row.heartbeat_at),
+      expiresAt: Number(row.expires_at),
+    };
+  }
+
+  listHqProjectLocks(now = Date.now()): HqProjectLock[] {
+    this.db.prepare(`DELETE FROM hq_project_locks WHERE expires_at <= ?`).run(now);
+    const rows = this.db
+      .prepare(`SELECT * FROM hq_project_locks ORDER BY acquired_at ASC`)
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapHqLockRow(r));
+  }
+
+  getHqProjectLock(projectId: string, now = Date.now()): HqProjectLock | null {
+    const row = this.db
+      .prepare(`SELECT * FROM hq_project_locks WHERE project_id = ?`)
+      .get(projectId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    const lock = this.mapHqLockRow(row);
+    if (lock.expiresAt <= now) {
+      this.db
+        .prepare(`DELETE FROM hq_project_locks WHERE project_id = ? AND expires_at <= ?`)
+        .run(projectId, now);
+      return null;
+    }
+    return lock;
+  }
+
+  acquireHqProjectLock(
+    lock: HqProjectLock,
+    now = Date.now(),
+  ): { ok: true; lock: HqProjectLock } | { ok: false; holder: HqProjectLock } {
+    return withTransaction(this.db, () => {
+      const existingRow = this.db
+        .prepare(`SELECT * FROM hq_project_locks WHERE project_id = ?`)
+        .get(lock.projectId) as Record<string, unknown> | undefined;
+      if (existingRow) {
+        const existing = this.mapHqLockRow(existingRow);
+        if (existing.expiresAt > now && existing.ownerTaskId !== lock.ownerTaskId) {
+          return { ok: false, holder: existing };
+        }
+      }
+      this.db
+        .prepare(
+          `INSERT INTO hq_project_locks (
+             project_id, owner_task_id, owner_session_id, owner_role,
+             reason, acquired_at, heartbeat_at, expires_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(project_id) DO UPDATE SET
+             owner_task_id = excluded.owner_task_id,
+             owner_session_id = excluded.owner_session_id,
+             owner_role = excluded.owner_role,
+             reason = excluded.reason,
+             acquired_at = excluded.acquired_at,
+             heartbeat_at = excluded.heartbeat_at,
+             expires_at = excluded.expires_at`,
+        )
+        .run(
+          lock.projectId,
+          lock.ownerTaskId,
+          lock.ownerSessionId,
+          lock.ownerRole,
+          lock.reason,
+          lock.acquiredAt,
+          lock.heartbeatAt,
+          lock.expiresAt,
+        );
+      return { ok: true, lock };
+    });
+  }
+
+  heartbeatHqProjectLock(
+    projectId: string,
+    ownerTaskId: string,
+    ttlMs: number,
+    now = Date.now(),
+  ): boolean {
+    const info = this.db
+      .prepare(
+        `UPDATE hq_project_locks
+         SET heartbeat_at = ?, expires_at = ?
+         WHERE project_id = ? AND owner_task_id = ?`,
+      )
+      .run(now, now + ttlMs, projectId, ownerTaskId);
+    return Number(info.changes ?? 0) > 0;
+  }
+
+  releaseHqProjectLock(projectId: string, ownerTaskId?: string): boolean {
+    const info = ownerTaskId
+      ? this.db
+          .prepare(`DELETE FROM hq_project_locks WHERE project_id = ? AND owner_task_id = ?`)
+          .run(projectId, ownerTaskId)
+      : this.db.prepare(`DELETE FROM hq_project_locks WHERE project_id = ?`).run(projectId);
+    return Number(info.changes ?? 0) > 0;
+  }
+
+  releaseHqProjectLocksBySession(sessionId: string): number {
+    const info = this.db
+      .prepare(`DELETE FROM hq_project_locks WHERE owner_session_id = ?`)
+      .run(sessionId);
+    return Number(info.changes ?? 0);
+  }
+
+  createPendingRestart(input: Omit<HqPendingRestartRecord, "id" | "createdAt"> & { id?: string }): HqPendingRestartRecord {
+    const id = input.id ?? crypto.randomUUID();
+    const createdAt = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO hq_pending_restarts (
+           id, project_id, devops_session_id, caller_session_id,
+           sha, scope, verify_commands_json, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.projectId ?? null,
+        input.devopsSessionId,
+        input.callerSessionId ?? null,
+        input.sha,
+        input.scope,
+        JSON.stringify(input.verifyCommands ?? []),
+        createdAt,
+      );
+    return {
+      id,
+      projectId: input.projectId ?? null,
+      devopsSessionId: input.devopsSessionId,
+      callerSessionId: input.callerSessionId ?? null,
+      sha: input.sha,
+      scope: input.scope,
+      verifyCommands: input.verifyCommands ?? [],
+      createdAt,
+    };
+  }
+
+  listPendingRestarts(): HqPendingRestartRecord[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM hq_pending_restarts ORDER BY created_at ASC`)
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      id: String(row.id),
+      projectId: row.project_id ? String(row.project_id) : null,
+      devopsSessionId: String(row.devops_session_id),
+      callerSessionId: row.caller_session_id ? String(row.caller_session_id) : null,
+      sha: String(row.sha),
+      scope: String(row.scope),
+      verifyCommands: safeJsonParse<string[]>(
+        typeof row.verify_commands_json === "string" ? row.verify_commands_json : null,
+        [],
+      ),
+      createdAt: Number(row.created_at),
+    }));
+  }
+
+  deletePendingRestart(id: string): boolean {
+    const info = this.db.prepare(`DELETE FROM hq_pending_restarts WHERE id = ?`).run(id);
+    return Number(info.changes ?? 0) > 0;
+  }
+
+  // ---- Mảnh 2: Turn widget upsert, Peek turn, HQ Tasks & Approvals ----
+
+  upsertTurnWidget(sessionId: string, turnId: string, widget: TurnWidget): StoredTurn | null {
+    return withTransaction(this.db, () => {
+      const row = this.db
+        .prepare(`SELECT * FROM turns WHERE session_id = ? AND id = ?`)
+        .get(sessionId, turnId) as unknown as RawTurnRow | undefined;
+      if (!row) return null;
+      const existingBlocks = safeJsonParse<StoredTurnBlock[]>(row.blocks_json, []);
+      const nextBlocks = upsertTurnWidgetBlock(existingBlocks, widget, Date.now());
+      this.db
+        .prepare(`UPDATE turns SET blocks_json = ? WHERE session_id = ? AND id = ?`)
+        .run(JSON.stringify(nextBlocks), sessionId, turnId);
+      const updated = this.db
+        .prepare(`SELECT * FROM turns WHERE session_id = ? AND id = ?`)
+        .get(sessionId, turnId) as unknown as RawTurnRow;
+      return mapTurnRow(updated);
+    });
+  }
+
+  getTurnForPeek(sessionId: string, turnId: string): HqPeekTurnResponse | null {
+    const session = this.getSession(sessionId);
+    if (!session) return null;
+    const turn = this.getTurnById(sessionId, turnId);
+    if (!turn) return null;
+    return {
+      sessionId: session.id,
+      turnId: turn.id,
+      projectId: session.projectId,
+      ...(session.projectName ? { projectName: session.projectName } : {}),
+      nodeId: session.nodeId ?? null,
+      sessionTitle: session.title,
+      hqRole: session.hqRole ?? null,
+      adapterId: turn.adapterId,
+      model: turn.model,
+      ...(turn.thinkingLevel ? { thinkingLevel: turn.thinkingLevel } : {}),
+      turn,
+    };
+  }
+
+  private mapHqTaskRow(row: Record<string, unknown>): HqTaskRecord {
+    return {
+      id: String(row.id),
+      chiefSessionId: String(row.chief_session_id),
+      chiefTurnId: String(row.chief_turn_id),
+      widgetId: String(row.widget_id),
+      parentTaskId: row.parent_task_id ? String(row.parent_task_id) : null,
+      projectId: row.project_id ? String(row.project_id) : null,
+      ...(row.project_name ? { projectName: String(row.project_name) } : {}),
+      assignedRole: String(row.assigned_role) as HqTaskAssignedRole,
+      leadSessionId: row.lead_session_id ? String(row.lead_session_id) : null,
+      workerSessionId: row.worker_session_id ? String(row.worker_session_id) : null,
+      workerTurnId: row.worker_turn_id ? String(row.worker_turn_id) : null,
+      rolePath: String(row.role_path ?? "Chief"),
+      status: String(row.status) as HqTaskStatus,
+      headline: String(row.headline ?? ""),
+      metricsLine: row.metrics_line != null ? String(row.metrics_line) : null,
+      filesChanged: safeJsonParse<string[]>(
+        typeof row.files_changed_json === "string" ? row.files_changed_json : null,
+        [],
+      ),
+      needsDeploy: Boolean(row.needs_deploy),
+      deployScope: row.deploy_scope ? (String(row.deploy_scope) as HqDeployScope) : null,
+      commitSha: row.commit_sha ? String(row.commit_sha) : null,
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  createHqTask(input: {
+    id?: string;
+    chiefSessionId: string;
+    chiefTurnId: string;
+    widgetId?: string;
+    parentTaskId?: string | null;
+    projectId?: string | null;
+    assignedRole: HqTaskAssignedRole;
+    leadSessionId?: string | null;
+    workerSessionId?: string | null;
+    workerTurnId?: string | null;
+    rolePath?: string;
+    status?: HqTaskStatus;
+    headline?: string;
+    metricsLine?: string | null;
+    filesChanged?: string[];
+    needsDeploy?: boolean;
+    deployScope?: HqDeployScope | null;
+    commitSha?: string | null;
+  }): HqTaskRecord {
+    const id = input.id ?? crypto.randomUUID();
+    const widgetId = input.widgetId ?? `hq-task:${id}`;
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO hq_tasks (
+           id, chief_session_id, chief_turn_id, widget_id, parent_task_id, project_id,
+           assigned_role, lead_session_id, worker_session_id, worker_turn_id, role_path,
+           status, headline, metrics_line, files_changed_json, needs_deploy, deploy_scope,
+           commit_sha, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.chiefSessionId,
+        input.chiefTurnId,
+        widgetId,
+        input.parentTaskId ?? null,
+        input.projectId ?? null,
+        input.assignedRole,
+        input.leadSessionId ?? null,
+        input.workerSessionId ?? null,
+        input.workerTurnId ?? null,
+        input.rolePath ?? "Chief",
+        input.status ?? "queued",
+        input.headline ?? "",
+        input.metricsLine ?? null,
+        JSON.stringify(input.filesChanged ?? []),
+        input.needsDeploy ? 1 : 0,
+        input.deployScope ?? null,
+        input.commitSha ?? null,
+        now,
+        now,
+      );
+    return this.getHqTask(id)!;
+  }
+
+  getHqTask(id: string): HqTaskRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT t.*, p.name AS project_name
+         FROM hq_tasks t
+         LEFT JOIN projects p ON p.id = t.project_id
+         WHERE t.id = ?`,
+      )
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapHqTaskRow(row) : null;
+  }
+
+  updateHqTask(
+    id: string,
+    patch: Partial<{
+      assignedRole: HqTaskAssignedRole;
+      leadSessionId: string | null;
+      workerSessionId: string | null;
+      workerTurnId: string | null;
+      rolePath: string;
+      status: HqTaskStatus;
+      headline: string;
+      metricsLine: string | null;
+      filesChanged: string[];
+      needsDeploy: boolean;
+      deployScope: HqDeployScope | null;
+      commitSha: string | null;
+    }>,
+  ): HqTaskRecord | null {
+    const sets: string[] = ["updated_at = ?"];
+    const params: Array<string | number | null> = [Date.now()];
+    if (patch.assignedRole !== undefined) {
+      sets.push("assigned_role = ?");
+      params.push(patch.assignedRole);
+    }
+    if (patch.leadSessionId !== undefined) {
+      sets.push("lead_session_id = ?");
+      params.push(patch.leadSessionId);
+    }
+    if (patch.workerSessionId !== undefined) {
+      sets.push("worker_session_id = ?");
+      params.push(patch.workerSessionId);
+    }
+    if (patch.workerTurnId !== undefined) {
+      sets.push("worker_turn_id = ?");
+      params.push(patch.workerTurnId);
+    }
+    if (patch.rolePath !== undefined) {
+      sets.push("role_path = ?");
+      params.push(patch.rolePath);
+    }
+    if (patch.status !== undefined) {
+      sets.push("status = ?");
+      params.push(patch.status);
+    }
+    if (patch.headline !== undefined) {
+      sets.push("headline = ?");
+      params.push(patch.headline);
+    }
+    if (patch.metricsLine !== undefined) {
+      sets.push("metrics_line = ?");
+      params.push(patch.metricsLine);
+    }
+    if (patch.filesChanged !== undefined) {
+      sets.push("files_changed_json = ?");
+      params.push(JSON.stringify(patch.filesChanged));
+    }
+    if (patch.needsDeploy !== undefined) {
+      sets.push("needs_deploy = ?");
+      params.push(patch.needsDeploy ? 1 : 0);
+    }
+    if (patch.deployScope !== undefined) {
+      sets.push("deploy_scope = ?");
+      params.push(patch.deployScope);
+    }
+    if (patch.commitSha !== undefined) {
+      sets.push("commit_sha = ?");
+      params.push(patch.commitSha);
+    }
+    params.push(id);
+    const info = this.db.prepare(`UPDATE hq_tasks SET ${sets.join(", ")} WHERE id = ?`).run(...params);
+    if (Number(info.changes ?? 0) === 0) return null;
+    return this.getHqTask(id);
+  }
+
+  listHqTasks(
+    filters: {
+      chiefSessionId?: string;
+      projectId?: string;
+      statuses?: HqTaskStatus[];
+      limit?: number;
+    } = {},
+  ): HqTaskRecord[] {
+    const where: string[] = [];
+    const params: Array<string | number> = [];
+    if (filters.chiefSessionId) {
+      where.push("t.chief_session_id = ?");
+      params.push(filters.chiefSessionId);
+    }
+    if (filters.projectId) {
+      where.push("t.project_id = ?");
+      params.push(filters.projectId);
+    }
+    if (filters.statuses && filters.statuses.length > 0) {
+      where.push(`t.status IN (${filters.statuses.map(() => "?").join(", ")})`);
+      params.push(...filters.statuses);
+    }
+    const limit = Math.min(Math.max(filters.limit ?? 100, 1), 200);
+    params.push(limit);
+    const whereClause = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+    const rows = this.db
+      .prepare(
+        `SELECT t.*, p.name AS project_name
+         FROM hq_tasks t
+         LEFT JOIN projects p ON p.id = t.project_id
+         ${whereClause}
+         ORDER BY t.updated_at DESC
+         LIMIT ?`,
+      )
+      .all(...params) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapHqTaskRow(r));
+  }
+
+  private mapHqApprovalRow(row: Record<string, unknown>): HqApprovalItem {
+    return {
+      id: String(row.id),
+      taskId: String(row.task_id),
+      chiefSessionId: String(row.chief_session_id),
+      chiefTurnId: String(row.chief_turn_id),
+      widgetId: String(row.widget_id),
+      projectId: row.project_id ? String(row.project_id) : null,
+      ...(row.project_name ? { projectName: String(row.project_name) } : {}),
+      kind: String(row.kind) as HqApprovalKind,
+      summary: String(row.summary),
+      payload: safeJsonParse<HqApprovalPayload>(
+        typeof row.payload_json === "string" ? row.payload_json : null,
+        { files: [], scope: "custom", requiresRestart: false },
+      ),
+      status: String(row.status) as HqApprovalStatus,
+      decisionNote: row.decision_note != null ? String(row.decision_note) : null,
+      createdAt: Number(row.created_at),
+      resolvedAt: row.resolved_at != null ? Number(row.resolved_at) : null,
+    };
+  }
+
+  createHqApproval(input: {
+    id?: string;
+    taskId: string;
+    chiefSessionId: string;
+    chiefTurnId: string;
+    widgetId: string;
+    projectId?: string | null;
+    kind: HqApprovalKind;
+    summary: string;
+    payload: HqApprovalPayload;
+    status?: HqApprovalStatus;
+    decisionNote?: string | null;
+    resolvedAt?: number | null;
+  }): HqApprovalItem {
+    const id = input.id ?? crypto.randomUUID();
+    const createdAt = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO hq_approvals (
+           id, task_id, chief_session_id, chief_turn_id, widget_id, project_id,
+           kind, summary, payload_json, status, decision_note, created_at, resolved_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.taskId,
+        input.chiefSessionId,
+        input.chiefTurnId,
+        input.widgetId,
+        input.projectId ?? null,
+        input.kind,
+        input.summary,
+        JSON.stringify(input.payload),
+        input.status ?? "pending",
+        input.decisionNote ?? null,
+        createdAt,
+        input.resolvedAt ?? null,
+      );
+    return this.getHqApproval(id)!;
+  }
+
+  getHqApproval(id: string): HqApprovalItem | null {
+    const row = this.db
+      .prepare(
+        `SELECT a.*, p.name AS project_name
+         FROM hq_approvals a
+         LEFT JOIN projects p ON p.id = a.project_id
+         WHERE a.id = ?`,
+      )
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapHqApprovalRow(row) : null;
+  }
+
+  listHqApprovals(
+    filters: {
+      status?: HqApprovalStatus;
+      chiefSessionId?: string;
+      taskId?: string;
+      limit?: number;
+    } = {},
+  ): HqApprovalItem[] {
+    const where: string[] = [];
+    const params: Array<string | number> = [];
+    if (filters.status) {
+      where.push("a.status = ?");
+      params.push(filters.status);
+    }
+    if (filters.chiefSessionId) {
+      where.push("a.chief_session_id = ?");
+      params.push(filters.chiefSessionId);
+    }
+    if (filters.taskId) {
+      where.push("a.task_id = ?");
+      params.push(filters.taskId);
+    }
+    const limit = Math.min(Math.max(filters.limit ?? 100, 1), 200);
+    params.push(limit);
+    const whereClause = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+    const rows = this.db
+      .prepare(
+        `SELECT a.*, p.name AS project_name
+         FROM hq_approvals a
+         LEFT JOIN projects p ON p.id = a.project_id
+         ${whereClause}
+         ORDER BY a.created_at DESC
+         LIMIT ?`,
+      )
+      .all(...params) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapHqApprovalRow(r));
+  }
+
+  resolveHqApproval(
+    id: string,
+    decision: { status: "approved" | "rejected" | "expired"; decisionNote?: string | null },
+  ): { ok: true; approval: HqApprovalItem } | { ok: false; current: HqApprovalItem | null } {
+    return withTransaction(this.db, () => {
+      const current = this.getHqApproval(id);
+      if (!current) return { ok: false, current: null };
+      if (current.status !== "pending") return { ok: false, current };
+      const now = Date.now();
+      this.db
+        .prepare(
+          `UPDATE hq_approvals
+           SET status = ?, decision_note = ?, resolved_at = ?
+           WHERE id = ? AND status = 'pending'`,
+        )
+        .run(decision.status, decision.decisionNote ?? null, now, id);
+      return { ok: true, approval: this.getHqApproval(id)! };
     });
   }
 }

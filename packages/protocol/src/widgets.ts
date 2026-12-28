@@ -21,6 +21,24 @@ export const TurnCardWidgetSchema = z.object({
   subtitle: z.string().optional(),
   url: z.string().optional(),
   status: z.string().optional(),
+  statusTone: z.enum(["info", "success", "warning", "error", "neutral"]).optional(),
+  hqTaskId: z.string().optional(),
+  hqApprovalId: z.string().optional(),
+  projectId: z.string().optional(),
+  projectName: z.string().optional(),
+  rolePath: z.string().optional(),
+  targetSessionId: z.string().optional(),
+  targetTurnId: z.string().optional(),
+  needsDeploy: z.boolean().optional(),
+  deployMeta: z
+    .object({
+      scope: z.string(),
+      requiresRestart: z.boolean(),
+      activeTurnsCount: z.number().int().nonnegative().optional(),
+      commitMessage: z.string().optional(),
+      files: z.array(z.string()).optional(),
+    })
+    .optional(),
 });
 
 export const TurnWidgetSchema = z.discriminatedUnion("kind", [

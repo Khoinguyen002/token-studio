@@ -354,7 +354,7 @@ export const api = {
     requestJson<{
       approval: {
         id: string;
-        kind: "edit" | "write" | "mkdir" | "delete" | "subagent";
+        kind: "edit" | "write" | "mkdir" | "delete" | "subagent" | "devops";
         path: string;
         before?: string;
         text: string;
@@ -367,6 +367,118 @@ export const api = {
       "/api/muse/" + encodeURIComponent(session) + "/approvals/" + encodeURIComponent(id),
       { method: "POST", body: JSON.stringify({ approved }) },
     ),
+  hqProfiles: () =>
+    requestJson<{
+      profiles: import("@studio/protocol").HqAgentProfile[];
+      effectiveChief: import("@studio/protocol").HqAgentProfile | null;
+      effectiveLeadDefault: import("@studio/protocol").HqAgentProfile | null;
+      effectiveDevops: import("@studio/protocol").HqAgentProfile | null;
+    }>("/api/hq/profiles"),
+  hqUpsertProfile: (id: string, body: import("@studio/protocol").UpsertHqAgentProfile) =>
+    requestJson<{ profile: import("@studio/protocol").HqAgentProfile }>(
+      "/api/hq/profiles/" + encodeURIComponent(id),
+      { method: "PUT", body: JSON.stringify(body) },
+    ),
+  hqDeleteProfile: (id: string) =>
+    requestJson<{ ok: boolean }>("/api/hq/profiles/" + encodeURIComponent(id), {
+      method: "DELETE",
+    }),
+  hqRunbooks: () =>
+    requestJson<{
+      runbooks: Array<{
+        projectId: string;
+        projectName: string;
+        nodeId: string | null;
+        path: string;
+        runbook: import("@studio/protocol").ProjectRunbook;
+      }>;
+    }>("/api/hq/runbooks"),
+  hqUpsertRunbook: (projectId: string, body: import("@studio/protocol").UpsertProjectRunbook) =>
+    requestJson<{ runbook: import("@studio/protocol").ProjectRunbook }>(
+      "/api/hq/runbooks/" + encodeURIComponent(projectId),
+      { method: "PUT", body: JSON.stringify(body) },
+    ),
+  hqLocks: () =>
+    requestJson<{ locks: import("@studio/protocol").HqProjectLock[] }>("/api/hq/locks"),
+  hqReleaseLock: (projectId: string) =>
+    requestJson<{ ok: boolean; released: boolean }>(
+      "/api/hq/locks/" + encodeURIComponent(projectId),
+      { method: "DELETE" },
+    ),
+  hqPeekTurn: (sessionId: string, turnId: string) =>
+    requestJson<import("@studio/protocol").HqPeekTurnResponse>(
+      `/api/hq/peek/${encodeURIComponent(sessionId)}/${encodeURIComponent(turnId)}`,
+    ),
+  hqTasks: (opts?: { chiefSessionId?: string; projectId?: string; status?: string; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (opts?.chiefSessionId) qs.set("chiefSessionId", opts.chiefSessionId);
+    if (opts?.projectId) qs.set("projectId", opts.projectId);
+    if (opts?.status) qs.set("status", opts.status);
+    if (opts?.limit) qs.set("limit", String(opts.limit));
+    const q = qs.toString();
+    return requestJson<{ tasks: import("@studio/protocol").HqTaskRecord[] }>(
+      q ? `/api/hq/tasks?${q}` : "/api/hq/tasks",
+    );
+  },
+  hqTaskDeploy: (
+    taskId: string,
+    body?: { files?: string[]; commitMessage?: string; notes?: string },
+  ) =>
+    requestJson<{
+      ok: true;
+      autoApproved: boolean;
+      approval: import("@studio/protocol").HqApprovalItem;
+      task: import("@studio/protocol").HqTaskRecord;
+    }>(`/api/hq/tasks/${encodeURIComponent(taskId)}/deploy`, {
+      method: "POST",
+      body: JSON.stringify(body ?? {}),
+    }),
+  hqTaskCancel: (taskId: string) =>
+    requestJson<{ ok: true; task: import("@studio/protocol").HqTaskRecord }>(
+      `/api/hq/tasks/${encodeURIComponent(taskId)}/cancel`,
+      { method: "POST" },
+    ),
+  hqApprovals: (opts?: { status?: string; chiefSessionId?: string; taskId?: string }) => {
+    const qs = new URLSearchParams();
+    if (opts?.status) qs.set("status", opts.status);
+    if (opts?.chiefSessionId) qs.set("chiefSessionId", opts.chiefSessionId);
+    if (opts?.taskId) qs.set("taskId", opts.taskId);
+    const q = qs.toString();
+    return requestJson<{ approvals: import("@studio/protocol").HqApprovalItem[] }>(
+      q ? `/api/hq/approvals?${q}` : "/api/hq/approvals",
+    );
+  },
+  hqDecideApproval: (
+    approvalId: string,
+    decision: "approve" | "reject",
+    note?: string,
+  ) =>
+    requestJson<{
+      ok: true;
+      approval: import("@studio/protocol").HqApprovalItem;
+      task: import("@studio/protocol").HqTaskRecord | null;
+    }>(`/api/hq/approvals/${encodeURIComponent(approvalId)}/decide`, {
+      method: "POST",
+      body: JSON.stringify({ decision, ...(note ? { note } : {}) }),
+    }),
+  hqBootstrap: (limit?: number) =>
+    requestJson<import("@studio/protocol").HqBootstrapResponse>(
+      limit ? `/api/hq/bootstrap?limit=${encodeURIComponent(String(limit))}` : "/api/hq/bootstrap",
+    ),
+  hqSendMessage: (body: {
+    prompt: string;
+    projectId?: string;
+    replyRef?: import("@studio/protocol").HqReplyRef | null;
+    clientTurnId?: string;
+  }) =>
+    requestJson<import("@studio/protocol").HqSendMessageResponse>("/api/hq/message", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  hqArchiveOld: () =>
+    requestJson<import("@studio/protocol").HqArchiveResponse>("/api/hq/archive-old", {
+      method: "POST",
+    }),
   museStatus: (accountId?: string) =>
     requestJson<MuseStatus>(
       accountId

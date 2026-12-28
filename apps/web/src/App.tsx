@@ -90,6 +90,9 @@ const SettingsModal = lazyWithRetry(() =>
 const TasksDrawer = lazyWithRetry(() =>
   import("./components/TasksDrawer").then((m) => ({ default: m.TasksDrawer })),
 );
+const ChiefHqPage = lazyWithRetry(() =>
+  import("./components/hq/ChiefHqPage").then((m) => ({ default: m.ChiefHqPage })),
+);
 
 function useOpenedOnce(open: boolean): boolean {
   const [mounted, setMounted] = useState(open);
@@ -470,9 +473,29 @@ export function App() {
   return (
     <Routes>
       <Route path="/" element={<HubIndexRoute />} />
+      <Route path="/hq" element={<ChiefHqRoute />} />
       <Route path="/node/:nodeId" element={<NodeWorkspaceRoute />} />
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>
+  );
+}
+
+function ChiefHqRoute() {
+  useVisualViewport();
+  const { toasts, showToast, dismissToast } = useToastQueue();
+  return (
+    <>
+      <Suspense
+        fallback={
+          <div className="app-viewport-fixed flex items-center justify-center bg-agy-canvas text-zinc-400 text-sm">
+            Đang tải Chief HQ…
+          </div>
+        }
+      >
+        <ChiefHqPage onToast={showToast} />
+      </Suspense>
+      <ToastViewport toasts={toasts} onDismiss={dismissToast} />
+    </>
   );
 }
 
@@ -803,10 +826,11 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
   const activeDrawerTab: DrawerTab = activeDrawerState?.tab ?? "editor";
 
   const navigate = useNavigate();
+  const [focusTurnId, setFocusTurnId] = useState<string | null>(null);
   const selectSessionRef = useRef(studio.selectSession);
   selectSessionRef.current = studio.selectSession;
   useEffect(() => {
-    // Deep link from push notifications: `/node/<id>?session=<sessionId>`.
+    // Deep link from push notifications / Chief HQ: `/node/<id>?session=<sessionId>&turn=<turnId>`.
     const openUrl = (raw: string) => {
       let u: URL;
       try {
@@ -817,15 +841,20 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
       if (u.origin !== window.location.origin) return;
       if (u.pathname === "/" && !u.search && window.location.pathname.startsWith("/node/")) return;
       const sid = u.searchParams.get("session");
+      const tid = u.searchParams.get("turn");
       if (u.pathname === `/node/${encodeURIComponent(workspaceNodeId)}` && sid) {
         selectSessionRef.current(sid);
+        if (tid) setFocusTurnId(tid);
       }
     };
     const params = new URLSearchParams(window.location.search);
     const initial = params.get("session");
+    const initialTurn = params.get("turn");
     if (initial) {
       selectSessionRef.current(initial);
+      if (initialTurn) setFocusTurnId(initialTurn);
       params.delete("session");
+      params.delete("turn");
       const qs = params.toString();
       window.history.replaceState({}, "", `${window.location.pathname}${qs ? `?${qs}` : ""}`);
     }
@@ -2166,6 +2195,11 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
         }}
         onOpenAddProject={() => setAddProjectOpen(true)}
         onOpenNodes={() => setNodesOpen(true)}
+        hqPendingApprovalsCount={studio.hqPendingApprovalsCount}
+        onOpenChiefHq={() => {
+          setMobileSidebarOpen(false);
+          navigate("/hq");
+        }}
         onRemoveProject={async (projectId) => {
           try {
             await studio.removeProject(projectId, false);
@@ -2469,6 +2503,8 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
           setLogsTarget({ tab: "trace", turnId });
           setLogsOpen(true);
         }}
+        focusTurnId={focusTurnId}
+        onFocusTurnHandled={() => setFocusTurnId(null)}
         runningTaskCount={
           activeSession && activeSession.id !== DRAFT_SESSION_ID
             ? (studio.tasksBySession[activeSession.id]?.filter((t) => t.status === "running").length ??

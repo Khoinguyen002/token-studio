@@ -1,4 +1,5 @@
 import type { TurnWidget } from "./widgets.js";
+import type { HqReplyRef, HqRole } from "./hq.js";
 import { z } from "zod";
 import type { PermissionDecision, PermissionOption } from "./agy.js";
 import {
@@ -215,6 +216,7 @@ export interface StoredTurn {
   finishedAt?: number;
   durationMs?: number;
   liveEventSeq?: number;
+  hqReplyRef?: HqReplyRef | null;
 }
 
 export interface SessionSummary {
@@ -260,6 +262,8 @@ export interface SessionSummary {
   subagentClosed?: boolean;
   subagentCount?: number;
   runningSubagentCount?: number;
+  hqRole?: HqRole | null;
+  hqAgentId?: string | null;
 }
 
 export interface SendNowPendingState {

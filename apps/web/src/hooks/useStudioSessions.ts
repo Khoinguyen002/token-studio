@@ -311,6 +311,8 @@ export function useStudioSessions(
   });
   const [wsConnected, setWsConnected] = useState(false);
   const [wsReconnectNonce, setWsReconnectNonce] = useState(0);
+  const hqPendingApprovalIdsRef = useRef<Set<string>>(new Set());
+  const [hqPendingApprovalsCount, setHqPendingApprovalsCount] = useState(0);
 
   // Per-session prompt drafts, attached editor context, and pending file uploads
   const [drafts, setDrafts] = useState<Record<string, string>>({});
@@ -1176,6 +1178,23 @@ export function useStudioSessions(
           if (activeSessionIdRef.current === event.sessionId) {
             void loadSessionDetail(event.sessionId);
           }
+          return;
+        }
+
+        if (
+          event.type === "hq_task_updated" ||
+          event.type === "hq_lock_updated"
+        ) {
+          return;
+        }
+        if (event.type === "hq_approval_updated") {
+          const ids = hqPendingApprovalIdsRef.current;
+          if (event.approval.status === "pending") {
+            ids.add(event.approval.id);
+          } else {
+            ids.delete(event.approval.id);
+          }
+          setHqPendingApprovalsCount(ids.size);
           return;
         }
 
@@ -2850,6 +2869,24 @@ export function useStudioSessions(
   }, []);
   refreshSubagentsRef.current = refreshSubagents;
 
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .hqApprovals({ status: "pending" })
+      .then((res) => {
+        if (cancelled) return;
+        const ids = new Set(res.approvals.map((a) => a.id));
+        hqPendingApprovalIdsRef.current = ids;
+        setHqPendingApprovalsCount(ids.size);
+      })
+      .catch(() => {
+        // ignore if HQ approvals unavailable
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   return {
     projects,
     sessions,
@@ -2864,6 +2901,7 @@ export function useStudioSessions(
     concurrency,
     wsConnected,
     wsReconnectNonce,
+    hqPendingApprovalsCount,
     drafts,
     attachedBySession,
     pendingFilesBySession,

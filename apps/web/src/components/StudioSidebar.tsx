@@ -8,6 +8,7 @@ import {
   Check,
   ChevronDown,
   Clock,
+  Compass,
   Copy,
   FolderPlus,
   Laptop,
@@ -73,6 +74,8 @@ interface StudioSidebarProps {
   onOpenSettings: () => void;
   onOpenNodes: () => void;
   onOpenLogs: () => void;
+  hqPendingApprovalsCount?: number;
+  onOpenChiefHq?: () => void;
   workspaceNodeId: string;
   nodes: RemoteNodeSummary[];
   onSelectWorkspace: (nodeId: string) => void;
@@ -234,6 +237,8 @@ export function StudioSidebar({
   onOpenSettings,
   onOpenNodes,
   onOpenLogs,
+  hqPendingApprovalsCount = 0,
+  onOpenChiefHq,
   workspaceNodeId,
   nodes,
   onSelectWorkspace,
@@ -435,9 +440,17 @@ export function StudioSidebar({
     positionMenu();
   }, [positionMenu, menuSession?.id, menuProject?.id, Boolean(menuSession && runningMap[menuSession.id])]);
 
+  const visibleSessions = useMemo(
+    () =>
+      sessions.filter(
+        (s) => s.hqRole !== "chief" && s.hqRole !== "lead" && s.hqRole !== "devops",
+      ),
+    [sessions],
+  );
+
   const runningSessions = useMemo(
-    () => sessions.filter((s) => Boolean(runningMap[s.id])),
-    [sessions, runningMap],
+    () => visibleSessions.filter((s) => Boolean(runningMap[s.id])),
+    [visibleSessions, runningMap],
   );
 
   // Live ordering: pinned first, then running turns, then most recent activity.
@@ -459,30 +472,30 @@ export function StudioSidebar({
 
   const runningNodeIds = useMemo(() => {
     const set = new Set<string>();
-    for (const s of sessions) {
+    for (const s of visibleSessions) {
       if (s.nodeId && runningMap[s.id]) set.add(s.nodeId);
     }
     return set;
-  }, [sessions, runningMap]);
+  }, [visibleSessions, runningMap]);
 
   const pinnedSessions = useMemo(
-    () => sortLive(sessions.filter((s) => s.pinned)),
-    [sessions, sortLive],
+    () => sortLive(visibleSessions.filter((s) => s.pinned)),
+    [visibleSessions, sortLive],
   );
 
   const recentSessions = useMemo(
-    () => sortLive(sessions.filter((s) => !s.pinned)).slice(0, 5),
-    [sessions, sortLive],
+    () => sortLive(visibleSessions.filter((s) => !s.pinned)).slice(0, 5),
+    [visibleSessions, sortLive],
   );
 
   const conversationSessions = useMemo(
-    () => sortLive(sessions.filter((s) => s.kind === "conversation")),
-    [sessions, sortLive],
+    () => sortLive(visibleSessions.filter((s) => s.kind === "conversation")),
+    [visibleSessions, sortLive],
   );
 
   const sessionsByProject = useMemo(() => {
     const map = new Map<string, SessionSummary[]>();
-    for (const s of sessions) {
+    for (const s of visibleSessions) {
       if (s.kind === "project" && s.projectId) {
         const list = map.get(s.projectId) ?? [];
         list.push(s);
@@ -491,7 +504,7 @@ export function StudioSidebar({
     }
     for (const [pid, list] of map) map.set(pid, sortLive(list));
     return map;
-  }, [sessions, sortLive]);
+  }, [visibleSessions, sortLive]);
 
   // Projects follow their chats: a project with a running turn floats up, then
   // most recent activity among its sessions. Empty projects keep server order.
@@ -941,6 +954,27 @@ export function StudioSidebar({
               )}
             />
           </Button>
+          {onOpenChiefHq && (
+            <Button
+              variant="subtle"
+              size="md"
+              fullWidth
+              align="between"
+              onClick={onOpenChiefHq}
+              title="Chief HQ"
+              className="mt-1.5 gap-2"
+            >
+              <span className="flex items-center gap-2 min-w-0">
+                <Compass aria-hidden="true" className="w-4 h-4 text-agy-accent shrink-0" />
+                <span className="truncate font-medium text-[13px] text-zinc-100">Chief HQ</span>
+              </span>
+              {hqPendingApprovalsCount > 0 && (
+                <span className="rounded-full bg-amber-400 px-2 py-0.5 text-[10px] font-mono tabular-nums font-semibold text-zinc-950 shrink-0">
+                  {hqPendingApprovalsCount}
+                </span>
+              )}
+            </Button>
+          )}
         </div>
 
         {workspaceMenuOpen && (

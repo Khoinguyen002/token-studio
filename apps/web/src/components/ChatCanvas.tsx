@@ -252,6 +252,8 @@ interface ChatCanvasProps {
   onRevertTurn?: (sessionId: string, turnId: string) => Promise<boolean>;
   onOpenSessionLogs?: () => void;
   onInspectTurn: (turnId: string) => void;
+  focusTurnId?: string | null;
+  onFocusTurnHandled?: () => void;
   runningTaskCount?: number;
   activeScheduleCount?: number;
   wakeupPaused?: boolean;
@@ -447,6 +449,8 @@ export function ChatCanvas({
   onRevertTurn,
   onOpenSessionLogs,
   onInspectTurn,
+  focusTurnId = null,
+  onFocusTurnHandled,
   runningTaskCount = 0,
   activeScheduleCount = 0,
   wakeupPaused = false,
@@ -912,6 +916,22 @@ export function ChatCanvas({
 
   const headerRef = useRef<HTMLElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const [highlightedTurnId, setHighlightedTurnId] = useState<string | null>(null);
+  useEffect(() => {
+    if (!focusTurnId || !session) return;
+    const scroller = scrollRef.current;
+    if (!scroller) return;
+    const escaped = CSS.escape(focusTurnId);
+    const el = scroller.querySelector<HTMLElement>(`[data-turn-id="${escaped}"]`);
+    if (!el) return;
+    el.scrollIntoView({ behavior: "smooth", block: "center" });
+    setHighlightedTurnId(focusTurnId);
+    onFocusTurnHandled?.();
+    const timer = window.setTimeout(() => {
+      setHighlightedTurnId((curr) => (curr === focusTurnId ? null : curr));
+    }, 2400);
+    return () => window.clearTimeout(timer);
+  }, [focusTurnId, session?.id, session?.turns.length, onFocusTurnHandled]);
   const contentRef = useRef<HTMLDivElement | null>(null);
   const isNearBottomRef = useRef(true);
   const prevScrollTopRef = useRef(0);
@@ -2747,8 +2767,9 @@ export function ChatCanvas({
                     turnId={turn.id}
                     animate={Boolean(liveEnterTurnIds?.has(turn.id))}
                     className={cn(
-                      "scroll-mt-3",
+                      "scroll-mt-3 transition-[box-shadow] duration-300",
                       isLastTurn && hasLiveTurn && "[overflow-anchor:none]",
+                      highlightedTurnId === turn.id && "ring-1 ring-agy-accent/60 rounded-2xl p-1 -m-1",
                     )}
                   >
                     {switchedProviderFromPrev && (

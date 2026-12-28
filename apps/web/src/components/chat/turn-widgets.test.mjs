@@ -45,6 +45,52 @@ test("applyEventToTurn ignores stale events and replaces widgets in place", asyn
   }
 });
 
+test("applyEventToTurn handles post-turn HQ card progression without eventSeq", async () => {
+  const server = await createServer({
+    root: fileURLToPath(new URL("../../../", import.meta.url)),
+    configFile: false,
+    server: { middlewareMode: true, hmr: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  });
+  try {
+    const { applyEventToTurn } = await server.ssrLoadModule("/src/hooks/useStudioSessions.ts");
+    const taskCard = {
+      id: "hq-task:t1",
+      kind: "card",
+      cardKind: "hq_task",
+      title: "Fix header",
+      status: "Đang chạy",
+      statusTone: "info",
+      hqTaskId: "t1",
+    };
+    const approvalCard = {
+      ...taskCard,
+      cardKind: "hq_approval",
+      status: "Chờ duyệt",
+      statusTone: "warning",
+      hqApprovalId: "a1",
+      deployMeta: { scope: "web_only", requiresRestart: false, files: ["apps/web/src/App.tsx"] },
+    };
+    const deployCard = {
+      ...taskCard,
+      cardKind: "hq_deploy",
+      status: "Hoàn thành",
+      statusTone: "success",
+      subtitle: "SHA deadbee",
+    };
+
+    const s1 = applyEventToTurn({ liveEventSeq: 10 }, { type: "turn_widget", widget: taskCard });
+    const s2 = applyEventToTurn(s1, { type: "turn_widget", widget: approvalCard });
+    const s3 = applyEventToTurn(s2, { type: "turn_widget", widget: deployCard });
+
+    assert.equal(s3.blocks.length, 1);
+    assert.deepEqual(s3.blocks[0].widget, deployCard);
+    assert.equal(s3.liveEventSeq, 10);
+  } finally {
+    await server.close();
+  }
+});
+
 test("hide direct and proxy widget calls in legacy and block timelines", async () => {
   const server = await createServer({
     root: fileURLToPath(new URL("../../../", import.meta.url)),

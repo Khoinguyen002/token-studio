@@ -70,6 +70,12 @@ export interface SkillsMcpConfig {
   envVarName: string;
 }
 
+export interface HqMcpConfig {
+  url: string;
+  bearerToken: string;
+  envVarName: string;
+}
+
 export interface NodeMcpConfig {
   url: string;
   bearerToken: string;
@@ -148,6 +154,7 @@ export interface RunTurnInput {
   todoMcp?: TodoMcpConfig;
   widgetMcp?: WidgetMcpConfig;
   skillsMcp?: SkillsMcpConfig;
+  hqMcp?: HqMcpConfig;
   nodeMcp?: NodeMcpConfig;
   extMcp?: ExtMcpTurnConfig;
   mcpServers?: McpServerRuntimeConfig[];

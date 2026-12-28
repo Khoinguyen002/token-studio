@@ -417,7 +417,7 @@ export class CodexAdapter implements AgentEngine {
     });
     // Node sessions work on the remote machine via studio_node MCP; keep the
     // VPS-side Codex process read-only so native tools never write/bypass on VPS.
-    const { sandbox, bypass } = input.nodeMcp
+    const { sandbox, bypass } = input.nodeMcp || input.hqMcp
       ? { sandbox: "read-only" as const, bypass: false }
       : mapSandboxMode(input.permissionMode);
 
@@ -450,7 +450,8 @@ export class CodexAdapter implements AgentEngine {
           srv.name === "studio_subagent" ||
           srv.name === "studio_todo" ||
           srv.name === "studio_widgets" ||
-          srv.name === "studio_skills"
+          srv.name === "studio_skills" ||
+          srv.name === "studio_hq"
         ) {
           continue;
         }
@@ -522,6 +523,35 @@ export class CodexAdapter implements AgentEngine {
         `mcp_servers.studio_node={url="${escapedNodeMcpUrl}",bearer_token_env_var="${nodeEnvVar}",tools={node_list={approval_mode="approve"},node_tree={approval_mode="approve"},node_glob={approval_mode="approve"},node_grep={approval_mode="approve"},node_read={approval_mode="approve"},node_read_image={approval_mode="approve"},node_edit={approval_mode="approve"},node_edit_batch={approval_mode="approve"},node_write={approval_mode="approve"},node_mkdir={approval_mode="approve"},node_delete={approval_mode="approve"},node_exec={approval_mode="approve"}}}`,
       );
     }
+    if (input.hqMcp) {
+      const escapedHqUrl = input.hqMcp.url.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+      const hqEnvVar = input.hqMcp.envVarName.replace(/[^A-Za-z0-9_]/g, "");
+      if (!input.nodeMcp) {
+        args.push("-c", "features.shell_tool=false", "-c", "features.view_image=false");
+      }
+      const hqToolsExpr = [
+        "hq_list_projects",
+        "hq_list_active_tasks",
+        "hq_dispatch_project",
+        "hq_request_deploy",
+        "hq_dispatch_devops_readonly",
+        "hq_cancel_task",
+        "hq_get_project_board",
+        "hq_assign_worker",
+        "hq_report_to_chief",
+        "hq_get_runbook",
+        "hq_update_runbook",
+        "hq_check_deploy_safety",
+        "hq_mark_pending_restart",
+        "hq_report_deploy",
+      ]
+        .map((t) => `${t}={approval_mode="approve"}`)
+        .join(",");
+      args.push(
+        "-c",
+        `mcp_servers.studio_hq={url="${escapedHqUrl}",bearer_token_env_var="${hqEnvVar}",tools={${hqToolsExpr}}}`,
+      );
+    }
     if (input.systemPrompt && input.systemPrompt.trim().length > 0) {
       args.push("-c", `developer_instructions=${JSON.stringify(input.systemPrompt.trim())}`);
     }
@@ -580,6 +610,9 @@ export class CodexAdapter implements AgentEngine {
     }
     if (input.nodeMcp) {
       childEnv[input.nodeMcp.envVarName] = input.nodeMcp.bearerToken;
+    }
+    if (input.hqMcp) {
+      childEnv[input.hqMcp.envVarName] = input.hqMcp.bearerToken;
     }
     if (input.extMcp && input.extMcp.servers.length > 0) {
       childEnv[input.extMcp.envVarName] = input.extMcp.bearerToken;

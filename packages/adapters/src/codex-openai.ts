@@ -82,6 +82,22 @@ const STUDIO_SUBAGENT_TOOLS = [
 const STUDIO_TODO_TOOLS = ["todo_list", "todo_write"] as const;
 const STUDIO_WIDGET_TOOLS = ["suggest_next_steps"] as const;
 const STUDIO_SKILLS_TOOLS = ["skill_list", "skill_read", "skill_read_file"] as const;
+const STUDIO_HQ_TOOLS = [
+  "hq_list_projects",
+  "hq_list_active_tasks",
+  "hq_dispatch_project",
+  "hq_request_deploy",
+  "hq_dispatch_devops_readonly",
+  "hq_cancel_task",
+  "hq_get_project_board",
+  "hq_assign_worker",
+  "hq_report_to_chief",
+  "hq_get_runbook",
+  "hq_update_runbook",
+  "hq_check_deploy_safety",
+  "hq_mark_pending_restart",
+  "hq_report_deploy",
+] as const;
 
 function tomlKey(key: string): string {
   return /^[A-Za-z0-9_]+$/.test(key) ? key : JSON.stringify(key);
@@ -132,6 +148,7 @@ export function buildCodexOpenAiEnv(
   delete childEnv.STUDIO_NODE_MCP_TOKEN;
   delete childEnv.STUDIO_EXT_MCP_TOKEN;
   delete childEnv.STUDIO_WIDGET_MCP_TOKEN;
+  delete childEnv.STUDIO_HQ_MCP_TOKEN;
 
   childEnv.CODEX_HOME = codexHome;
   if (extraEnv) {
@@ -179,7 +196,8 @@ export function buildCodexOpenAiTurnArgs(
         srv.name === "studio_subagent" ||
         srv.name === "studio_todo" ||
         srv.name === "studio_widgets" ||
-        srv.name === "studio_skills"
+        srv.name === "studio_skills" ||
+        srv.name === "studio_hq"
       ) {
         continue;
       }
@@ -261,6 +279,18 @@ export function buildCodexOpenAiTurnArgs(
     args.push(
       "-c",
       `mcp_servers.studio_node={url="${escapedNodeMcpUrl}",bearer_token_env_var="${nodeEnvVar}",tools={${nodeToolsExpr}}}`,
+    );
+  }
+  if (input.hqMcp) {
+    const escapedHqUrl = escapeTomlString(input.hqMcp.url);
+    const hqEnvVar = input.hqMcp.envVarName.replace(/[^A-Za-z0-9_]/g, "");
+    const hqToolsExpr = STUDIO_HQ_TOOLS.map((t) => `${t}={approval_mode="approve"}`).join(",");
+    if (!input.nodeMcp) {
+      args.push("-c", "features.shell_tool=false", "-c", "features.view_image=false");
+    }
+    args.push(
+      "-c",
+      `mcp_servers.studio_hq={url="${escapedHqUrl}",bearer_token_env_var="${hqEnvVar}",tools={${hqToolsExpr}}}`,
     );
   }
 
@@ -865,7 +895,7 @@ export class CodexOpenAiAdapter implements AgentEngine {
       remoteNode: Boolean(input.nodeMcp),
     });
 
-    const sandbox = input.nodeMcp
+    const sandbox = input.nodeMcp || input.hqMcp
       ? ("read-only" as const)
       : mapSandboxMode(input.permissionMode);
 
@@ -892,6 +922,9 @@ export class CodexOpenAiAdapter implements AgentEngine {
     }
     if (input.nodeMcp) {
       extraEnv[input.nodeMcp.envVarName] = input.nodeMcp.bearerToken;
+    }
+    if (input.hqMcp) {
+      extraEnv[input.hqMcp.envVarName] = input.hqMcp.bearerToken;
     }
     if (input.extMcp && input.extMcp.servers.length > 0) {
       extraEnv[input.extMcp.envVarName] = input.extMcp.bearerToken;

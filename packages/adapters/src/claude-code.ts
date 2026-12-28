@@ -153,6 +153,13 @@ export function buildClaudeMcpServersConfig(
       headers: { Authorization: `Bearer ${input.skillsMcp.bearerToken}` },
     };
   }
+  if (input.hqMcp) {
+    servers.studio_hq = {
+      type: "http",
+      url: input.hqMcp.url,
+      headers: { Authorization: `Bearer ${input.hqMcp.bearerToken}` },
+    };
+  }
   if (input.extMcp && input.extMcp.servers.length > 0) {
     for (const srv of input.extMcp.servers) {
       if (
@@ -162,7 +169,8 @@ export function buildClaudeMcpServersConfig(
         srv.name === "studio_subagent" ||
         srv.name === "studio_todo" ||
         srv.name === "studio_widgets" ||
-        srv.name === "studio_skills"
+        srv.name === "studio_skills" ||
+        srv.name === "studio_hq"
       ) {
         continue;
       }
@@ -298,7 +306,7 @@ export class ClaudeCodeAdapter implements AgentEngine {
       fs.writeFileSync(tempMcpPath, JSON.stringify({ mcpServers }), { mode: 0o600 });
     }
 
-    const isRemoteHub = Boolean(input.nodeMcp);
+    const isRemoteHub = Boolean(input.nodeMcp || input.hqMcp);
     // Remote node sessions strip local FS/shell tools (`--tools "WebSearch,WebFetch"`) and enforce
     // `plan` / `acceptEdits` / `bypassPermissions` server-side inside Hub MCPs.
     // CLI-side `bypassPermissions` ensures read-only Hub MCP tools (e.g. `node_read`)

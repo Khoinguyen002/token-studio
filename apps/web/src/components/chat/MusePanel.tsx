@@ -356,7 +356,9 @@ export function MusePanel({ sessionId }: { sessionId: string }) {
                       ? "THƯ MỤC"
                       : approval.kind === "subagent"
                         ? "SUBAGENT"
-                        : "XOÁ"}
+                        : approval.kind === "devops"
+                          ? "DEVOPS"
+                          : "XOÁ"}
               </span>
               <b className="truncate text-sm font-semibold text-zinc-100">
                 {approval.summary}

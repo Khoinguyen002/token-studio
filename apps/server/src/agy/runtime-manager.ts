@@ -34,6 +34,7 @@ import {
   type AttachedContext,
   type ConversationsMcpConfig,
   type ExtMcpTurnConfig,
+  type HqMcpConfig,
   type NodeMcpConfig,
   type PermissionMode,
   type PermissionOption,
@@ -348,6 +349,7 @@ export interface AgyRunTurnParams {
   todoMcp?: TodoMcpConfig;
   widgetMcp?: WidgetMcpConfig;
   skillsMcp?: SkillsMcpConfig;
+  hqMcp?: HqMcpConfig;
   extMcp?: ExtMcpTurnConfig;
   prompt: string;
   model: string;
@@ -2441,6 +2443,7 @@ export class AgyAcpRuntimeManager {
     todoMcp?: TodoMcpConfig;
     widgetMcp?: WidgetMcpConfig;
     skillsMcp?: SkillsMcpConfig;
+    hqMcp?: HqMcpConfig;
     extMcp?: ExtMcpTurnConfig;
     skipPermissions: boolean;
     externalSessionId?: string;
@@ -2471,6 +2474,7 @@ export class AgyAcpRuntimeManager {
           params.todoMcp ||
           params.widgetMcp ||
           params.skillsMcp ||
+          params.hqMcp ||
           params.extMcp?.servers.length),
     );
     if (
@@ -2531,6 +2535,7 @@ export class AgyAcpRuntimeManager {
           todoMcp: params.todoMcp,
           widgetMcp: params.widgetMcp,
           skillsMcp: params.skillsMcp,
+          hqMcp: params.hqMcp,
           extMcp: params.extMcp,
         })
       : [];
@@ -2976,6 +2981,7 @@ export class AgyAcpRuntimeManager {
         todoMcp: params.todoMcp,
         widgetMcp: params.widgetMcp,
         skillsMcp: params.skillsMcp,
+        hqMcp: params.hqMcp,
         extMcp: params.extMcp,
         skipPermissions: params.permissionMode === "bypassPermissions",
         externalSessionId: params.externalSessionId,

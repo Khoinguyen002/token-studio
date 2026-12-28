@@ -38,6 +38,12 @@ import type { TaskMcpServer } from "../tasks/mcp-server.js";
 import type { ScheduleManager } from "../tasks/schedule-manager.js";
 import type { BackgroundTaskManager } from "../tasks/task-manager.js";
 import type { WakeupDispatcher } from "../tasks/wakeup-dispatcher.js";
+import type { DevOpsRunner } from "../hq/devops-runner.js";
+import type { HqApprovalService } from "../hq/approval-service.js";
+import type { ProjectWriteLockManager } from "../hq/lock-manager.js";
+import type { HqMcpServer } from "../hq/mcp-server.js";
+import type { HqOrchestrator } from "../hq/orchestrator.js";
+import type { HqRegistryService } from "../hq/registry.js";
 import { PathSecurityError } from "../workspace/fs.js";
 
 export const NODE_FS_TIMEOUT_MS = 30_000;
@@ -70,6 +76,12 @@ export interface ServerDeps {
   subagentMcpServer: SubagentMcpServer;
   todoMcpServer: TodoMcpServer;
   skillsMcpServer?: SkillsMcpServer;
+  hqRegistry?: HqRegistryService;
+  hqLockManager?: ProjectWriteLockManager;
+  hqDevOpsRunner?: DevOpsRunner;
+  hqApprovalService?: HqApprovalService;
+  hqOrchestrator?: HqOrchestrator;
+  hqMcpServer?: HqMcpServer;
   cfAccessVerifier: CloudflareAccessVerifier;
   notifications: NotificationService;
   androidReleases: AndroidReleaseService;

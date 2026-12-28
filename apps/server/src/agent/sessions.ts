@@ -22,6 +22,9 @@ import {
   type AgySessionRuntimeState,
   type AttachedContext,
   type CompactSessionResult,
+  type HqMcpConfig,
+  type HqPersistentRole,
+  type HqReplyRef,
   type OpenRouterProviderRouting,
   type PermissionMode,
   type QueuedMessage,
@@ -98,6 +101,7 @@ export interface SessionTaskServices {
   todoMcpServer?: TodoMcpServer;
   widgetMcpServer?: WidgetMcpServer;
   skillsMcpServer?: SkillsMcpServer;
+  hqMcpServer?: import("../hq/mcp-server.js").HqMcpServer;
   subagentManager?: SubagentManager;
   sfClient?: import("../nodes/sf-client.js").SfClient;
   agyManager?: import("../agy/runtime-manager.js").AgyAcpRuntimeManager;
@@ -241,6 +245,36 @@ function skillsPromptBlock(): string {
 
 function widgetPromptBlock(): string {
   return "studio_widgets:suggest_next_steps works in plan mode too. Use once at turn end only for 2–4 concrete next actions or choices.";
+}
+
+function hqPromptBlock(role: HqPersistentRole): string {
+  if (role === "chief") {
+    return [
+      "[CHIEF HQ — L1 ORCHESTRATOR (studio_hq MCP)]",
+      "You are Chief (L1), the owner's single Hub-wide forwarder and coordinator.",
+      "- NEVER inspect repository code, run shell commands, or request raw worker/DevOps logs.",
+      "- Available MCP tools under `studio_hq`: `hq_list_projects`, `hq_list_active_tasks`, `hq_dispatch_project`, `hq_request_deploy`, `hq_dispatch_devops_readonly`, `hq_cancel_task`.",
+      "- When the owner message includes `[HQ_REPLY_REF]`, forward `refTaskId`, `refSessionId`, and `refTurnId` directly to `hq_dispatch_project` without reading old raw transcripts.",
+      "- `hq_dispatch_project` runs asynchronously and attaches a live interactive Card to your turn immediately. After calling it, reply concisely (1–2 sentences) in the owner's language confirming the dispatch; do NOT claim work is already finished while status is `routing`.",
+      "- For any production deploy, ALWAYS call `hq_request_deploy` so the owner approves first.",
+    ].join("\n");
+  }
+  if (role === "lead") {
+    return [
+      "[PROJECT LEAD — L2 COORDINATOR (studio_hq MCP)]",
+      "You are Project Lead (L2), responsible for coordinating one project in `plan` mode.",
+      "- Do NOT edit repository files directly; delegate implementation/planning/review to L3 workers.",
+      "- Use `hq_get_project_board` (or the provided board JSON) to inspect open worker sessions, active tasks, write locks, and last deployed SHA.",
+      "- Delegate via `hq_assign_worker` (`mode: \"new\" | \"reuse\"`, `role: \"planner\" | \"coder\" | \"reviewer\"`). When `refSessionId` is provided for a follow-up, prefer `mode: \"reuse\"` with that `sessionId` so the worker keeps context.",
+      "- `hq_assign_worker` returns ONLY a compact `HqTaskReceipt` (never raw worker output). ALWAYS finish by calling `hq_report_to_chief` with a crisp headline (<=180 chars), `metricsLine`, accurate `needsDeploy`, `deployScope`, and `filesChanged`.",
+    ].join("\n");
+  }
+  return [
+    "[DEVOPS SPECIALIST — L2-Ops (studio_hq MCP)]",
+    "You are `@devops` (L2-Ops), cross-project deployment and verification specialist.",
+    "- Use `hq_get_runbook`, `hq_check_deploy_safety`, `hq_mark_pending_restart` (before any service restart), `hq_update_runbook` (if a runbook was missing/outdated), and `hq_report_deploy` (when linked to a `taskId`).",
+    "- Follow the project runbook strictly and return a concise ```json summary block.",
+  ].join("\n");
 }
 
 function todoPromptBlock(): string {
@@ -1067,6 +1101,27 @@ export class AgentSessionManager {
     this.broadcast(event);
   }
 
+  upsertTurnWidget(sessionId: string, turnId: string, widget: import("@studio/protocol").TurnWidget): boolean {
+    const rt = this.activeTurns.get(sessionId);
+    if (rt && rt.turnId === turnId) {
+      rt.blocks = upsertTurnWidgetBlock(rt.blocks, widget, Date.now());
+      this.scheduleFlush(rt, true);
+      rt.eventSeq += 1;
+      this.broadcast({
+        type: "turn_widget",
+        sessionId,
+        turnId,
+        widget,
+        eventSeq: rt.eventSeq,
+      });
+      return true;
+    }
+    const updated = this.repo.upsertTurnWidget(sessionId, turnId, widget);
+    if (!updated) return false;
+    this.broadcast({ type: "turn_widget", sessionId, turnId, widget });
+    return true;
+  }
+
   isQueuePaused(sessionId: string): boolean {
     return this.queuePaused.has(sessionId);
   }
@@ -1124,6 +1179,10 @@ export class AgentSessionManager {
       });
     }
     return out;
+  }
+
+  getActiveTurnCount(): number {
+    return this.activeTurns.size;
   }
 
   getActiveCountsByProjectId(): Map<string, number> {
@@ -2081,6 +2140,7 @@ export class AgentSessionManager {
     apiKey: string;
     globalSystemPrompt?: string;
     attachedContext?: AttachedContext[];
+    hqReplyRef?: HqReplyRef | null;
   }, opts?: {
     fromQueue?: boolean;
     onAccepted?: (info: {
@@ -2157,11 +2217,25 @@ export class AgentSessionManager {
       return;
     }
 
-    if (!session.nodeId) {
+    if (!session.nodeId && session.hqRole !== "chief") {
       rejectTurn(
         "local-disabled",
         "LOCAL_WORKSPACE_DISABLED",
         "Local VPS sessions are disabled in Pure Hub mode. Migrate this session to a remote node.",
+        400,
+      );
+      return;
+    }
+
+    if (
+      session.hqRole &&
+      session.hqRole !== "worker" &&
+      params.adapterId === "muse"
+    ) {
+      rejectTurn(
+        "hq-muse-forbidden",
+        "HQ_MUSE_FORBIDDEN",
+        "HQ system roles (chief, lead, devops) cannot use the muse adapter.",
         400,
       );
       return;
@@ -2651,6 +2725,7 @@ export class AgentSessionManager {
       permissionMode: params.permissionMode,
       status: initialStatus,
       startedAt,
+      hqReplyRef: params.hqReplyRef ?? null,
     });
 
     // Auto-title on the first effective user turn (or retry after all earlier user
@@ -2663,7 +2738,7 @@ export class AgentSessionManager {
     const truncatedPrompt = formatPromptPlaceholder(params.prompt);
     let isEffectiveFirstUserTurn = false;
     let priorPromptPlaceholders: Set<string> | null = null;
-    if (trigger === "user" && session.sessionType !== "sub" && !session.titleLocked) {
+    if (trigger === "user" && session.sessionType !== "sub" && !session.hqRole && !session.titleLocked) {
       if (storedTurn.seq === 1) {
         isEffectiveFirstUserTurn = true;
       } else {
@@ -3233,6 +3308,7 @@ export class AgentSessionManager {
     let todoMcp: import("@studio/protocol").TodoMcpConfig | undefined;
     let widgetMcp: import("@studio/protocol").WidgetMcpConfig | undefined;
     let skillsMcpCfg: import("@studio/protocol").SkillsMcpConfig | undefined;
+    let hqMcp: HqMcpConfig | undefined;
     let skillsMcpEager = false;
     let lazyTaskMcp: import("@studio/protocol").TaskMcpConfig | undefined;
     let lazyNodeMcp: import("@studio/protocol").NodeMcpConfig | undefined;
@@ -3960,15 +4036,20 @@ export class AgentSessionManager {
         const activeParent = this.activeTurns.get(session.parentSessionId);
         return activeParent?.adapterId === "muse";
       })();
+      const isHqChief = session.hqRole === "chief";
+      const isHqSystemRole =
+        session.hqRole === "chief" || session.hqRole === "lead" || session.hqRole === "devops";
       const availableBuiltins: string[] = [];
-      if (useHubMcp && this.taskServices?.mcpServer) availableBuiltins.push("studio_tasks");
-      if (useHubMcp && session.nodeId && this.taskServices?.nodeMcpServer) {
+      if (useHubMcp && !isHqChief && this.taskServices?.mcpServer) {
+        availableBuiltins.push("studio_tasks");
+      }
+      if (useHubMcp && !isHqChief && session.nodeId && this.taskServices?.nodeMcpServer) {
         availableBuiltins.push("studio_node");
       }
-      if (useHubMcp && this.taskServices?.conversationsMcpServer) {
+      if (useHubMcp && !isHqChief && this.taskServices?.conversationsMcpServer) {
         availableBuiltins.push("studio_conversations");
       }
-      if (useHubMcp && this.taskServices?.subagentMcpServer) {
+      if (useHubMcp && !isHqChief && this.taskServices?.subagentMcpServer) {
         availableBuiltins.push("studio_subagent");
       }
       if (useHubMcp && this.taskServices?.todoMcpServer) {
@@ -3993,9 +4074,9 @@ export class AgentSessionManager {
         availableBuiltins,
         forceEagerBuiltins,
         lazyBridgeAvailable: Boolean(useHubMcp && this.taskServices?.extMcpProxy),
-        excludeStudioSf: isMuseOriginatedSubagent,
+        excludeStudioSf: isMuseOriginatedSubagent || isHqChief,
       });
-      if (isMuseOriginatedSubagent) {
+      if (isMuseOriginatedSubagent || isHqChief) {
         resolvedExt.mcpServers = resolvedExt.mcpServers.filter(
           (s) => s.name.trim().toLowerCase() !== "studio_sf",
         );
@@ -4222,6 +4303,16 @@ export class AgentSessionManager {
         }
       }
 
+      if (useHubMcp && isHqSystemRole && this.taskServices?.hqMcpServer) {
+        hqMcp = this.taskServices.hqMcpServer.registerTurnToken({
+          role: session.hqRole as HqPersistentRole,
+          sessionId: session.id,
+          turnId,
+          projectId: session.projectId ?? null,
+          turnGate: rt.toolGate,
+        });
+      }
+
       if (hasLazyBridge && this.taskServices?.extMcpProxy) {
         extMcp = this.taskServices.extMcpProxy.registerTurnToken({
           sessionId: session.id,
@@ -4276,6 +4367,7 @@ export class AgentSessionManager {
         todoMcp ? todoPromptBlock() : "",
         widgetMcp ? widgetPromptBlock() : "",
         skillsMcpEager ? skillsPromptBlock() : "",
+        hqMcp ? hqPromptBlock(session.hqRole as HqPersistentRole) : "",
         resolvedExt.systemPromptAddition.trim(),
       ]
         .filter(Boolean)
@@ -4491,7 +4583,7 @@ export class AgentSessionManager {
           agyManager.runTurn({
             sessionId: session.id,
             turnId,
-            nodeId: session.nodeId!,
+            nodeId: session.nodeId ?? "hub-hq",
             projectPath: nodeProjectPath,
             accountId: resolvedAccountId,
             workDir,
@@ -4504,6 +4596,7 @@ export class AgentSessionManager {
             todoMcp,
             widgetMcp,
             skillsMcp: skillsMcpEager ? skillsMcpCfg : undefined,
+            hqMcp,
             prompt: promptText,
             model: params.model,
             thinkingLevel: resolvedThinkingLevel,
@@ -4650,6 +4743,7 @@ export class AgentSessionManager {
           todoMcp,
           widgetMcp,
           skillsMcp: skillsMcpEager ? skillsMcpCfg : undefined,
+          hqMcp,
           mcpServers: resolvedExt.mcpServers,
         },
         adapterEmit,
@@ -4729,6 +4823,9 @@ export class AgentSessionManager {
       }
       if (skillsMcpCfg && this.taskServices?.skillsMcpServer) {
         this.taskServices.skillsMcpServer.revokeTurnToken(skillsMcpCfg.bearerToken);
+      }
+      if (hqMcp && this.taskServices?.hqMcpServer) {
+        this.taskServices.hqMcpServer.revokeTurnToken(hqMcp.bearerToken);
       }
       if (rt.flushTimer) {
         clearTimeout(rt.flushTimer);

@@ -5,6 +5,7 @@ import type {
   AgyOrchestratorConfig,
   ConversationsMcpConfig,
   ExtMcpTurnConfig,
+  HqMcpConfig,
   NodeMcpConfig,
   SkillsMcpConfig,
   SubagentMcpConfig,
@@ -31,6 +32,7 @@ const PURE_HUB_ALLOW_RULES = [
   "mcp(studio_todo/*)",
   "mcp(studio_widgets/*)",
   "mcp(studio_skills/*)",
+  "mcp(studio_hq/*)",
   "mcp(studio_sf/*)",
 ] as const;
 const LEGACY_PURE_HUB_ALLOW_RULES = new Set(["mcp(studio_node)", "mcp(studio_tasks)"]);
@@ -273,6 +275,7 @@ export function buildAgyMcpServers(opts: {
   todoMcp?: TodoMcpConfig;
   widgetMcp?: WidgetMcpConfig;
   skillsMcp?: SkillsMcpConfig;
+  hqMcp?: HqMcpConfig;
   extMcp?: ExtMcpTurnConfig;
 }): AcpHttpMcpServerSpec[] {
   const out: AcpHttpMcpServerSpec[] = [];
@@ -337,6 +340,14 @@ export function buildAgyMcpServers(opts: {
       headers: [{ name: "Authorization", value: `Bearer ${opts.skillsMcp.bearerToken}` }],
     });
   }
+  if (opts.hqMcp) {
+    out.push({
+      type: "http",
+      name: "studio_hq",
+      url: opts.hqMcp.url,
+      headers: [{ name: "Authorization", value: `Bearer ${opts.hqMcp.bearerToken}` }],
+    });
+  }
 
   if (opts.extMcp && opts.extMcp.servers.length > 0) {
     for (const srv of opts.extMcp.servers) {
@@ -347,7 +358,8 @@ export function buildAgyMcpServers(opts: {
         srv.name === "studio_subagent" ||
         srv.name === "studio_todo" ||
         srv.name === "studio_widgets" ||
-        srv.name === "studio_skills"
+        srv.name === "studio_skills" ||
+        srv.name === "studio_hq"
       ) {
         continue;
       }
