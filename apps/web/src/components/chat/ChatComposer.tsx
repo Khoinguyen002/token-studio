@@ -73,6 +73,7 @@ import {
   Zap,
 } from "lucide-react";
 import { BorderBeam } from "border-beam";
+import { ThinkingOrb } from "thinking-orbs";
 import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { DRAFT_SESSION_ID, type PendingUploadFile } from "../../hooks/useStudioSessions";
 import {
@@ -557,6 +558,17 @@ export const ChatComposer = memo(function ChatComposer({
   const providerOrder = useProviderOrder();
   const { accountOrderByProvider } = useAccountOrder();
   const { pinnedModels } = usePinnedModels();
+  // Keep the stop-button orb mounted through its fade-out so the
+  // send <-> stop morph never pops.
+  const [stopOrbMounted, setStopOrbMounted] = useState(isRunning);
+  useEffect(() => {
+    if (isRunning) {
+      setStopOrbMounted(true);
+      return;
+    }
+    const timer = window.setTimeout(() => setStopOrbMounted(false), 320);
+    return () => window.clearTimeout(timer);
+  }, [isRunning]);
 
   const [subagentTarget, setSubagentTarget] = useState<SubagentModelTarget | null>(null);
   const subagentReturnCaretRef = useRef<number | null>(null);
@@ -5980,33 +5992,62 @@ export const ChatComposer = memo(function ChatComposer({
                   )}
                 </Button>
               )}
-              {isRunning ? (
-                <Button
-                  variant="bare"
-                  size="icon-md"
-                  onClick={onAbort}
-                  title="Dừng phản hồi"
-                  aria-label="Dừng phản hồi"
-                  className="bg-white/[0.07] hover:bg-rose-500/15 border border-white/[0.09] hover:border-rose-400/30 text-rose-400 hover:text-rose-300"
-                >
-                  <Square aria-hidden="true" className="w-3 h-3 sm:w-2.5 sm:h-2.5 fill-current" />
-                </Button>
-              ) : (
-                <Button
-                  variant="primary"
-                  size="icon-md"
-                  disabled={!canSend}
-                  onClick={handleSubmit}
-                  title="Gửi (Enter)"
-                  aria-label="Gửi (Enter)"
-                >
-                  {isSubmitting ? (
-                    <Loader2 aria-hidden="true" className="w-4 h-4 animate-spin" />
-                  ) : (
-                    <ArrowUp aria-hidden="true" className="w-4.5 h-4.5 sm:w-4 sm:h-4 stroke-[2.25]" />
-                  )}
-                </Button>
-              )}
+              {/* One persistent button morphing send <-> stop: the shell colour
+                  transitions and the glyphs crossfade/scale through each other.
+                  While running it shows the Thinking Orb; hover/focus reveals
+                  the stop square so the affordance stays discoverable. */}
+              <Button
+                variant="bare"
+                size="icon-md"
+                disabled={!isRunning && !canSend}
+                onClick={isRunning ? onAbort : handleSubmit}
+                title={isRunning ? "Dừng phản hồi" : "Gửi (Enter)"}
+                aria-label={isRunning ? "Dừng phản hồi" : "Gửi (Enter)"}
+                className={`group relative overflow-hidden border duration-300 ${
+                  isRunning
+                    ? "border-white/[0.09] bg-white/[0.07] text-rose-400 hover:border-rose-400/30 hover:bg-rose-500/15 hover:text-rose-300"
+                    : "border-transparent bg-agy-accent text-zinc-950 shadow-sm hover:brightness-110 active:brightness-95"
+                }`}
+              >
+                <span aria-hidden="true" className="relative grid h-5 w-5 place-items-center">
+                  <span
+                    className={`absolute inset-0 grid place-items-center transition-[opacity,transform] duration-300 ease-[cubic-bezier(0.23,1,0.32,1)] ${
+                      !isRunning && !isSubmitting
+                        ? "scale-100 opacity-100"
+                        : "scale-50 opacity-0"
+                    }`}
+                  >
+                    <ArrowUp className="h-4.5 w-4.5 stroke-[2.25] sm:h-4 sm:w-4" />
+                  </span>
+                  <span
+                    className={`absolute inset-0 grid place-items-center transition-[opacity,transform] duration-300 ease-[cubic-bezier(0.23,1,0.32,1)] ${
+                      !isRunning && isSubmitting ? "scale-100 opacity-100" : "scale-50 opacity-0"
+                    }`}
+                  >
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  </span>
+                  <span
+                    className={`absolute inset-0 grid place-items-center transition-[opacity,transform] duration-300 ease-[cubic-bezier(0.23,1,0.32,1)] ${
+                      isRunning
+                        ? "scale-100 opacity-100 group-hover:scale-75 group-hover:opacity-0 group-focus-visible:scale-75 group-focus-visible:opacity-0"
+                        : "scale-50 opacity-0"
+                    }`}
+                  >
+                    {stopOrbMounted && (
+                      <ThinkingOrb state="working" size={20} theme="dark" className="shrink-0" />
+                    )}
+                  </span>
+                  <span
+                    className={`absolute inset-0 grid place-items-center transition-[opacity,transform] duration-300 ease-[cubic-bezier(0.23,1,0.32,1)] ${
+                      isRunning
+                        ? "scale-50 opacity-0 group-hover:scale-100 group-hover:opacity-100 group-focus-visible:scale-100 group-focus-visible:opacity-100"
+                        : "scale-50 opacity-0"
+                    }`}
+                  >
+                    <Square className="h-3 w-3 fill-current sm:h-2.5 sm:w-2.5" />
+                  </span>
+                </span>
+              </Button>
             </div>
           </div>
         </div>
