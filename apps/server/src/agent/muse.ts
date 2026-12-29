@@ -834,7 +834,7 @@ const STUDIO_CONTEXT_TOOL_DEFINITIONS = [
   {
     name: "studio_set_title",
     description:
-      "Set a concise title (2-6 words, max 80 chars, matching user language) for the current K Studio session on its first turn.",
+      "Set or update a concise title (2-6 words, max 80 chars, matching user language) for the current K Studio session. Call it on the first turn, and again later if the topic shifts or the user asks. A title the user renamed manually is locked and will not be overwritten (applied: false).",
     inputSchema: withLeaseToken({
       type: "object",
       additionalProperties: false,

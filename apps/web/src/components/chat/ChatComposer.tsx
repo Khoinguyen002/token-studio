@@ -561,6 +561,7 @@ export const ChatComposer = memo(function ChatComposer({
   // Keep the stop-button orb mounted through its fade-out so the
   // send <-> stop morph never pops.
   const [stopOrbMounted, setStopOrbMounted] = useState(isRunning);
+  const [composerFocused, setComposerFocused] = useState(false);
   useEffect(() => {
     if (isRunning) {
       setStopOrbMounted(true);
@@ -2750,12 +2751,25 @@ export const ChatComposer = memo(function ChatComposer({
         {/* Always-on halo; pulse-outside (not the travelling beam) so composer
             dropdowns/popovers are never clipped. The 2px coloured shell border
             carries the rim so the glow never reads as a broken thin line. */}
-        <BorderBeam size="pulse-outside" colorVariant="ocean" strength={0.7}>
+        {/* Rim colours sampled from the beam's ocean palette (violet-blue
+            rgb(100,80,220) / rgb(60,140,200)) so border, glow and halo read
+            as one surface; focus raises beam strength in step with the rim. */}
+        <BorderBeam
+          size="pulse-outside"
+          colorVariant="ocean"
+          strength={composerFocused ? 0.9 : 0.7}
+        >
         <div
-          className={`p-0.5 sm:p-1 rounded-[20px] sm:rounded-[24px] border-2 transition-[border-color,background-color,box-shadow] duration-150 ${
+          onFocus={() => setComposerFocused(true)}
+          onBlur={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setComposerFocused(false);
+            }
+          }}
+          className={`p-0.5 sm:p-1 rounded-[20px] sm:rounded-[24px] border-2 transition-[border-color,background-color,box-shadow] duration-300 ${
             dragActive
               ? "border-amber-300/70 bg-amber-300/[0.05] ring-2 ring-amber-300/20 focus-within:ring-agy-accent/40 focus-within:border-amber-200"
-              : "border-sky-300/35 bg-sky-300/[0.03] shadow-[0_0_22px_rgba(56,150,255,0.12)] focus-within:border-sky-400/75 focus-within:bg-sky-400/[0.05] focus-within:shadow-[0_0_34px_rgba(56,150,255,0.30)]"
+              : "border-[rgba(110,110,235,0.35)] bg-[rgba(100,90,230,0.03)] shadow-[0_0_22px_rgba(100,90,230,0.12)] focus-within:border-[rgba(132,122,250,0.75)] focus-within:bg-[rgba(110,100,240,0.05)] focus-within:shadow-[0_0_34px_rgba(105,90,240,0.30)]"
           }`}
         >
           {canSwitchProject && (

@@ -567,7 +567,7 @@ test("Queued Muse turn emits Muse provider label and 1-slot concurrency limit (n
   }
 });
 
-test("Muse Turn #1 updates auto-title via inline onSessionTitle, preserves manual rename, and skips Turn #2", async () => {
+test("Muse Turn #1 updates auto-title via inline onSessionTitle, preserves manual rename, and allows rename on Turn #2", async () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "studio-muse-title-"));
   const db = openStudioDatabase(path.join(tmpRoot, "studio.db"));
   const repo = new StudioRepository(db);
@@ -677,11 +677,14 @@ test("Muse Turn #1 updates auto-title via inline onSessionTitle, preserves manua
       ),
     );
 
-    // Turn #2 skips inline title request completely
-    onRunTurnHook = null;
+    // Turn #2: no inline title request, but studio_set_title can still rename
+    onRunTurnHook = (input) => {
+      assert.equal(input.onSessionTitle?.("Audit VPN và tinh chỉnh composer"), true);
+    };
     await runAndWait(session.id, "làm tiếp đi");
     assert.equal(seenInputs[1].requestSessionTitle, false);
-    assert.equal(seenInputs[1].hasCallback, false);
+    assert.equal(seenInputs[1].hasCallback, true);
+    assert.equal(repo.getSession(session.id).title, "Audit VPN và tinh chỉnh composer");
 
     // Second session: manual rename & lock mid-turn wins over inline title callback
     const session2 = repo.createSession({
@@ -833,7 +836,7 @@ test("Muse auto-title still fires on Turn #2 retry after Turn #1 failed, but pro
     onRunTurnHook = null;
     await runAndWait(s1.id, "làm tiếp đi");
     assert.equal(seenInputs[seenInputs.length - 1].requestSessionTitle, false);
-    assert.equal(seenInputs[seenInputs.length - 1].hasCallback, false);
+    assert.equal(seenInputs[seenInputs.length - 1].hasCallback, true);
 
     // Case 2: Turn #1 fails, Turn #2 retries with slightly edited prompt -> prior placeholder still replaced
     const s2 = makeSession();
@@ -849,7 +852,7 @@ test("Muse auto-title still fires on Turn #2 retry after Turn #1 failed, but pro
     assert.equal(seenInputs[seenInputs.length - 1].hasCallback, true);
     assert.equal(repo.getSession(s2.id).title, "Viết test transport Muse");
 
-    // Case 3: Turn #1 already set a real title before throwing -> Turn #2 must NOT overwrite
+    // Case 3: Turn #1 already set a real title before throwing -> no auto-title request on Turn #2, explicit rename still allowed
     const s3 = makeSession();
     onRunTurnHook = (input) => {
       assert.equal(input.onSessionTitle?.("Title đã đặt trước khi lỗi"), true);
@@ -859,12 +862,12 @@ test("Muse auto-title still fires on Turn #2 retry after Turn #1 failed, but pro
     assert.equal(repo.getSession(s3.id).title, "Title đã đặt trước khi lỗi");
 
     onRunTurnHook = (input) => {
-      input.onSessionTitle?.("Không được ghi đè");
+      assert.equal(input.onSessionTitle?.("Đổi tên chủ động"), true);
     };
     await runAndWait(s3.id, "kiểm tra lỗi stream muộn");
     assert.equal(seenInputs[seenInputs.length - 1].requestSessionTitle, false);
-    assert.equal(seenInputs[seenInputs.length - 1].hasCallback, false);
-    assert.equal(repo.getSession(s3.id).title, "Title đã đặt trước khi lỗi");
+    assert.equal(seenInputs[seenInputs.length - 1].hasCallback, true);
+    assert.equal(repo.getSession(s3.id).title, "Đổi tên chủ động");
 
     // Case 4: User manually renamed & locked after Turn #1 error -> Turn #2 must NOT overwrite
     const s4 = makeSession();
@@ -874,11 +877,11 @@ test("Muse auto-title still fires on Turn #2 retry after Turn #1 failed, but pro
     await runAndWait(s4.id, "prompt ban đầu");
     repo.updateSession(s4.id, { title: "Tên tao đặt tay", titleLocked: true });
     onRunTurnHook = (input) => {
-      input.onSessionTitle?.("Không được đè tên khóa");
+      assert.equal(input.onSessionTitle?.("Không được đè tên khóa"), false);
     };
     await runAndWait(s4.id, "prompt ban đầu");
     assert.equal(seenInputs[seenInputs.length - 1].requestSessionTitle, false);
-    assert.equal(seenInputs[seenInputs.length - 1].hasCallback, false);
+    assert.equal(seenInputs[seenInputs.length - 1].hasCallback, true);
     assert.equal(repo.getSession(s4.id).title, "Tên tao đặt tay");
   } finally {
     closeStudioDatabase(db);

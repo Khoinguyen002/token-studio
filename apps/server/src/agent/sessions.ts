@@ -3711,20 +3711,20 @@ export class AgentSessionManager {
             onSendStarted: () => {
               museSendAttempted = true;
             },
-            onSessionTitle: museTitlePlaceholder
+            // Always wired (not just the first-turn placeholder) so
+            // studio_set_title can rename later; a manual rename locks the
+            // title and wins over the agent.
+            onSessionTitle:
+              session.sessionType !== "sub" && !session.hqRole
               ? (rawTitle: string) => {
                   const title = rawTitle.replace(/\s+/g, " ").trim().slice(0, 80);
                   if (!title || this.shuttingDown || this.deletingSessions.has(session.id)) return false;
                   try {
                     const current = this.repo.getSession(session.id);
-                    if (
-                      !current ||
-                      current.archived ||
-                      current.titleLocked ||
-                      current.title !== museTitlePlaceholder
-                    ) {
+                    if (!current || current.archived || current.titleLocked) {
                       return false;
                     }
+                    if (current.title === title) return true;
                     const now = Date.now();
                     this.repo.updateSession(session.id, { title });
                     this.broadcast({
