@@ -537,7 +537,7 @@ export function useStudioSessions(
           compactTools: true,
           includeMeta: true,
         });
-        if (ac.signal.aborted || activeSessionIdRef.current !== sessionId) return;
+        if (ac.signal.aborted || activeSessionIdRef.current !== sessionId) return null;
 
         if (res.agyRuntime !== undefined) {
           setAgyRuntimeBySession((prev) => ({ ...prev, [sessionId]: res.agyRuntime ?? null }));
@@ -706,8 +706,9 @@ export function useStudioSessions(
               .catch(() => {});
           }
         }
+        return hydrated;
       } catch (err) {
-        if ((err as Error).name === "AbortError") return;
+        if ((err as Error).name === "AbortError") return null;
         if (hydratingSessionIdRef.current === sessionId) {
           hydratingSessionIdRef.current = null;
           hydrationBufferRef.current = [];
@@ -715,6 +716,7 @@ export function useStudioSessions(
         if (!background && !opts?.silentError) {
           onToast(err instanceof Error ? err.message : "Failed to load session", "error");
         }
+        return null;
       } finally {
         if (!background && !ac.signal.aborted) {
           setLoadingSession(false);
@@ -847,16 +849,25 @@ export function useStudioSessions(
     let active = true;
     const stored = sessionStorage.getItem(storageKey);
     const startedStored = Boolean(stored && !explicitSelectionRef.current);
-    let detailPromise: Promise<void> | null = null;
+    let detailPromise: Promise<SessionDetail | null> | null = null;
     if (startedStored && stored) {
       activeSessionIdRef.current = stored;
       setActiveSessionId(stored);
-      detailPromise = loadSessionDetail(stored, { silentError: true }).catch(() => {});
+      detailPromise = loadSessionDetail(stored, { silentError: true }).catch(() => null);
     }
-    void Promise.all([refreshLists(), detailPromise ?? Promise.resolve()])
-      .then(async ([{ sessions: loaded }]) => {
+    void Promise.all([refreshLists(), detailPromise ?? Promise.resolve(null)])
+      .then(async ([{ sessions: loaded }, loadedStored]) => {
         if (!active || explicitSelectionRef.current) return;
-        const storedValid = Boolean(stored && loaded.some((s) => s.id === stored));
+        const storedInList = Boolean(stored && loaded.some((s) => s.id === stored));
+        const storedIsLiveDevOps = Boolean(
+          stored &&
+            loadedStored &&
+            loadedStored.id === stored &&
+            loadedStored.hqRole === "devops" &&
+            !loadedStored.archived &&
+            (!loadedStored.nodeId || loadedStored.nodeId === workspaceNodeId),
+        );
+        const storedValid = storedInList || storedIsLiveDevOps;
         if (startedStored && storedValid) return;
         const target =
           (storedValid && stored ? stored : loaded[0]?.id) ?? null;
@@ -881,7 +892,7 @@ export function useStudioSessions(
     return () => {
       active = false;
     };
-  }, [refreshLists, loadSessionDetail, onToast, storageKey]);
+  }, [refreshLists, loadSessionDetail, onToast, storageKey, workspaceNodeId]);
 
   // Multiplexed Agent WebSocket with auto-reconnect + app-level heartbeat + zero-loss hydration
   useEffect(() => {

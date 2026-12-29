@@ -772,6 +772,12 @@ app.all("/internal/skills-mcp", (c) => skillsMcpServer.handleRequest(c));
 app.all("/internal/hq-mcp", (c) => hqMcpServer.handleRequest(c));
 app.all("/muse-mcp", (c) => museService.handleMcpRequest(c));
 
+// Unknown API / internal paths must return 404 JSON, never fall back to SPA index.html.
+app.all("/api/*", (c) => c.json({ error: `Not found: ${c.req.path}` }, 404));
+app.all("/api", (c) => c.json({ error: `Not found: ${c.req.path}` }, 404));
+app.all("/internal/*", (c) => c.json({ error: `Not found: ${c.req.path}` }, 404));
+app.all("/internal", (c) => c.json({ error: `Not found: ${c.req.path}` }, 404));
+
 // Static fallback for production build (apps/web/dist)
 const webDistDir = path.resolve(__dirname, "../../web/dist");
 app.get("*", (c) => {

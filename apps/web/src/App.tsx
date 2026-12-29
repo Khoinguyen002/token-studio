@@ -2158,10 +2158,14 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
     setMobileSidebarOpen(false);
     try {
       const res = await api.hqDevOpsSession(workspaceNodeId);
+      const sessionId = res?.session?.id;
+      if (typeof sessionId !== "string" || !sessionId) {
+        throw new Error("Không lấy được conversation @devops từ server (backend có thể chưa restart).");
+      }
       setDevopsSessionIdByNode((prev) =>
-        prev[workspaceNodeId] === res.session.id ? prev : { ...prev, [workspaceNodeId]: res.session.id },
+        prev[workspaceNodeId] === sessionId ? prev : { ...prev, [workspaceNodeId]: sessionId },
       );
-      studio.selectSession(res.session.id);
+      studio.selectSession(sessionId);
     } catch (err) {
       showToast(
         err instanceof Error ? err.message : "Không mở được conversation @devops",

@@ -190,22 +190,70 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     }
     throw err;
   }
-  const data = (await res.json().catch(() => ({}))) as T & { error?: string; code?: string };
+  const contentType = res.headers.get("content-type") ?? "";
+  const rawText = await res.text();
   if (!res.ok) {
+    let errBody: { error?: string; code?: string } = {};
+    if (rawText.trim()) {
+      try {
+        errBody = JSON.parse(rawText) as { error?: string; code?: string };
+      } catch {
+        errBody = {};
+      }
+    }
     const err = new Error(
-      typeof data.error === "string" ? data.error : `HTTP ${res.status}`,
+      typeof errBody.error === "string" ? errBody.error : `HTTP ${res.status}`,
     ) as Error & { status?: number; code?: string };
     err.status = res.status;
-    err.code = data.code;
+    err.code = errBody.code;
     if (res.status >= 500 && !url.startsWith("/api/logs/client")) {
       reportClientLog({
         level: "error",
         event: "ui.api.http_error",
         summary: `${method} ${url} -> HTTP ${res.status}: ${err.message}`,
-        data: { method, url, status: res.status, code: data.code },
+        data: { method, url, status: res.status, code: errBody.code },
       });
     }
     throw err;
+  }
+  let data: T;
+  if (contentType.includes("text/html")) {
+    const err = new Error(
+      `Server trả về HTML thay vì JSON cho ${method} ${url} (backend có thể chưa restart sau khi deploy).`,
+    ) as Error & { status?: number; code?: string };
+    err.status = res.status;
+    err.code = "INVALID_JSON_RESPONSE";
+    if (!url.startsWith("/api/logs/client")) {
+      reportClientLog({
+        level: "error",
+        event: "ui.api.invalid_json",
+        summary: `${method} ${url} returned HTML instead of JSON`,
+        data: { method, url, status: res.status, contentType },
+      });
+    }
+    throw err;
+  }
+  if (res.status === 204 || rawText.trim() === "") {
+    data = {} as T;
+  } else {
+    try {
+      data = JSON.parse(rawText) as T;
+    } catch {
+      const err = new Error(
+        `Invalid JSON response (${contentType || "unknown"}) from ${method} ${url}`,
+      ) as Error & { status?: number; code?: string };
+      err.status = res.status;
+      err.code = "INVALID_JSON_RESPONSE";
+      if (!url.startsWith("/api/logs/client")) {
+        reportClientLog({
+          level: "error",
+          event: "ui.api.invalid_json",
+          summary: `${method} ${url} returned invalid JSON (${contentType || "unknown"})`,
+          data: { method, url, status: res.status, contentType },
+        });
+      }
+      throw err;
+    }
   }
   if (typeof window !== "undefined" && method !== "GET" &&
     (url === "/api/settings" || /^\/api\/[^/]+\/(profiles|accounts)(\/|$)/.test(url))) {
