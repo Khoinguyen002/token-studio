@@ -8,7 +8,6 @@ import {
 } from "lucide-react";
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ThinkingOrb, type OrbState } from "thinking-orbs";
-import { useDelayedFlag } from "../../hooks/useAmbientEffects";
 import { useSmoothStream } from "../../hooks/useSmoothStream";
 import { cn } from "../../lib/cn";
 import { MarkdownView } from "../MarkdownView";
@@ -40,7 +39,7 @@ function orbStateForTool(toolName: string | undefined): OrbState {
 }
 
 /** Inline 20px orb; the adjacent shimmer text already says what is happening. */
-function ActivityOrb({ state }: { state: OrbState }) {
+export function ActivityOrb({ state }: { state: OrbState }) {
   return (
     <ThinkingOrb
       state={state}
@@ -584,8 +583,9 @@ export const ActivityBatchView = memo(function ActivityBatchView({
   const hasRunningTool = batch.tools.some((t) => t.output === undefined);
   const isThinking = isActiveBatch && batch.tools.length === 0 && batch.thinking?.finishedAt === undefined;
   const isRunning = isThinking || (isActiveBatch && hasRunningTool);
-  // Orb only for waits of 2s+; a flash of it on short tools reads as a glitch.
-  const showOrb = useDelayedFlag(isRunning, 2000);
+  // Orb rides every shimmer state for its whole duration, no delay gate:
+  // thinking/tool phases are often shorter than any threshold worth using.
+  const showOrb = isRunning;
   const runningTool = batch.tools.find((t) => t.output === undefined);
   const orbState: OrbState = isThinking ? "breathing" : orbStateForTool(runningTool?.name);
 
@@ -832,7 +832,7 @@ export const ActivityBatchView = memo(function ActivityBatchView({
               elapsedLabel={thinkingElapsed}
               isActiveThinking={isThinking}
               autoExpand={isActiveBatch}
-              showOrb={showOrb && isThinking && batch.tools.length === 0}
+              showOrb={showOrb && isThinking}
               parentClosing={showParentHeader && !showBody}
               onStreamProgress={onStreamProgress}
             />

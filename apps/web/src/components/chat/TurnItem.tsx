@@ -37,7 +37,7 @@ import {
 import type { NotifyFn } from "../ToastViewport";
 import { Button } from "../ui/Button";
 import { SmoothCollapse, SmoothHeight } from "../ui/SmoothHeight";
-import { ActivityBatchView, SmoothTextBlock } from "./ActivityBatchView";
+import { ActivityBatchView, ActivityOrb, SmoothTextBlock } from "./ActivityBatchView";
 import { AgyPermissionCard } from "./AgyPanels";
 import {
   buildTurnTimelineSegments,
@@ -575,7 +575,8 @@ export const TurnItem = memo(function TurnItem({
 
         {/* Initial Working indicator before first segment arrives */}
         <SmoothCollapse open={isLive && segments.length === 0 && widgets.length === 0}>
-          <div className="py-1 pb-2 min-h-[28px] flex items-center">
+          <div className="py-1 pb-2 min-h-[28px] flex items-center gap-2">
+            <ActivityOrb state={turn.status === "queued" ? "breathing" : "working"} />
             <span className="agy-shimmer-text text-[13.5px] font-medium tracking-[-0.01em]">
               {turn.status === "queued"
                 ? "Waiting for available slot"
@@ -707,10 +708,16 @@ export const TurnItem = memo(function TurnItem({
             </span>
           </span>
           {segments.length > 0 && turn.status === "queued" && (
-            <span className="agy-shimmer-text font-medium">Queued</span>
+            <span className="inline-flex items-center gap-1.5">
+              <ActivityOrb state="breathing" />
+              <span className="agy-shimmer-text font-medium">Queued</span>
+            </span>
           )}
           {segments.length > 0 && turn.status === "running" && (
-            <span className="agy-shimmer-text font-medium">Working</span>
+            <span className="inline-flex items-center gap-1.5">
+              <ActivityOrb state="working" />
+              <span className="agy-shimmer-text font-medium">Working</span>
+            </span>
           )}
           {turn.durationMs !== undefined && !isLive && (
             <>

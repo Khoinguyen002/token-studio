@@ -125,7 +125,6 @@ import {
 } from "../../lib/agy-orchestrator";
 import { isAndroidApp } from "../../lib/notifications";
 import { useAccountOrder } from "../../hooks/useAccountOrder";
-import { useDelayedFlag, usePrefersReducedMotion } from "../../hooks/useAmbientEffects";
 import { usePinnedModels } from "../../hooks/usePinnedModels";
 import { useProviderOrder } from "../../hooks/useProviderOrder";
 import { sortItemsByAccountOrder } from "../../lib/accountOrder";
@@ -558,10 +557,6 @@ export const ChatComposer = memo(function ChatComposer({
   const providerOrder = useProviderOrder();
   const { accountOrderByProvider } = useAccountOrder();
   const { pinnedModels } = usePinnedModels();
-  // Ambient halo only once a turn has run 3s+; pulse-outside (not the
-  // travelling beam) so composer dropdowns/popovers are never clipped.
-  const prefersReducedMotion = usePrefersReducedMotion();
-  const composerBeamActive = useDelayedFlag(isRunning, 3000) && !prefersReducedMotion;
 
   const [subagentTarget, setSubagentTarget] = useState<SubagentModelTarget | null>(null);
   const subagentReturnCaretRef = useRef<number | null>(null);
@@ -2740,17 +2735,15 @@ export const ChatComposer = memo(function ChatComposer({
         )}
 
         {/* AGY Studio Floating Composer — outer shell with project picker + inner composer card */}
-        <BorderBeam
-          size="pulse-outside"
-          colorVariant="ocean"
-          strength={0.55}
-          active={composerBeamActive}
-        >
+        {/* Always-on halo; pulse-outside (not the travelling beam) so composer
+            dropdowns/popovers are never clipped. The 2px coloured shell border
+            carries the rim so the glow never reads as a broken thin line. */}
+        <BorderBeam size="pulse-outside" colorVariant="ocean" strength={1}>
         <div
-          className={`p-0.5 sm:p-1 rounded-[20px] sm:rounded-[24px] border transition-[border-color,background-color,box-shadow] duration-150 ${
+          className={`p-0.5 sm:p-1 rounded-[20px] sm:rounded-[24px] border-2 transition-[border-color,background-color,box-shadow] duration-150 ${
             dragActive
-              ? "border-amber-300/60 bg-amber-300/[0.05] ring-2 ring-amber-300/15 focus-within:ring-agy-accent/40 focus-within:border-amber-200"
-              : "border-white/[0.11] bg-white/[0.025] focus-within:border-amber-200/35 focus-within:bg-amber-200/[0.015]"
+              ? "border-amber-300/70 bg-amber-300/[0.05] ring-2 ring-amber-300/20 focus-within:ring-agy-accent/40 focus-within:border-amber-200"
+              : "border-sky-300/50 bg-sky-300/[0.04] shadow-[0_0_28px_rgba(56,150,255,0.20)] focus-within:border-sky-200/80 focus-within:bg-sky-200/[0.03] focus-within:shadow-[0_0_36px_rgba(56,150,255,0.30)]"
           }`}
         >
           {canSwitchProject && (
