@@ -1,5 +1,4 @@
 import {
-  upsertTurnWidgetBlock,
   type AdapterId,
   type AdapterStatus,
   type AgyNodeStatus,
@@ -24,7 +23,6 @@ import {
   type StoredTurn,
   type StudioEvent,
   type TokenPlanModel,
-  type TurnWidget,
 } from "@studio/protocol";
 import {
   Archive,
@@ -45,12 +43,13 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { ThinkingOrb } from "thinking-orbs";
-import type { PendingUploadFile } from "../../hooks/useStudioSessions";
+import { applyEventToTurn, type PendingUploadFile } from "../../hooks/useStudioSessions";
 import { api, buildApiAssetUrl, buildWsUrl } from "../../lib/api";
 import { previewKindFromMime, previewKindFromName } from "../../lib/media";
-import { MarkdownView } from "../MarkdownView";
 import type { NotifyFn } from "../ToastViewport";
+import { ActivityBatchView, ActivityOrb, SmoothTextBlock } from "../chat/ActivityBatchView";
 import { ChatComposer } from "../chat/ChatComposer";
+import { buildTurnTimelineSegments } from "../chat/formatters";
 import { ImagePreviewModal, type ImagePreviewState, type PreviewImageItem } from "../chat/ImagePreviewModal";
 import { TurnWidgetList } from "../chat/TurnWidgetBlock";
 import { extractTurnWidgets } from "../chat/turn-widgets";
@@ -110,13 +109,6 @@ function mergeReceiptIntoTask(existing: HqTaskRecord, receipt: HqTaskReceipt): H
     deployScope: receipt.deployScope ?? existing.deployScope,
     commitSha: receipt.commitSha ?? existing.commitSha,
     updatedAt: receipt.updatedAt,
-  };
-}
-
-function upsertWidget(turn: StoredTurn, widget: TurnWidget): StoredTurn {
-  return {
-    ...turn,
-    blocks: upsertTurnWidgetBlock(turn.blocks ?? [], widget),
   };
 }
 
@@ -526,59 +518,25 @@ export function ChiefHqPage({
         return;
       }
 
-      if (ev.type === "text_delta") {
-        setTurns((prev) =>
-          prev.map((t) => (t.id === ev.turnId ? { ...t, text: t.text + ev.delta } : t)),
-        );
-        return;
-      }
-
-      if (ev.type === "tool_call") {
-        setActiveToolName(ev.toolName);
-        return;
-      }
-
-      if (ev.type === "tool_result") {
-        setActiveToolName(null);
-        return;
-      }
-
-      if (ev.type === "turn_widget") {
-        setTurns((prev) =>
-          prev.map((t) => (t.id === ev.turnId ? upsertWidget(t, ev.widget) : t)),
-        );
-        return;
-      }
-
-      if (ev.type === "turn_done") {
+      // Same live reducer as a normal conversation: thinking/text deltas,
+      // tool calls/results, widgets, status and turn_done all land in
+      // turn.blocks/tools so the timeline below renders identically.
+      if (ev.type === "tool_call") setActiveToolName(ev.toolName);
+      if (ev.type === "tool_result") setActiveToolName(null);
+      if (ev.type === "turn_done" || ev.type === "error") {
         setStreaming(false);
         setActiveToolName(null);
-        let found = false;
-        setTurns((prev) =>
-          prev.map((t) => {
-            if (t.id !== ev.turnId) return t;
-            found = true;
-            return {
-              ...t,
-              status: ev.status ?? (ev.aborted ? "aborted" : "completed"),
-              durationMs: ev.durationMs,
-              finishedAt: Date.now(),
-            };
-          }),
-        );
-        if (!found) void loadBootstrap({ silent: true });
-        return;
       }
-
-      if (ev.type === "error") {
-        setStreaming(false);
-        setActiveToolName(null);
-        setTurns((prev) =>
-          prev.map((t) =>
-            t.id === ev.turnId ? { ...t, status: "error", error: ev.message } : t,
-          ),
-        );
-      }
+      if (!("turnId" in ev)) return;
+      let found = false;
+      setTurns((prev) =>
+        prev.map((t) => {
+          if (t.id !== ev.turnId) return t;
+          found = true;
+          return applyEventToTurn(t, ev);
+        }),
+      );
+      if (!found && ev.type === "turn_done") void loadBootstrap({ silent: true });
     };
 
     const connect = () => {
@@ -1431,22 +1389,50 @@ export function ChiefHqPage({
 
                           {/* Chief response + interactive Cards */}
                           <div className="space-y-2.5 max-w-full">
-                            {turn.text.trim() && (
-                              <div className="text-[13.5px] leading-relaxed text-zinc-200">
-                                <MarkdownView content={turn.text} streaming={isRunning} />
-                              </div>
-                            )}
-
-                            {isRunning && (
-                              <div className="inline-flex items-center gap-2 rounded-full bg-agy-surface border border-white/[0.06] px-2.5 py-1 text-[11px] text-zinc-300">
-                                <Loader2 aria-hidden="true" className="w-3 h-3 animate-spin text-agy-accent" />
-                                <span>
-                                  {activeToolName
-                                    ? `Đang gọi ${activeToolName}…`
-                                    : "Chief đang suy nghĩ…"}
-                                </span>
-                              </div>
-                            )}
+                            {(() => {
+                              const segments = buildTurnTimelineSegments(turn);
+                              if (segments.length === 0) {
+                                return isRunning ? (
+                                  <div className="py-1 min-h-[28px] flex items-center gap-2">
+                                    <ActivityOrb state={turn.status === "queued" ? "breathing" : "working"} />
+                                    <span className="agy-shimmer-text text-[13.5px] font-medium tracking-[-0.01em]">
+                                      {turn.status === "queued"
+                                        ? "Waiting for available slot"
+                                        : activeToolName
+                                          ? `Đang gọi ${activeToolName}…`
+                                          : "Working"}
+                                    </span>
+                                  </div>
+                                ) : null;
+                              }
+                              return segments.map((seg, segIdx) => {
+                                const isLastSegment = segIdx === segments.length - 1;
+                                if (seg.kind === "text") {
+                                  return (
+                                    <div key={`${turn.id}:m:${seg.id}`} className="pb-2">
+                                      <SmoothTextBlock
+                                        blockKey={`${turn.id}:m:${seg.id}`}
+                                        text={seg.text}
+                                        active={isRunning && isLastSegment}
+                                      />
+                                    </div>
+                                  );
+                                }
+                                return (
+                                  <div key={`${turn.id}:a:${seg.id}`} className="pb-2">
+                                    <ActivityBatchView
+                                      sessionId={turn.sessionId}
+                                      turnId={turn.id}
+                                      batch={seg}
+                                      workDir={chiefSession?.workDir ?? ""}
+                                      isLive={isRunning}
+                                      isActiveBatch={isRunning && isLastSegment}
+                                      onOpenFile={() => {}}
+                                    />
+                                  </div>
+                                );
+                              });
+                            })()}
 
                             {turn.error && (
                               <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
