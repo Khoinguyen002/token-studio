@@ -33,6 +33,7 @@ import {
   type TodoStatus,
   type TokenPlanModel,
 } from "@studio/protocol";
+import { ThinkingOrb } from "thinking-orbs";
 import {
   Activity,
   AlertTriangle,
@@ -2702,14 +2703,7 @@ export function ChatCanvas({
             <ChatTurnsSkeleton />
           ) : session.turns.length === 0 ? (
             <div className="flex flex-col items-center justify-center text-center select-none pb-8">
-              <img
-                src="/favicon-dark.svg?v=9020028"
-                width={48}
-                height={48}
-                alt=""
-                aria-hidden="true"
-                className="w-12 h-12 mb-5 opacity-95 drop-shadow-[0_8px_20px_rgba(0,0,0,0.45)]"
-              />
+              <ThinkingOrb state="breathing" size={64} theme="dark" aria-hidden="true" className="mb-5" />
               <h2 className="text-[22px] md:text-[26px] font-normal tracking-tight text-zinc-200/90">
                 Good to see you. What&apos;s next?
               </h2>
