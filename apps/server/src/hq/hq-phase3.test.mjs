@@ -167,6 +167,7 @@ function makeTempEnv(opts = {}) {
     lockManager,
     approvalService,
     orchestrator,
+    sfClient: opts.sfClient,
     countActiveTurns: () => 0,
   });
 
@@ -220,6 +221,7 @@ test("HqMcpServer enforces strict role-scoped tool lists and rejects cross-role 
       "hq_get_runbook",
       "hq_mark_pending_restart",
       "hq_report_deploy",
+      "hq_run_verify",
       "hq_update_runbook",
     ]);
 
@@ -942,6 +944,104 @@ test("Security & Isolation regressions: attachment ownership, cross-node MCP/HTT
     assert.equal(patched.compactTokenThreshold, 120_000);
   } finally {
     for (const d of createdAttachDirs) fs.rmSync(d, { recursive: true, force: true });
+    env.cleanup();
+  }
+});
+
+test("HqMcpServer hq_run_verify runs safe --verify-only, rejects unsafe script & cross-node, and falls back to git read-only", async () => {
+  const execCalls = [];
+  const env = makeTempEnv({
+    sfClient: {
+      async exec(nodeId, command, cwd, timeoutMs) {
+        execCalls.push({ nodeId, command, cwd, timeoutMs });
+        if (command.includes("--verify-only")) {
+          return {
+            exitCode: 0,
+            output: JSON.stringify({ ok: true, service: "active", httpStatus: 200 }),
+          };
+        }
+        return {
+          exitCode: 0,
+          output: "## main...origin/main\nabc1234\nabc1234\n",
+        };
+      },
+    },
+  });
+  try {
+    const devopsCtx = {
+      role: "devops",
+      sessionId: "s-ops-verify",
+      turnId: "t-ops-1",
+      projectId: env.project.id,
+      nodeId: env.project.nodeId,
+    };
+
+    // 1. Default token-studio runbook runs `node scripts/deploy.mjs --verify-only`
+    const okRes = await env.mcpServer.invokeTool(devopsCtx, "hq_run_verify", {
+      projectId: env.project.id,
+    });
+    assert.equal(okRes.isError, false);
+    const okPayload = JSON.parse(okRes.content[0].text);
+    assert.equal(okPayload.ok, true);
+    assert.equal(okPayload.exitCode, 0);
+    assert.equal(okPayload.command, "node scripts/deploy.mjs --verify-only");
+    assert.deepEqual(okPayload.parsed, { ok: true, service: "active", httpStatus: 200 });
+    assert.equal(okPayload.activeTurnsCount, 0);
+    assert.equal(okPayload.lock, null);
+    assert.deepEqual(execCalls[0], {
+      nodeId: env.project.nodeId,
+      command: "node scripts/deploy.mjs --verify-only",
+      cwd: env.project.path,
+      timeoutMs: 45_000,
+    });
+
+    // 2. Cross-node verify is rejected before calling sfClient.exec
+    const crossNodeRes = await env.mcpServer.invokeTool(
+      { ...devopsCtx, nodeId: "vps-other" },
+      "hq_run_verify",
+      { projectId: env.project.id },
+    );
+    assert.equal(crossNodeRes.isError, true);
+    assert.match(crossNodeRes.content[0].text, /belongs to node/);
+    assert.equal(execCalls.length, 1);
+
+    // 3. Unsafe deployScript values are rejected without calling sfClient.exec
+    for (const badScript of [
+      "node scripts/deploy.mjs; rm -rf /",
+      "../evil.sh",
+      "/abs/path.sh",
+    ]) {
+      env.repo.upsertProjectRunbook({
+        projectId: env.project.id,
+        deployScript: badScript,
+        runbookMarkdown: "test",
+        requireRestartGlobs: [],
+        webOnlyGlobs: [],
+      });
+      const badRes = await env.mcpServer.invokeTool(devopsCtx, "hq_run_verify", {
+        projectId: env.project.id,
+      });
+      assert.equal(badRes.isError, true, `expected rejection for ${badScript}`);
+      assert.equal(execCalls.length, 1);
+    }
+
+    // 4. Null deployScript falls back to safe read-only git command
+    env.repo.upsertProjectRunbook({
+      projectId: env.project.id,
+      deployScript: null,
+      runbookMarkdown: "no script",
+      requireRestartGlobs: [],
+      webOnlyGlobs: [],
+    });
+    const fallbackRes = await env.mcpServer.invokeTool(devopsCtx, "hq_run_verify", {
+      projectId: env.project.id,
+    });
+    assert.equal(fallbackRes.isError, false);
+    const fbPayload = JSON.parse(fallbackRes.content[0].text);
+    assert.equal(fbPayload.ok, true);
+    assert.match(fbPayload.command, /^git status --short --branch/);
+    assert.equal(execCalls.length, 2);
+  } finally {
     env.cleanup();
   }
 });

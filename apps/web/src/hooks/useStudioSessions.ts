@@ -314,6 +314,23 @@ export function useStudioSessions(
   const hqPendingApprovalIdsRef = useRef<Set<string>>(new Set());
   const hqApprovalsSeqRef = useRef(0);
   const [hqPendingApprovalsCount, setHqPendingApprovalsCount] = useState(0);
+  const sessionCacheRef = useRef<Map<string, SessionDetail>>(new Map());
+  const prefetchInFlightRef = useRef<Set<string>>(new Set());
+  const putSessionCache = useCallback((detail: SessionDetail) => {
+    const cache = sessionCacheRef.current;
+    if (cache.has(detail.id)) cache.delete(detail.id);
+    cache.set(detail.id, detail);
+    if (cache.size > 15) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeSession && activeSession.id !== DRAFT_SESSION_ID) {
+      putSessionCache(activeSession);
+    }
+  }, [activeSession, putSessionCache]);
 
   // Per-session prompt drafts, attached editor context, and pending file uploads
   const [drafts, setDrafts] = useState<Record<string, string>>({});
@@ -468,7 +485,7 @@ export function useStudioSessions(
   const refreshLists = useCallback(async () => {
     const [projRes, sessRes, healthRes] = await Promise.all([
       api.listProjects(),
-      api.listSessions({ view: "all", limit: 300 }),
+      api.listSessions({ view: "all", nodeId: workspaceNodeId, limit: 300 }),
       api.health(),
     ]);
     projectsRef.current = projRes.projects;
@@ -501,18 +518,25 @@ export function useStudioSessions(
   }, []);
 
   const loadSessionDetail = useCallback(
-    async (sessionId: string) => {
+    async (sessionId: string, opts?: { background?: boolean; silentError?: boolean }) => {
+      const background = Boolean(opts?.background);
       fetchAbortRef.current?.abort();
       const ac = new AbortController();
       fetchAbortRef.current = ac;
 
       hydratingSessionIdRef.current = sessionId;
       hydrationBufferRef.current = [];
-      cancelOlderTurnsLoad();
-      setLoadingSession(true);
+      if (!background) {
+        cancelOlderTurnsLoad();
+        setLoadingSession(true);
+      }
 
       try {
-        const res = await api.getSession(sessionId, ac.signal, { turnLimit: INITIAL_TURN_LIMIT });
+        const res = await api.getSession(sessionId, ac.signal, {
+          turnLimit: INITIAL_TURN_LIMIT,
+          compactTools: true,
+          includeMeta: true,
+        });
         if (ac.signal.aborted || activeSessionIdRef.current !== sessionId) return;
 
         if (res.agyRuntime !== undefined) {
@@ -585,86 +609,145 @@ export function useStudioSessions(
           };
         }
 
+        putSessionCache(hydrated);
         setActiveSession(hydrated);
         sendNowSeqRef.current[sessionId] = (sendNowSeqRef.current[sessionId] ?? 0) + 1;
         setPendingSendNowBySession((prev) => ({
           ...prev,
           [sessionId]: hydrated.pendingSendNow ?? null,
         }));
-        void api
-          .listQueue(sessionId)
-          .then((r) => {
-            if (!ac.signal.aborted) {
-              setQueueBySession((prev) => ({ ...prev, [sessionId]: r.items }));
-            }
-          })
-          .catch(() => {});
-        void api
-          .listSessionTodos(sessionId)
-          .then((r) => {
-            if (!ac.signal.aborted) {
-              setTodosBySession((prev) => ({ ...prev, [sessionId]: r.items }));
-            }
-          })
-          .catch(() => {});
-        void api
-          .listSessionTasks(sessionId)
-          .then((r) => {
-            if (!ac.signal.aborted) {
-              setTasksBySession((prev) => ({ ...prev, [sessionId]: r.tasks }));
-              setSchedulesBySession((prev) => ({ ...prev, [sessionId]: r.schedules }));
-              setWakeupPausedBySession((prev) => ({ ...prev, [sessionId]: r.wakeupPaused }));
-            }
-          })
-          .catch(() => {});
-        if (hydrated.sessionType !== "sub") {
-          const reqSeq = (subagentsReqSeqRef.current[sessionId] =
-            (subagentsReqSeqRef.current[sessionId] ?? 0) + 1);
+
+        if (res.queue !== undefined) {
+          setQueueBySession((prev) => ({ ...prev, [sessionId]: res.queue! }));
+        } else {
           void api
-            .listSubagents(sessionId)
+            .listQueue(sessionId)
             .then((r) => {
-              if (!ac.signal.aborted && subagentsReqSeqRef.current[sessionId] === reqSeq) {
-                subagentsLoadedRef.current.add(sessionId);
-                const merged = mergeSubagentLists(
-                  r.subagents,
-                  subagentsBySessionRef.current[sessionId] ?? [],
-                );
-                subagentsBySessionRef.current = {
-                  ...subagentsBySessionRef.current,
-                  [sessionId]: merged,
-                };
-                const runningCount = merged.filter(
-                  (s) => s.status === "running" || s.status === "queued",
-                ).length;
-                setSubagentsBySession((prev) => ({ ...prev, [sessionId]: merged }));
-                setAllSessions((ss) =>
-                  ss.map((s) =>
-                    s.id === sessionId
-                      ? { ...s, subagentCount: merged.length, runningSubagentCount: runningCount }
-                      : s,
-                  ),
-                );
-                setActiveSession((act) =>
-                  act && act.id === sessionId
-                    ? { ...act, subagentCount: merged.length, runningSubagentCount: runningCount }
-                    : act,
-                );
+              if (!ac.signal.aborted) {
+                setQueueBySession((prev) => ({ ...prev, [sessionId]: r.items }));
               }
             })
             .catch(() => {});
         }
+        if (res.todos !== undefined) {
+          setTodosBySession((prev) => ({ ...prev, [sessionId]: res.todos! }));
+        } else {
+          void api
+            .listSessionTodos(sessionId)
+            .then((r) => {
+              if (!ac.signal.aborted) {
+                setTodosBySession((prev) => ({ ...prev, [sessionId]: r.items }));
+              }
+            })
+            .catch(() => {});
+        }
+        if (res.tasks !== undefined || res.schedules !== undefined || res.wakeupPaused !== undefined) {
+          if (res.tasks !== undefined) {
+            setTasksBySession((prev) => ({ ...prev, [sessionId]: res.tasks! }));
+          }
+          if (res.schedules !== undefined) {
+            setSchedulesBySession((prev) => ({ ...prev, [sessionId]: res.schedules! }));
+          }
+          if (res.wakeupPaused !== undefined) {
+            setWakeupPausedBySession((prev) => ({ ...prev, [sessionId]: res.wakeupPaused ?? null }));
+          }
+        } else {
+          void api
+            .listSessionTasks(sessionId)
+            .then((r) => {
+              if (!ac.signal.aborted) {
+                setTasksBySession((prev) => ({ ...prev, [sessionId]: r.tasks }));
+                setSchedulesBySession((prev) => ({ ...prev, [sessionId]: r.schedules }));
+                setWakeupPausedBySession((prev) => ({ ...prev, [sessionId]: r.wakeupPaused }));
+              }
+            })
+            .catch(() => {});
+        }
+        if (hydrated.sessionType !== "sub") {
+          const applySubagents = (incoming: SubagentSummary[]) => {
+            subagentsLoadedRef.current.add(sessionId);
+            const merged = mergeSubagentLists(
+              incoming,
+              subagentsBySessionRef.current[sessionId] ?? [],
+            );
+            subagentsBySessionRef.current = {
+              ...subagentsBySessionRef.current,
+              [sessionId]: merged,
+            };
+            const runningCount = merged.filter(
+              (s) => s.status === "running" || s.status === "queued",
+            ).length;
+            setSubagentsBySession((prev) => ({ ...prev, [sessionId]: merged }));
+            setAllSessions((ss) =>
+              ss.map((s) =>
+                s.id === sessionId
+                  ? { ...s, subagentCount: merged.length, runningSubagentCount: runningCount }
+                  : s,
+              ),
+            );
+            setActiveSession((act) =>
+              act && act.id === sessionId
+                ? { ...act, subagentCount: merged.length, runningSubagentCount: runningCount }
+                : act,
+            );
+          };
+          if (res.subagents !== undefined) {
+            applySubagents(res.subagents);
+          } else {
+            const reqSeq = (subagentsReqSeqRef.current[sessionId] =
+              (subagentsReqSeqRef.current[sessionId] ?? 0) + 1);
+            void api
+              .listSubagents(sessionId)
+              .then((r) => {
+                if (!ac.signal.aborted && subagentsReqSeqRef.current[sessionId] === reqSeq) {
+                  applySubagents(r.subagents);
+                }
+              })
+              .catch(() => {});
+          }
+        }
       } catch (err) {
         if ((err as Error).name === "AbortError") return;
-        hydratingSessionIdRef.current = null;
-        hydrationBufferRef.current = [];
-        onToast(err instanceof Error ? err.message : "Failed to load session", "error");
+        if (hydratingSessionIdRef.current === sessionId) {
+          hydratingSessionIdRef.current = null;
+          hydrationBufferRef.current = [];
+        }
+        if (!background && !opts?.silentError) {
+          onToast(err instanceof Error ? err.message : "Failed to load session", "error");
+        }
       } finally {
-        if (!ac.signal.aborted) {
+        if (!background && !ac.signal.aborted) {
           setLoadingSession(false);
         }
       }
     },
-    [cancelOlderTurnsLoad, onToast],
+    [cancelOlderTurnsLoad, onToast, putSessionCache],
+  );
+
+  const prefetchSession = useCallback(
+    (sessionId: string) => {
+      if (!sessionId || sessionId === DRAFT_SESSION_ID || sessionId === activeSessionIdRef.current) {
+        return;
+      }
+      if (sessionCacheRef.current.has(sessionId) || prefetchInFlightRef.current.has(sessionId)) {
+        return;
+      }
+      prefetchInFlightRef.current.add(sessionId);
+      void api
+        .getSession(sessionId, undefined, {
+          turnLimit: INITIAL_TURN_LIMIT,
+          compactTools: true,
+          includeMeta: true,
+        })
+        .then((res) => {
+          putSessionCache(res.session);
+        })
+        .catch(() => {})
+        .finally(() => {
+          prefetchInFlightRef.current.delete(sessionId);
+        });
+    },
+    [putSessionCache],
   );
 
   const loadOlderTurns = useCallback(async () => {
@@ -687,6 +770,7 @@ export function useStudioSessions(
         earliestSeq,
         OLDER_TURN_PAGE_SIZE,
         ac.signal,
+        { compactTools: true },
       );
       if (ac.signal.aborted || olderTurnsSeqRef.current !== reqSeq) return;
       setActiveSession((prev) => {
@@ -734,13 +818,21 @@ export function useStudioSessions(
           delete next[sessionId];
           return next;
         });
-        void loadSessionDetail(sessionId);
+        const cached = sessionCacheRef.current.get(sessionId);
+        if (cached) {
+          putSessionCache(cached);
+          setActiveSession(cached);
+          setLoadingSession(false);
+          void loadSessionDetail(sessionId, { background: true });
+        } else {
+          void loadSessionDetail(sessionId);
+        }
       } else {
         sessionStorage.removeItem(storageKey);
         setActiveSession(null);
       }
     },
-    [cancelOlderTurnsLoad, loadSessionDetail, storageKey],
+    [cancelOlderTurnsLoad, loadSessionDetail, putSessionCache, storageKey],
   );
 
   useEffect(() => {
@@ -750,20 +842,34 @@ export function useStudioSessions(
     });
   }, [activeSessionId, activeSession?.activeTurnId, activeSession?.turns.length]);
 
-  // Initial load
+  // Initial load (parallelize stored session detail with sidebar lists)
   useEffect(() => {
     let active = true;
-    void refreshLists()
-      .then(async ({ sessions: loaded }) => {
-        if (!active) return;
-        if (explicitSelectionRef.current) return;
-        const stored = sessionStorage.getItem(storageKey);
+    const stored = sessionStorage.getItem(storageKey);
+    const startedStored = Boolean(stored && !explicitSelectionRef.current);
+    let detailPromise: Promise<void> | null = null;
+    if (startedStored && stored) {
+      activeSessionIdRef.current = stored;
+      setActiveSessionId(stored);
+      detailPromise = loadSessionDetail(stored, { silentError: true }).catch(() => {});
+    }
+    void Promise.all([refreshLists(), detailPromise ?? Promise.resolve()])
+      .then(async ([{ sessions: loaded }]) => {
+        if (!active || explicitSelectionRef.current) return;
+        const storedValid = Boolean(stored && loaded.some((s) => s.id === stored));
+        if (startedStored && storedValid) return;
         const target =
-          (stored && loaded.some((s) => s.id === stored) ? stored : loaded[0]?.id) ?? null;
+          (storedValid && stored ? stored : loaded[0]?.id) ?? null;
         if (target) {
-          activeSessionIdRef.current = target;
-          setActiveSessionId(target);
-          await loadSessionDetail(target);
+          if (target !== activeSessionIdRef.current) {
+            activeSessionIdRef.current = target;
+            setActiveSessionId(target);
+            await loadSessionDetail(target);
+          }
+        } else if (startedStored) {
+          activeSessionIdRef.current = null;
+          setActiveSessionId(null);
+          setActiveSession(null);
         }
       })
       .catch((err) => {
@@ -1952,6 +2058,7 @@ export function useStudioSessions(
   const deleteSession = useCallback(
     async (sessionId: string) => {
       await api.deleteSession(sessionId);
+      sessionCacheRef.current.delete(sessionId);
       setAllSessions((prev) => prev.filter((s) => s.id !== sessionId));
       if (activityRef.current[sessionId] !== undefined) {
         const next = { ...activityRef.current };
@@ -2932,6 +3039,7 @@ export function useStudioSessions(
     cancelScheduledJob,
     resumeSessionWakeups,
     selectSession,
+    prefetchSession,
     loadOlderTurns,
     createConversation,
     createProjectChat,

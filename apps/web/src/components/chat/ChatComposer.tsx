@@ -2743,7 +2743,7 @@ export const ChatComposer = memo(function ChatComposer({
           className={`p-0.5 sm:p-1 rounded-[20px] sm:rounded-[24px] border-2 transition-[border-color,background-color,box-shadow] duration-150 ${
             dragActive
               ? "border-amber-300/70 bg-amber-300/[0.05] ring-2 ring-amber-300/20 focus-within:ring-agy-accent/40 focus-within:border-amber-200"
-              : "border-sky-300/35 bg-sky-300/[0.03] shadow-[0_0_22px_rgba(56,150,255,0.12)] focus-within:border-sky-200/55 focus-within:bg-sky-200/[0.02] focus-within:shadow-[0_0_26px_rgba(56,150,255,0.18)]"
+              : "border-sky-300/35 bg-sky-300/[0.03] shadow-[0_0_22px_rgba(56,150,255,0.12)] focus-within:border-sky-400/75 focus-within:bg-sky-400/[0.05] focus-within:shadow-[0_0_34px_rgba(56,150,255,0.30)]"
           }`}
         >
           {canSwitchProject && (

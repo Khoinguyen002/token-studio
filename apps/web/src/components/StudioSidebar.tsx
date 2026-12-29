@@ -61,6 +61,7 @@ interface StudioSidebarProps {
   unreadMap: Record<string, UnreadStatus>;
   activityMap: Record<string, number>;
   onSelectSession: (id: string) => void;
+  onPrefetchSession?: (id: string) => void;
   onCreateConversation: () => Promise<void>;
   onCreateProjectChat: (projectId: string) => Promise<void>;
   onOpenAddProject: () => void;
@@ -224,6 +225,7 @@ export function StudioSidebar({
   unreadMap,
   activityMap,
   onSelectSession,
+  onPrefetchSession,
   onCreateConversation,
   onCreateProjectChat,
   onOpenAddProject,
@@ -257,6 +259,14 @@ export function StudioSidebar({
   const menuRef = useRef<HTMLDivElement | null>(null);
   const [workspaceMenuOpen, setWorkspaceMenuOpen] = useState(false);
   const workspaceMenuRef = useRef<HTMLDivElement | null>(null);
+  const prefetchTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    return () => {
+      if (prefetchTimerRef.current !== null) {
+        window.clearTimeout(prefetchTimerRef.current);
+      }
+    };
+  }, []);
   const workspaceNode = nodes.find((n) => n.id === workspaceNodeId) ?? null;
   const workspaceLabel = workspaceNode?.name ?? workspaceNodeId;
 
@@ -657,6 +667,22 @@ export function StudioSidebar({
           onClick={() => {
             onSelectSession(s.id);
             onCloseMobile?.();
+          }}
+          onMouseEnter={() => {
+            if (!onPrefetchSession || isActive) return;
+            if (prefetchTimerRef.current !== null) {
+              window.clearTimeout(prefetchTimerRef.current);
+            }
+            prefetchTimerRef.current = window.setTimeout(() => {
+              prefetchTimerRef.current = null;
+              onPrefetchSession(s.id);
+            }, 150);
+          }}
+          onMouseLeave={() => {
+            if (prefetchTimerRef.current !== null) {
+              window.clearTimeout(prefetchTimerRef.current);
+              prefetchTimerRef.current = null;
+            }
           }}
         >
           <span className="flex-1 min-w-0">

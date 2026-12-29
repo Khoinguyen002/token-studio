@@ -2183,6 +2183,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
         unreadMap={studio.unreadMap}
         activityMap={studio.activityMap}
         onSelectSession={(id) => studio.selectSession(id)}
+        onPrefetchSession={(id) => studio.prefetchSession(id)}
         onCreateConversation={async () => {
           try {
             await studio.createConversation(resolveNewChatDefaults(null));

@@ -403,6 +403,7 @@ export class HqApprovalService {
         files: approval.payload.files.length > 0 ? approval.payload.files : undefined,
         commitMessage: approval.payload.commitMessage,
         notes: approval.payload.notes,
+        hqTaskId: task.id,
         approvedByOwner: true,
       });
 

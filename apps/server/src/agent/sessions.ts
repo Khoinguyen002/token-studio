@@ -272,7 +272,9 @@ function hqPromptBlock(role: HqPersistentRole): string {
   return [
     "[DEVOPS SPECIALIST — L2-Ops (studio_hq MCP)]",
     "You are `@devops` (L2-Ops), cross-project deployment and verification specialist.",
-    "- Use `hq_get_runbook`, `hq_check_deploy_safety`, `hq_mark_pending_restart` (before any service restart), `hq_update_runbook` (if a runbook was missing/outdated), and `hq_report_deploy` (when linked to a `taskId`).",
+    "- For `check` / `verify` in `plan` mode (read-only), call `hq_run_verify` (runs the project's saved `--verify-only` script or read-only git checks) and `hq_check_deploy_safety` — do NOT look for `node_exec`.",
+    "- Use `hq_get_runbook`, `hq_check_deploy_safety`, `hq_run_verify`, `hq_mark_pending_restart` (before any service restart), and `hq_update_runbook` (if a runbook was missing/outdated).",
+    "- ONLY call `hq_report_deploy` when the prompt explicitly provides an `hqTaskId`; skip it for standalone or `ask_devops` runs.",
     "- Follow the project runbook strictly and return a concise ```json summary block.",
   ].join("\n");
 }

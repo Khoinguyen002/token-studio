@@ -606,7 +606,7 @@ export function parseToolEditInfo(tool: StoredToolTrace, workDir: string): ToolE
   let fallbackAdded = 0;
   let fallbackRemoved = 0;
 
-  if (inputObj) {
+  if (inputObj && !tool.detailsTruncated) {
     if (Array.isArray(inputObj.edits)) {
       for (const item of inputObj.edits) {
         if (!item || typeof item !== "object") continue;
@@ -649,11 +649,15 @@ export function parseToolEditInfo(tool: StoredToolTrace, workDir: string): ToolE
   const added =
     typeof diffObj?.added === "number" && Number.isFinite(diffObj.added)
       ? diffObj.added
-      : fallbackAdded;
+      : tool.diffStats !== undefined
+        ? tool.diffStats.added
+        : fallbackAdded;
   const removed =
     typeof diffObj?.removed === "number" && Number.isFinite(diffObj.removed)
       ? diffObj.removed
-      : fallbackRemoved;
+      : tool.diffStats !== undefined
+        ? tool.diffStats.removed
+        : fallbackRemoved;
   const startLine =
     typeof diffObj?.startLine === "number" && Number.isFinite(diffObj.startLine)
       ? diffObj.startLine

@@ -244,11 +244,11 @@ const DEVOPS_TOOL_DEFINITIONS = [
   {
     name: "ask_devops",
     description:
-      "Delegate deploy, pre-deploy check, or prod verification for the active project to the persistent @devops agent (uses the saved project runbook / deploy script instead of cold-starting a subagent). action='deploy' ALWAYS requires explicit user approval even in Sandbox mode. Read-only action='check'/'verify' runs without modal approval.",
+      "Delegate deploy, pre-deploy check, or prod verification for the active project to the persistent @devops agent (uses the saved project runbook / deploy script instead of cold-starting a subagent). action='deploy' ALWAYS requires explicit user approval even in Sandbox mode AND requires BOTH non-empty 'files' and 'commitMessage'. Long runs (>20s) return status='running' with a 'jobId' instead of timing out — poll with ask_devops({ action: 'status', jobId }) until finished (do NOT re-call deploy). Read-only action='check'/'verify'/'status' runs without modal approval.",
     inputSchema: withLeaseToken({
       type: "object",
       properties: {
-        action: { type: "string", enum: ["deploy", "check", "verify"] },
+        action: { type: "string", enum: ["deploy", "check", "verify", "status"] },
         files: {
           type: "array",
           items: { type: "string" },
@@ -262,6 +262,20 @@ const DEVOPS_TOOL_DEFINITIONS = [
         notes: {
           type: "string",
           description: "Optional brief context for @devops.",
+        },
+        instructions: {
+          type: "string",
+          description: "Alias of 'notes' for brief context passed to @devops.",
+        },
+        jobId: {
+          type: "string",
+          description: "Optional @devops jobId to poll when action='status'.",
+        },
+        waitSeconds: {
+          type: "integer",
+          minimum: 1,
+          maximum: 20,
+          description: "Max seconds to wait inline (1..20) before returning status='running' so the client never times out.",
         },
       },
       required: ["action"],
@@ -905,10 +919,13 @@ const ListSubagentModelsArgs = z.object({
   refresh: z.boolean().optional(),
 });
 const AskDevOpsArgs = z.object({
-  action: z.enum(["deploy", "check", "verify"]),
+  action: z.enum(["deploy", "check", "verify", "status"]),
   files: z.array(z.string().trim().min(1).max(500)).max(100).optional(),
   commitMessage: z.string().trim().min(1).max(200).optional(),
   notes: z.string().trim().max(4_000).optional(),
+  instructions: z.string().trim().max(4_000).optional(),
+  jobId: z.string().trim().min(1).max(120).optional(),
+  waitSeconds: z.number().int().min(1).max(20).optional(),
 });
 const SpawnSubagentArgs = z.object({
   role: z.string().trim().min(1).max(60),
@@ -7928,9 +7945,51 @@ export class MuseService {
           return errOut("ask_devops requires a project session bound to a remote node.");
         }
         const parsed = AskDevOpsArgs.safeParse(rawArgs);
-        if (!parsed.success) return errOut("Invalid args for ask_devops.");
+        if (!parsed.success) {
+          return errOut(
+            `Invalid args for ask_devops: ${parsed.error.issues.map((i) => `${i.path.join(".") || "args"}: ${i.message}`).join("; ")}`,
+          );
+        }
         if (lease.signal.aborted) return errOut("Muse lease aborted.");
         if (isSuspectBlockedNow()) return errOut(SUSPECT_BLOCKED_ERR);
+
+        const callStartedAt = Date.now();
+        const mergedNotes = parsed.data.notes || parsed.data.instructions || undefined;
+        const maxInlineWaitMs = Math.min(parsed.data.waitSeconds ?? 18, 20) * 1_000;
+
+        if (parsed.data.action === "status") {
+          const targetJob = parsed.data.jobId
+            ? this.hqDevOpsRunner.getJob(parsed.data.jobId)
+            : this.hqDevOpsRunner.getLatestJobForProject(lease.projectId);
+          if (parsed.data.jobId && (!targetJob || targetJob.projectId !== lease.projectId)) {
+            return errOut(`@devops job not found for this project: ${parsed.data.jobId}`);
+          }
+          if (!targetJob) {
+            return mcpToolOk({
+              ok: true,
+              status: "idle",
+              summary: "No active or recent @devops job for this project.",
+            });
+          }
+          const snap =
+            targetJob.status === "running"
+              ? (await this.hqDevOpsRunner.waitJob(
+                  targetJob.jobId,
+                  Math.min(parsed.data.waitSeconds ?? 15, 20) * 1_000,
+                )) ?? targetJob
+              : targetJob;
+          return mcpToolOk(
+            redactObjectDeep(
+              snap.status === "running"
+                ? {
+                    ...snap,
+                    nextStep: `Call ask_devops({ action: "status", jobId: "${snap.jobId}" }) to keep polling until completion.`,
+                  }
+                : snap,
+              this.redactContext,
+            ),
+          );
+        }
 
         const files = parsed.data.files ?? [];
         for (const f of files) {
@@ -7945,11 +8004,26 @@ export class MuseService {
               "Muse plan mode (read-only) cannot deploy. Switch the session to Sandbox/Accept Edits mode first.",
             );
           }
-          if (files.length === 0) {
-            return errOut("ask_devops action='deploy' requires non-empty files list.");
+          const missing: string[] = [];
+          if (files.length === 0) missing.push("files (non-empty array of relative file paths)");
+          if (!parsed.data.commitMessage) missing.push("commitMessage (Conventional Commit string)");
+          if (missing.length > 0) {
+            return errOut(
+              `ask_devops action='deploy' is missing required field(s): ${missing.join(", ")}. Example: { action: "deploy", files: ["apps/web/src/App.tsx"], commitMessage: "feat(web): update UI", notes: "optional context" }`,
+            );
           }
-          if (!parsed.data.commitMessage) {
-            return errOut("ask_devops action='deploy' requires commitMessage.");
+          const activeJob = this.hqDevOpsRunner.getActiveJobForProject(lease.projectId);
+          if (activeJob) {
+            return mcpToolOk(
+              redactObjectDeep(
+                {
+                  ...activeJob,
+                  alreadyRunning: true,
+                  nextStep: `Call ask_devops({ action: "status", jobId: "${activeJob.jobId}" }) instead of starting a duplicate deploy.`,
+                },
+                this.redactContext,
+              ),
+            );
           }
           const approvalDetails = [
             `Project: ${lease.projectName}`,
@@ -7957,7 +8031,7 @@ export class MuseService {
             `Commit: ${parsed.data.commitMessage}`,
             `Files (${files.length}):`,
             ...files.map((f) => `- ${f}`),
-            ...(parsed.data.notes ? ["", `Notes: ${parsed.data.notes}`] : []),
+            ...(mergedNotes ? ["", `Notes: ${mergedNotes}`] : []),
           ].join("\n");
           // Always require explicit human approval for Muse-initiated deploy, even in Sandbox mode.
           const approved = await this.enqueueApproval(
@@ -7977,18 +8051,62 @@ export class MuseService {
         if (isSuspectBlockedNow()) return errOut(SUSPECT_BLOCKED_ERR);
 
         try {
-          const res = await this.hqDevOpsRunner.dispatch({
+          if (parsed.data.action !== "deploy") {
+            const activeJob = this.hqDevOpsRunner.getActiveJobForProject(lease.projectId);
+            if (activeJob) {
+              const waited =
+                (await this.hqDevOpsRunner.waitJob(activeJob.jobId, Math.min(15_000, maxInlineWaitMs))) ??
+                activeJob;
+              if (waited.status === "running") {
+                return mcpToolOk(
+                  redactObjectDeep(
+                    {
+                      ...waited,
+                      alreadyRunning: true,
+                      summary: `@devops đang bận chạy tác vụ trước đó (${waited.action}). Gọi ask_devops(action='status', jobId='${waited.jobId}') để theo dõi.`,
+                      nextStep: `Call ask_devops({ action: "status", jobId: "${waited.jobId}" }) until finished.`,
+                    },
+                    this.redactContext,
+                  ),
+                );
+              }
+            }
+          }
+
+          const started = this.hqDevOpsRunner.startJob({
             projectId: lease.projectId,
             action: parsed.data.action,
             files: files.length > 0 ? files : undefined,
             commitMessage: parsed.data.commitMessage ? this.sanitizeMsg(parsed.data.commitMessage) : undefined,
-            notes: parsed.data.notes ? this.sanitizeMsg(parsed.data.notes) : undefined,
+            notes: mergedNotes ? this.sanitizeMsg(mergedNotes) : undefined,
             callerSessionId: lease.sessionId,
             callerTurnId: lease.turnId,
             fromMuse: true,
             approvedByOwner: parsed.data.action === "deploy",
           });
-          return mcpToolOk(redactObjectDeep(res, this.redactContext));
+
+          const remainingWaitMs = Math.max(0, 20_000 - (Date.now() - callStartedAt));
+          const finalSnap =
+            started.alreadyRunning && started.job.status === "running"
+              ? started.job
+              : remainingWaitMs >= 2_000
+                ? (await this.hqDevOpsRunner.waitJob(
+                    started.job.jobId,
+                    Math.min(remainingWaitMs, maxInlineWaitMs),
+                  )) ?? started.job
+                : started.job;
+
+          return mcpToolOk(
+            redactObjectDeep(
+              finalSnap.status === "running"
+                ? {
+                    ...finalSnap,
+                    nextStep: `Still running — poll with ask_devops({ action: "status", jobId: "${finalSnap.jobId}" }) instead of re-calling ${parsed.data.action}.`,
+                  }
+                : finalSnap,
+              this.redactContext,
+            ),
+          );
         } catch (err) {
           return errOut(err instanceof Error ? err.message : String(err));
         }

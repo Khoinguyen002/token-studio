@@ -69,6 +69,8 @@ export interface StoredToolTrace {
   isError?: boolean;
   startedAt?: number;
   finishedAt?: number;
+  detailsTruncated?: boolean;
+  diffStats?: { added: number; removed: number };
 }
 
 export interface StoredPermissionEvent {

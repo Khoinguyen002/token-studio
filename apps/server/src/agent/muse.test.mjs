@@ -3384,3 +3384,194 @@ test("muse: Planner and Sandbox modeInstruction and subagent tool descriptions i
     await service.closeAll();
   }
 });
+
+test("muse ask_devops: combined deploy validation, instructions alias, async status polling, and anti-SESSION_BUSY", async () => {
+  const startCalls = [];
+  const jobs = new Map();
+  let jobSeq = 0;
+  let releaseJob;
+  let jobGate = new Promise((resolve) => {
+    releaseJob = resolve;
+  });
+
+  const fakeDevOpsRunner = {
+    getJob(id) {
+      return jobs.get(id) ?? null;
+    },
+    getActiveJobForProject(projectId) {
+      for (const j of jobs.values()) {
+        if (j.projectId === projectId && j.status === "running") return j;
+      }
+      return null;
+    },
+    getLatestJobForProject(projectId) {
+      let latest = null;
+      for (const j of jobs.values()) {
+        if (j.projectId === projectId && (!latest || j.startedAt > latest.startedAt)) latest = j;
+      }
+      return latest;
+    },
+    startJob(input) {
+      const existing = this.getActiveJobForProject(input.projectId);
+      if (existing) return { started: false, alreadyRunning: true, job: { ...existing, alreadyRunning: true } };
+      startCalls.push(input);
+      const jobId = `job-${++jobSeq}`;
+      const job = {
+        ok: true,
+        jobId,
+        projectId: input.projectId,
+        action: input.action,
+        devopsSessionId: "s-devops",
+        turnId: `t-ops-${jobSeq}`,
+        status: "running",
+        startedAt: Date.now() + jobSeq,
+        elapsedMs: 10,
+        summary: "Running...",
+      };
+      jobs.set(jobId, job);
+      void jobGate.then(() => {
+        job.status = "completed";
+        job.sha = "abc9876";
+        job.restarted = false;
+        job.summary = "Deploy done";
+        job.finishedAt = Date.now();
+      });
+      return { started: true, alreadyRunning: false, job: { ...job } };
+    },
+    async waitJob(jobId, timeoutMs) {
+      const job = jobs.get(jobId);
+      if (!job) return null;
+      if (job.status !== "running" || timeoutMs <= 0) return { ...job };
+      await new Promise((r) => setTimeout(r, Math.min(timeoutMs, 25)));
+      return { ...job };
+    },
+  };
+
+  let turnHook = null;
+  const service = new MuseService({
+    transport: {
+      isConnected: () => true,
+      async reload() {},
+      async test() { return { ok: true, vmIdPrefix: "aa", latencyMs: 10, error: null }; },
+      async runTurn(req, cb) {
+        cb.onThread?.(req.turnId);
+        if (turnHook) return turnHook(req, cb);
+        return { threadId: req.turnId, text: "ok" };
+      },
+      close() {},
+    },
+    token: INITIAL_TOKEN,
+    authConfig: { cookie: "hatch_sess=test_cookie_value_123456", proxyUrl: "", nodeId: "n" },
+    allowedHostSet: new Set([HOST]),
+    hqDevOpsRunner: fakeDevOpsRunner,
+  });
+  const app = new Hono();
+  service.registerApiRoutes(app);
+  app.all("/muse-mcp", (c) => service.handleMcpRequest(c));
+  const mcpCall = (body) =>
+    app.request("/muse-mcp", {
+      method: "POST",
+      headers: { host: HOST, "content-type": "application/json", authorization: `Bearer ${INITIAL_TOKEN}` },
+      body: JSON.stringify(body),
+    });
+
+  try {
+    turnHook = async (req) => {
+      const lt = /leaseToken:\s*([a-f0-9]{32})/.exec(req.prompt)[1];
+
+      // 1. Combined deploy validation reports BOTH missing files and commitMessage in one call
+      const missingRes = await (
+        await mcpCall({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "ask_devops", arguments: { leaseToken: lt, action: "deploy" } },
+        })
+      ).json();
+      assert.equal(missingRes.result.isError, true);
+      assert.match(missingRes.result.content[0].text, /files/);
+      assert.match(missingRes.result.content[0].text, /commitMessage/);
+      assert.match(missingRes.result.content[0].text, /Example:/);
+
+      // 2. instructions alias maps cleanly to notes; async job returns running + jobId
+      const checkOk = await (
+        await mcpCall({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "ask_devops",
+            arguments: {
+              leaseToken: lt,
+              action: "check",
+              instructions: "kiểm tra bundle hiện tại",
+              waitSeconds: 1,
+            },
+          },
+        })
+      ).json();
+      assert.equal(checkOk.result.isError, false);
+      const startedPayload = JSON.parse(checkOk.result.content[0].text);
+      assert.equal(startedPayload.status, "running");
+      assert.equal(startedPayload.jobId, "job-1");
+      assert.match(startedPayload.nextStep, /action: "status"/);
+      assert.equal(startCalls[0].notes, "kiểm tra bundle hiện tại");
+
+      // 3. Anti-SESSION_BUSY: calling verify while job-1 is running returns alreadyRunning instead of error
+      const verifyBusy = await (
+        await mcpCall({
+          jsonrpc: "2.0",
+          id: 4,
+          method: "tools/call",
+          params: {
+            name: "ask_devops",
+            arguments: { leaseToken: lt, action: "verify", waitSeconds: 1 },
+          },
+        })
+      ).json();
+      assert.equal(verifyBusy.result.isError, false);
+      const busyPayload = JSON.parse(verifyBusy.result.content[0].text);
+      assert.equal(busyPayload.status, "running");
+      assert.equal(busyPayload.alreadyRunning, true);
+      assert.equal(busyPayload.jobId, "job-1");
+      assert.equal(startCalls.length, 1);
+
+      // 4. Finish job-1 and poll via action="status"
+      releaseJob();
+      await new Promise((r) => setImmediate(r));
+      const statusRes = await (
+        await mcpCall({
+          jsonrpc: "2.0",
+          id: 5,
+          method: "tools/call",
+          params: {
+            name: "ask_devops",
+            arguments: { leaseToken: lt, action: "status", jobId: "job-1" },
+          },
+        })
+      ).json();
+      assert.equal(statusRes.result.isError, false);
+      const donePayload = JSON.parse(statusRes.result.content[0].text);
+      assert.equal(donePayload.status, "completed");
+      assert.equal(donePayload.sha, "abc9876");
+
+      return { threadId: "t-devops-ok", text: "ok" };
+    };
+
+    await service.runTurn({
+      sessionId: "s-devops-muse",
+      turnId: "t-devops-muse",
+      node: "n",
+      base: "demo",
+      projectId: "proj-demo",
+      projectName: "demo",
+      prompt: "deploy demo",
+      sf: { async fsRequest() { return { id: "1", ok: false, error: "ENOENT" }; } },
+      emit: () => {},
+      signal: AbortSignal.timeout(5_000),
+      writable: true,
+    });
+  } finally {
+    await service.closeAll();
+  }
+});

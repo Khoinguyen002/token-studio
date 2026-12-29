@@ -26,6 +26,7 @@ import {
   SessionRevertError,
   SessionRunError,
 } from "../agent/sessions.js";
+import { compactTurnToolsForList } from "../db/compact-tools.js";
 import { assertSafeNodeId } from "../nodes/paths.js";
 import { PathSecurityError, parseByteRange } from "../workspace/fs.js";
 import {
@@ -54,13 +55,14 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
         ? viewParam
         : "all";
     const projectId = c.req.query("projectId") || undefined;
+    const nodeId = c.req.query("nodeId") || undefined;
     const search = c.req.query("q") || undefined;
     const includeArchived = c.req.query("includeArchived") === "true";
     const limitRaw = Number(c.req.query("limit") ?? 200);
     const limit = Number.isFinite(limitRaw) ? limitRaw : 200;
 
     const sessions = repo
-      .listSessions({ view, projectId, search, includeArchived, limit })
+      .listSessions({ view, projectId, nodeId, search, includeArchived, limit })
       .map((s) => sessionManager.enrichSessionSummary(s));
 
     return c.json({ sessions });
@@ -378,13 +380,32 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
       turnLimitNum !== undefined && Number.isFinite(turnLimitNum) && turnLimitNum > 0
         ? Math.min(Math.max(Math.floor(turnLimitNum), 1), 200)
         : undefined;
+    const compactTools =
+      c.req.query("compactTools") === "1" || c.req.query("compactTools") === "true";
+    const includeMeta =
+      c.req.query("includeMeta") === "1" || c.req.query("includeMeta") === "true";
     const sessionId = c.req.param("id");
     const detail = sessionManager.getSessionWithLiveState(sessionId, { turnLimit });
     if (!detail) {
       return c.json({ error: "Session not found" }, 404);
     }
+    const responseSession = compactTools
+      ? { ...detail, turns: detail.turns.map(compactTurnToolsForList) }
+      : detail;
     const agyRuntime = sessionManager.getAgyRuntimeState(sessionId);
-    return c.json({ session: detail, agyRuntime });
+    if (!includeMeta) {
+      return c.json({ session: responseSession, agyRuntime });
+    }
+    return c.json({
+      session: responseSession,
+      agyRuntime,
+      queue: repo.listQueuedMessages(sessionId),
+      todos: repo.listSessionTodos(sessionId),
+      tasks: deps.taskManager.listTasks(sessionId),
+      schedules: deps.scheduleManager.listJobs(sessionId),
+      wakeupPaused: deps.wakeupDispatcher.getPausedState(sessionId),
+      subagents: detail.sessionType !== "sub" ? deps.subagentManager.listSubagents(sessionId) : [],
+    });
   });
 
   app.get("/api/sessions/:id/turns", (c) => {
@@ -400,8 +421,27 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
     const limitRaw = c.req.query("limit");
     const limitNum = limitRaw ? Number(limitRaw) : 15;
     const limit = Number.isFinite(limitNum) && limitNum > 0 ? limitNum : 15;
+    const compactTools =
+      c.req.query("compactTools") === "1" || c.req.query("compactTools") === "true";
     const page = repo.listTurnsBefore(sessionId, beforeSeqRaw, limit);
-    return c.json(page);
+    return c.json(
+      compactTools ? { ...page, turns: page.turns.map(compactTurnToolsForList) } : page,
+    );
+  });
+
+  app.get("/api/sessions/:id/turns/:turnId/tools/:toolId", (c) => {
+    const sessionId = c.req.param("id");
+    const turnId = c.req.param("turnId");
+    const toolId = c.req.param("toolId");
+    const turn = repo.getTurnById(sessionId, turnId);
+    if (!turn) {
+      return c.json({ error: "Turn not found" }, 404);
+    }
+    const tool = turn.tools.find((t) => t.id === toolId);
+    if (!tool) {
+      return c.json({ error: "Tool trace not found" }, 404);
+    }
+    return c.json({ tool });
   });
 
   app.get("/api/sessions/:id/subagents", (c) => {

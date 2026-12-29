@@ -405,3 +405,116 @@ test("HqRegistryService + DevOpsRunner reuse warm session, seed token-studio run
     ctx.cleanup();
   }
 });
+
+test("DevOpsRunner async startJob/waitJob tracks running/completed jobs, deduplicates active jobs, and scopes hq_report_deploy prompt", async () => {
+  const ctx = makeTempDb();
+  try {
+    const proj = ctx.repo.createProject({ name: "token-studio", path: "token-studio", nodeId: "vps-1" });
+    ctx.repo.upsertHqAgentProfile({
+      id: "devops",
+      role: "devops",
+      projectId: null,
+      adapterId: "codex-openai",
+      model: "gpt-6.3-astra",
+      thinkingLevel: "low",
+      approvalPolicy: "always_ask",
+      compactTokenThreshold: 80_000,
+    });
+
+    const lockMgr = new ProjectWriteLockManager(ctx.repo);
+    const registry = new HqRegistryService(ctx.repo);
+    const calls = [];
+    let releaseFirst;
+    const firstGate = new Promise((resolve) => {
+      releaseFirst = resolve;
+    });
+
+    const runner = new DevOpsRunner(ctx.repo, registry, lockMgr, {
+      sessionHost: {
+        async runTurn(params, opts) {
+          calls.push(params);
+          const turn = ctx.repo.createTurn({
+            id: `async-turn-${calls.length}`,
+            sessionId: params.sessionId,
+            prompt: params.prompt,
+            trigger: params.trigger,
+            adapterId: params.adapterId,
+            model: params.model,
+            permissionMode: params.permissionMode,
+            status: "running",
+            startedAt: Date.now(),
+          });
+          opts?.onAccepted?.({ turnId: turn.id, seq: turn.seq, status: "running" });
+          if (calls.length === 1) {
+            await firstGate;
+          }
+          ctx.repo.finishTurn(turn.id, {
+            thinking: "",
+            text: 'Xong\n```json\n{"ok":true,"sha":"deadbee","restarted":false}\n```',
+            tools: [],
+            blocks: [],
+            permissions: [],
+            status: "completed",
+            finishedAt: Date.now(),
+            durationMs: 50,
+          });
+        },
+        getRuntimeDefaultsSafe: () => ({ apiKey: "" }),
+      },
+    });
+
+    const start1 = runner.startJob({
+      projectId: proj.id,
+      action: "deploy",
+      files: ["apps/web/src/App.tsx"],
+      commitMessage: "feat(web): async test",
+    });
+    assert.equal(start1.started, true);
+    assert.equal(start1.alreadyRunning, false);
+    assert.equal(start1.job.status, "running");
+
+    // Waiting with short timeout keeps job running without throwing SESSION_BUSY
+    const stillRunning = await runner.waitJob(start1.job.jobId, 20);
+    assert.equal(stillRunning?.status, "running");
+    assert.equal(stillRunning?.ok, true);
+
+    // Duplicate start returns alreadyRunning instead of spawning a second turn
+    const dup = runner.startJob({
+      projectId: proj.id,
+      action: "verify",
+    });
+    assert.equal(dup.started, false);
+    assert.equal(dup.alreadyRunning, true);
+    assert.equal(dup.job.jobId, start1.job.jobId);
+    assert.equal(runner.getActiveJobForProject(proj.id)?.jobId, start1.job.jobId);
+
+    // Release first turn and poll until completed
+    releaseFirst();
+    const done1 = await runner.waitJob(start1.job.jobId, 2_000);
+    assert.equal(done1?.status, "completed");
+    assert.equal(done1?.ok, true);
+    assert.equal(done1?.sha, "deadbee");
+    assert.equal(runner.getActiveJobForProject(proj.id), null);
+    assert.equal(runner.getLatestJobForProject(proj.id)?.jobId, start1.job.jobId);
+
+    // Without hqTaskId, prompt explicitly forbids calling hq_report_deploy
+    assert.ok(calls[0].prompt.includes("do NOT call `hq_report_deploy`"));
+    assert.ok(!calls[0].prompt.includes("- hqTaskId:"));
+
+    // With hqTaskId and verify action, prompt includes hqTaskId and hq_run_verify guidance
+    const start2 = runner.startJob({
+      projectId: proj.id,
+      action: "verify",
+      hqTaskId: "hq-task-42",
+    });
+    const done2 = await runner.waitJob(start2.job.jobId, 2_000);
+    assert.equal(done2?.status, "completed");
+    assert.ok(calls[1].prompt.includes("- hqTaskId: hq-task-42"));
+    assert.ok(calls[1].prompt.includes('`hq_report_deploy` with `taskId: "hq-task-42"`'));
+    assert.ok(calls[1].prompt.includes("studio_hq:hq_run_verify"));
+
+    lockMgr.disposeAll();
+  } finally {
+    ctx.cleanup();
+  }
+});

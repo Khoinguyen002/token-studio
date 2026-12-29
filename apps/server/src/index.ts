@@ -6,6 +6,7 @@ import { getRequestListener } from "@hono/node-server";
 import { AdapterRegistry, enableNativeVpnIsolation } from "@studio/adapters";
 import { nativeProxy } from "./native-vpn.js";
 import { Hono } from "hono";
+import { compress } from "hono/compress";
 import { AgentSessionManager } from "./agent/sessions.js";
 import { AgyAcpRuntimeManager } from "./agy/runtime-manager.js";
 import { CloudflareAccessVerifier } from "./auth/cf-access.js";
@@ -568,6 +569,7 @@ const hqMcpServer = new HqMcpServer({
   lockManager: hqLockManager,
   approvalService: hqApprovalService,
   orchestrator: hqOrchestrator,
+  sfClient,
   countActiveTurns: () => sessionManager.getActiveTurnCount(),
 });
 hqMcpRef = hqMcpServer;
@@ -716,6 +718,22 @@ const deps: ServerDeps = {
 };
 
 const app = new Hono();
+
+const compressMiddleware = compress();
+app.use("/api/*", async (c, next) => {
+  const p = c.req.path;
+  if (
+    c.req.header("range") ||
+    /^\/api\/sessions\/[^/]+\/attachments\/[^/]+$/.test(p) ||
+    p === "/api/workspace/raw" ||
+    /^\/api\/nodes\/[^/]+\/agy\/artifact\/raw$/.test(p) ||
+    p.startsWith("/api/android/") ||
+    p.startsWith("/api/tts/")
+  ) {
+    return next();
+  }
+  return compressMiddleware(c, next);
+});
 
 registerApiAuthMiddleware(app, deps);
 registerMetaRoutes(app, deps);

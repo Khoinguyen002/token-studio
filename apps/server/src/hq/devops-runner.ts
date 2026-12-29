@@ -25,12 +25,46 @@ export interface DevOpsDispatchInput {
   files?: string[];
   commitMessage?: string;
   notes?: string;
+  hqTaskId?: string | null;
   callerSessionId?: string;
   callerTurnId?: string;
   fromMuse?: boolean;
   approvedByOwner?: boolean;
   skipRestart?: boolean;
 }
+
+export interface DevOpsJobSnapshot {
+  ok: boolean;
+  jobId: string;
+  projectId: string;
+  action: HqDevOpsAction;
+  devopsSessionId: string | null;
+  turnId: string | null;
+  status: "running" | HqDevOpsDispatchResult["status"];
+  startedAt: number;
+  finishedAt?: number;
+  elapsedMs: number;
+  summary: string;
+  sha?: string;
+  restarted?: boolean;
+  verify?: Record<string, unknown>;
+  lockHolder?: HqDevOpsDispatchResult["lockHolder"];
+  alreadyRunning?: boolean;
+}
+
+interface InternalDevOpsJob {
+  jobId: string;
+  projectId: string;
+  action: HqDevOpsAction;
+  startedAt: number;
+  finishedAt?: number;
+  status: "running" | HqDevOpsDispatchResult["status"];
+  result?: HqDevOpsDispatchResult;
+  promise: Promise<DevOpsJobSnapshot>;
+}
+
+const MAX_FINISHED_DEVOPS_JOBS = 50;
+const DEVOPS_JOB_TTL_MS = 30 * 60_000;
 
 function tryExtractJsonSummary(text: string): {
   sha?: string;
@@ -98,6 +132,9 @@ function buildDevOpsPrompt(opts: {
   if (input.notes) {
     lines.push(`- notes: ${input.notes}`);
   }
+  if (input.hqTaskId) {
+    lines.push(`- hqTaskId: ${input.hqTaskId}`);
+  }
 
   if (input.action === "deploy" && runbook.deployScript) {
     const fileArg = input.files && input.files.length > 0 ? input.files.join(",") : "";
@@ -109,20 +146,29 @@ function buildDevOpsPrompt(opts: {
     lines.push("");
     lines.push("Execute directly in 1 call (do not re-read AGENTS.md if this succeeds):");
     lines.push(`\`${suggestedCmd}\``);
-  } else if (input.action === "verify" && runbook.deployScript) {
+  } else if (input.action === "verify" || input.action === "check") {
     lines.push("");
-    lines.push(`Execute directly: \`${runbook.deployScript} --verify-only\``);
-  } else if (input.action === "check") {
-    lines.push("");
-    lines.push("Read-only check only: inspect git status, active turns/services, and report readiness. Do NOT mutate files, commit, push, or restart.");
+    lines.push(
+      input.action === "verify"
+        ? "In `plan` mode (read-only), do NOT look for `node_exec` or `run_background_command`; call `studio_hq:hq_run_verify` (executes the saved `--verify-only` script or read-only git checks) and `studio_hq:hq_check_deploy_safety` directly."
+        : "Read-only check only in `plan` mode: do NOT look for `node_exec` or `run_background_command`. Call `studio_hq:hq_run_verify` and `studio_hq:hq_check_deploy_safety` to inspect git status, services, active turns, and write locks. Do NOT mutate files, commit, push, or restart.",
+    );
   }
 
   lines.push("");
+  if (input.hqTaskId) {
+    lines.push(`When finished, call \`hq_report_deploy\` with \`taskId: "${input.hqTaskId}"\`.`);
+  } else {
+    lines.push("No HQ taskId is linked to this run — do NOT call `hq_report_deploy`.");
+  }
   lines.push("Return a concise Vietnamese summary plus a ```json block containing { ok, sha, scope, restarted, verify }.");
   return lines.join("\n");
 }
 
 export class DevOpsRunner {
+  private readonly jobs = new Map<string, InternalDevOpsJob>();
+  private readonly activeJobByProject = new Map<string, string>();
+
   constructor(
     private readonly repo: StudioRepository,
     private readonly registry: HqRegistryService,
@@ -133,6 +179,151 @@ export class DevOpsRunner {
       loggerBus?: LoggerBus;
     },
   ) {}
+
+  private toSnapshot(job: InternalDevOpsJob, alreadyRunning?: boolean): DevOpsJobSnapshot {
+    const now = job.finishedAt ?? Date.now();
+    const res = job.result;
+    return {
+      ok: job.status === "running" ? true : Boolean(res?.ok),
+      jobId: job.jobId,
+      projectId: job.projectId,
+      action: job.action,
+      devopsSessionId: res?.devopsSessionId ?? null,
+      turnId: res?.turnId ?? null,
+      status: job.status,
+      startedAt: job.startedAt,
+      ...(job.finishedAt ? { finishedAt: job.finishedAt } : {}),
+      elapsedMs: Math.max(0, now - job.startedAt),
+      summary:
+        job.status === "running"
+          ? `@devops (${job.action}) is still running (${Math.round((now - job.startedAt) / 1000)}s elapsed).`
+          : res?.summary ?? "DevOps job finished.",
+      ...(res?.sha ? { sha: res.sha } : {}),
+      ...(res?.restarted !== undefined ? { restarted: res.restarted } : {}),
+      ...(res?.verify ? { verify: res.verify } : {}),
+      ...(res?.lockHolder ? { lockHolder: res.lockHolder } : {}),
+      ...(alreadyRunning ? { alreadyRunning: true } : {}),
+    };
+  }
+
+  private pruneJobs(): void {
+    const cutoff = Date.now() - DEVOPS_JOB_TTL_MS;
+    const finished: InternalDevOpsJob[] = [];
+    for (const [id, job] of this.jobs.entries()) {
+      if (job.status === "running") continue;
+      if ((job.finishedAt ?? job.startedAt) < cutoff) {
+        this.jobs.delete(id);
+      } else {
+        finished.push(job);
+      }
+    }
+    if (finished.length > MAX_FINISHED_DEVOPS_JOBS) {
+      finished.sort((a, b) => (a.finishedAt ?? a.startedAt) - (b.finishedAt ?? b.startedAt));
+      const excess = finished.length - MAX_FINISHED_DEVOPS_JOBS;
+      for (let i = 0; i < excess; i++) {
+        this.jobs.delete(finished[i]!.jobId);
+      }
+    }
+  }
+
+  getJob(jobId: string): DevOpsJobSnapshot | null {
+    const job = this.jobs.get(jobId);
+    return job ? this.toSnapshot(job) : null;
+  }
+
+  getActiveJobForProject(projectId: string): DevOpsJobSnapshot | null {
+    const activeId = this.activeJobByProject.get(projectId);
+    if (!activeId) return null;
+    const job = this.jobs.get(activeId);
+    if (!job || job.status !== "running") {
+      this.activeJobByProject.delete(projectId);
+      return null;
+    }
+    return this.toSnapshot(job);
+  }
+
+  getLatestJobForProject(projectId: string): DevOpsJobSnapshot | null {
+    let latest: InternalDevOpsJob | null = null;
+    for (const job of this.jobs.values()) {
+      if (job.projectId !== projectId) continue;
+      if (!latest || job.startedAt > latest.startedAt) {
+        latest = job;
+      }
+    }
+    return latest ? this.toSnapshot(latest) : null;
+  }
+
+  startJob(input: DevOpsDispatchInput): {
+    started: boolean;
+    alreadyRunning: boolean;
+    job: DevOpsJobSnapshot;
+  } {
+    this.pruneJobs();
+    const existing = this.getActiveJobForProject(input.projectId);
+    if (existing) {
+      return { started: false, alreadyRunning: true, job: { ...existing, alreadyRunning: true } };
+    }
+    const jobId = `devops-${crypto.randomUUID().slice(0, 12)}`;
+    const job: InternalDevOpsJob = {
+      jobId,
+      projectId: input.projectId,
+      action: input.action,
+      startedAt: Date.now(),
+      status: "running",
+      promise: null as unknown as Promise<DevOpsJobSnapshot>,
+    };
+    this.jobs.set(jobId, job);
+    this.activeJobByProject.set(input.projectId, jobId);
+
+    job.promise = this.dispatch(input)
+      .then((res) => {
+        job.result = res;
+        job.status = res.status;
+        job.finishedAt = Date.now();
+        return this.toSnapshot(job);
+      })
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        job.result = {
+          ok: false,
+          devopsSessionId: null,
+          turnId: null,
+          status: "failed",
+          summary: msg,
+        };
+        job.status = "failed";
+        job.finishedAt = Date.now();
+        return this.toSnapshot(job);
+      })
+      .finally(() => {
+        if (this.activeJobByProject.get(input.projectId) === jobId) {
+          this.activeJobByProject.delete(input.projectId);
+        }
+        this.pruneJobs();
+      });
+
+    return { started: true, alreadyRunning: false, job: this.toSnapshot(job) };
+  }
+
+  async waitJob(jobId: string, timeoutMs: number): Promise<DevOpsJobSnapshot | null> {
+    const job = this.jobs.get(jobId);
+    if (!job) return null;
+    if (job.status !== "running" || timeoutMs <= 0) {
+      return this.toSnapshot(job);
+    }
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        job.promise,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    return this.toSnapshot(job);
+  }
 
   async dispatch(input: DevOpsDispatchInput): Promise<HqDevOpsDispatchResult> {
     const project = this.repo.getProject(input.projectId);

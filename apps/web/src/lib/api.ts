@@ -744,6 +744,7 @@ export const api = {
   listSessions: (params?: {
     view?: "recent" | "conversations" | "project" | "all";
     projectId?: string;
+    nodeId?: string;
     q?: string;
     limit?: number;
     includeArchived?: boolean;
@@ -751,6 +752,7 @@ export const api = {
     const qs = new URLSearchParams();
     if (params?.view) qs.set("view", params.view);
     if (params?.projectId) qs.set("projectId", params.projectId);
+    if (params?.nodeId) qs.set("nodeId", params.nodeId);
     if (params?.q) qs.set("q", params.q);
     if (params?.limit) qs.set("limit", String(params.limit));
     if (params?.includeArchived) qs.set("includeArchived", "true");
@@ -774,20 +776,47 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  getSession: (id: string, signal?: AbortSignal, options?: { turnLimit?: number }) => {
+  getSession: (
+    id: string,
+    signal?: AbortSignal,
+    options?: { turnLimit?: number; compactTools?: boolean; includeMeta?: boolean },
+  ) => {
     const qs = new URLSearchParams();
     if (options?.turnLimit && options.turnLimit > 0) {
       qs.set("turnLimit", String(options.turnLimit));
     }
+    if (options?.compactTools) {
+      qs.set("compactTools", "1");
+    }
+    if (options?.includeMeta) {
+      qs.set("includeMeta", "1");
+    }
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
-    return requestJson<{ session: SessionDetail; agyRuntime?: AgySessionRuntimeState | null }>(
-      `/api/sessions/${encodeURIComponent(id)}${suffix}`,
-      { signal },
-    );
+    return requestJson<{
+      session: SessionDetail;
+      agyRuntime?: AgySessionRuntimeState | null;
+      queue?: QueuedMessage[];
+      todos?: SessionTodoItem[];
+      tasks?: BackgroundTaskSummary[];
+      schedules?: ScheduledJobSummary[];
+      wakeupPaused?: WakeupPausedState | null;
+      subagents?: SubagentSummary[];
+    }>(`/api/sessions/${encodeURIComponent(id)}${suffix}`, { signal });
   },
-  listOlderTurns: (id: string, beforeSeq: number, limit = 15, signal?: AbortSignal) =>
+  listOlderTurns: (
+    id: string,
+    beforeSeq: number,
+    limit = 15,
+    signal?: AbortSignal,
+    options?: { compactTools?: boolean },
+  ) =>
     requestJson<SessionTurnsPage>(
-      `/api/sessions/${encodeURIComponent(id)}/turns?beforeSeq=${encodeURIComponent(String(beforeSeq))}&limit=${encodeURIComponent(String(limit))}`,
+      `/api/sessions/${encodeURIComponent(id)}/turns?beforeSeq=${encodeURIComponent(String(beforeSeq))}&limit=${encodeURIComponent(String(limit))}${options?.compactTools ? "&compactTools=1" : ""}`,
+      { signal },
+    ),
+  getTurnToolDetail: (sessionId: string, turnId: string, toolId: string, signal?: AbortSignal) =>
+    requestJson<{ tool: import("@studio/protocol").StoredToolTrace }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/turns/${encodeURIComponent(turnId)}/tools/${encodeURIComponent(toolId)}`,
       { signal },
     ),
   updateSession: (

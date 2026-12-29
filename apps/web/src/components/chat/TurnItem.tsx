@@ -540,6 +540,7 @@ export const TurnItem = memo(function TurnItem({
             >
               <div className="pb-2">
                 <ActivityBatchView
+                  sessionId={turn.sessionId}
                   turnId={turn.id}
                   batch={seg}
                   workDir={workDir}

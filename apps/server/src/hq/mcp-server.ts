@@ -9,6 +9,8 @@ import type { Context } from "hono";
 import { z } from "zod";
 import type { TurnToolGate } from "../agent/turn-tool-gate.js";
 import type { StudioRepository } from "../db/repository.js";
+import { redactString } from "../logging/redact.js";
+import type { SfClient } from "../nodes/sf-client.js";
 import type { HqApprovalService } from "./approval-service.js";
 import type { ProjectWriteLockManager } from "./lock-manager.js";
 import type { HqOrchestrator } from "./orchestrator.js";
@@ -45,9 +47,32 @@ const DEVOPS_TOOL_NAMES = new Set([
   "hq_get_runbook",
   "hq_update_runbook",
   "hq_check_deploy_safety",
+  "hq_run_verify",
   "hq_mark_pending_restart",
   "hq_report_deploy",
 ]);
+
+function buildSafeVerifyCommand(deployScript: string | null): { ok: true; command: string } | { ok: false; error: string } {
+  const trimmed = deployScript?.trim() ?? "";
+  if (!trimmed) {
+    return {
+      ok: true,
+      command: "git status --short --branch && git rev-parse HEAD && (git rev-parse origin/main 2>/dev/null || true)",
+    };
+  }
+  if (
+    !/^(?:(?:node|bash|sh)\s+)?[A-Za-z0-9._/-]+$/.test(trimmed) ||
+    trimmed.includes("..") ||
+    /[;&|`$><\n\r]/.test(trimmed)
+  ) {
+    return { ok: false, error: `Unsafe deployScript in runbook; cannot run verify: ${trimmed}` };
+  }
+  const scriptPath = trimmed.replace(/^(?:node|bash|sh)\s+/, "");
+  if (scriptPath.startsWith("/")) {
+    return { ok: false, error: `deployScript must be a relative path inside the project: ${trimmed}` };
+  }
+  return { ok: true, command: `${trimmed} --verify-only` };
+}
 
 const DispatchProjectArgsSchema = z.object({
   projectId: z.string().min(1),
@@ -164,6 +189,7 @@ export interface HqMcpServerDeps {
   lockManager: ProjectWriteLockManager;
   approvalService: HqApprovalService;
   orchestrator: HqOrchestrator;
+  sfClient?: Pick<SfClient, "exec">;
   countActiveTurns?: () => number;
 }
 
@@ -365,6 +391,17 @@ export class HqMcpServer {
         },
       },
       {
+        name: "hq_run_verify",
+        description:
+          "Run the project's saved read-only verification command (e.g. '<deployScript> --verify-only' or read-only git status/HEAD check) on its remote node. Safe in plan mode; never accepts arbitrary shell commands.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            projectId: { type: "string" },
+          },
+        },
+      },
+      {
         name: "hq_mark_pending_restart",
         description: "Record a pending restart marker before restarting K Studio services.",
         inputSchema: {
@@ -380,7 +417,8 @@ export class HqMcpServer {
       },
       {
         name: "hq_report_deploy",
-        description: "Report deploy completion/failure for a linked HQ taskId.",
+        description:
+          "Report final deploy status back to an HQ task card. ONLY call this when an explicit hqTaskId was provided in the prompt; skip for standalone or ask_devops runs.",
         inputSchema: {
           type: "object",
           required: ["status"],
@@ -542,6 +580,55 @@ export class HqMcpServer {
         pendingRestartsCount: pendingRestarts.length,
         safeToRestart: activeTurnsCount <= 1,
       });
+    }
+    if (toolName === "hq_run_verify") {
+      const parsed = OptionalProjectIdSchema.safeParse(rawArgs ?? {});
+      if (!parsed.success) return mcpToolErr(parsed.error.issues[0]?.message ?? "Invalid arguments.");
+      const pid = parsed.data.projectId ?? ctx.projectId;
+      if (!pid) return mcpToolErr("projectId is required.");
+      const project = this.deps.repo.getProject(pid);
+      if (!project) return mcpToolErr(`Project not found: ${pid}`);
+      if (!project.nodeId) {
+        return mcpToolErr(`Project "${project.name}" is missing nodeId.`);
+      }
+      if (ctx.nodeId && project.nodeId !== ctx.nodeId) {
+        return mcpToolErr(
+          `Project "${project.name}" belongs to node "${project.nodeId}", not "${ctx.nodeId}".`,
+        );
+      }
+      if (!this.deps.sfClient) {
+        return mcpToolErr("Remote node exec client (sfClient) is unavailable.");
+      }
+      const runbook = this.deps.registry.getEffectiveRunbook(project);
+      const safeCmd = buildSafeVerifyCommand(runbook.deployScript);
+      if (!safeCmd.ok) return mcpToolErr(safeCmd.error);
+      try {
+        const execRes = await this.deps.sfClient.exec(
+          project.nodeId,
+          safeCmd.command,
+          project.path,
+          45_000,
+        );
+        const safeOutput = redactString(execRes.output ?? "").slice(0, 8_000);
+        let parsedJson: unknown = undefined;
+        try {
+          parsedJson = JSON.parse(safeOutput.trim());
+        } catch {
+          // non-JSON output is fine
+        }
+        return mcpToolOk({
+          ok: execRes.exitCode === 0,
+          exitCode: execRes.exitCode,
+          projectId: project.id,
+          command: safeCmd.command,
+          ...(parsedJson !== undefined ? { parsed: parsedJson } : {}),
+          output: safeOutput,
+          activeTurnsCount: this.deps.countActiveTurns?.() ?? 0,
+          lock: this.deps.lockManager.getLock(project.id),
+        });
+      } catch (err) {
+        return mcpToolErr(`Verify command failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
     }
     if (toolName === "hq_mark_pending_restart") {
       const parsed = MarkPendingRestartArgsSchema.safeParse(rawArgs);

@@ -9,6 +9,7 @@ import {
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ThinkingOrb, type OrbState } from "thinking-orbs";
 import { useSmoothStream } from "../../hooks/useSmoothStream";
+import { api } from "../../lib/api";
 import { cn } from "../../lib/cn";
 import { MarkdownView } from "../MarkdownView";
 import { SmoothCollapse } from "../ui/SmoothHeight";
@@ -335,46 +336,130 @@ const ScheduleToolDetail = memo(function ScheduleToolDetail({ tool }: { tool: St
   );
 });
 
+const TOOL_DETAIL_CACHE_CAP = 100;
+const toolDetailCache = new Map<string, StoredToolTrace>();
+
+function getCachedToolDetail(key: string): StoredToolTrace | null {
+  const hit = toolDetailCache.get(key);
+  if (!hit) return null;
+  toolDetailCache.delete(key);
+  toolDetailCache.set(key, hit);
+  return hit;
+}
+
+function setCachedToolDetail(key: string, tool: StoredToolTrace): void {
+  if (toolDetailCache.has(key)) toolDetailCache.delete(key);
+  toolDetailCache.set(key, tool);
+  if (toolDetailCache.size > TOOL_DETAIL_CACHE_CAP) {
+    const oldest = toolDetailCache.keys().next().value;
+    if (oldest !== undefined) toolDetailCache.delete(oldest);
+  }
+}
+
 const ToolTraceDetail = memo(function ToolTraceDetail({
   tool,
+  sessionId,
+  turnId,
+  workDir,
+  open,
   relFile,
   editInfo,
   onOpenFile,
 }: {
   tool: StoredToolTrace;
+  sessionId?: string;
+  turnId?: string;
+  workDir?: string;
+  open?: boolean;
   relFile: string | null;
   editInfo?: ToolEditDiffInfo | null;
   onOpenFile: (relPath: string, opts?: OpenFileOptions) => void;
 }) {
-  const showHunks = Boolean(editInfo && editInfo.hunksPreview.length > 0 && !tool.isError);
+  const cacheKey = sessionId && turnId ? `${sessionId}:${turnId}:${tool.id}` : "";
+  const [fetchedState, setFetchedState] = useState<{ key: string; tool: StoredToolTrace } | null>(
+    () => {
+      if (!tool.detailsTruncated || !cacheKey) return null;
+      const hit = getCachedToolDetail(cacheKey);
+      return hit ? { key: cacheKey, tool: hit } : null;
+    },
+  );
+  const [loadingDetail, setLoadingDetail] = useState(false);
+
+  const cachedNow = tool.detailsTruncated && cacheKey ? getCachedToolDetail(cacheKey) : null;
+  const resolvedFetched =
+    fetchedState && fetchedState.key === cacheKey ? fetchedState.tool : cachedNow;
+
+  useEffect(() => {
+    if (!open || !tool.detailsTruncated || !sessionId || !turnId || !cacheKey) return;
+    const hit = getCachedToolDetail(cacheKey);
+    if (hit) {
+      setFetchedState((prev) =>
+        prev && prev.key === cacheKey && prev.tool === hit ? prev : { key: cacheKey, tool: hit },
+      );
+      return;
+    }
+    let cancelled = false;
+    const ac = new AbortController();
+    setLoadingDetail(true);
+    void api
+      .getTurnToolDetail(sessionId, turnId, tool.id, ac.signal)
+      .then((res) => {
+        if (cancelled) return;
+        setCachedToolDetail(cacheKey, res.tool);
+        setFetchedState({ key: cacheKey, tool: res.tool });
+      })
+      .catch(() => {
+        // Keep compact preview if full tool fetch fails
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingDetail(false);
+      });
+    return () => {
+      cancelled = true;
+      ac.abort();
+    };
+  }, [cacheKey, open, sessionId, tool.detailsTruncated, tool.id, turnId]);
+
+  const effectiveTool = tool.detailsTruncated && resolvedFetched ? resolvedFetched : tool;
+  const effectiveEditInfo =
+    tool.detailsTruncated && resolvedFetched && workDir !== undefined
+      ? parseToolEditInfo(resolvedFetched, workDir)
+      : editInfo;
+  const effectiveRelFile = effectiveEditInfo?.relFile ?? relFile;
+  const showHunks = Boolean(
+    effectiveEditInfo && effectiveEditInfo.hunksPreview.length > 0 && !effectiveTool.isError,
+  );
   return (
     <div className="mt-1 mb-2 rounded-xl border border-white/[0.07] bg-agy-code/80 p-3 space-y-2">
-      {relFile && (
+      {loadingDetail && (
+        <div className="text-[10.5px] text-zinc-500">Đang tải chi tiết…</div>
+      )}
+      {effectiveRelFile && (
         <div className="flex items-center justify-between gap-2">
           <button
             type="button"
             onClick={() =>
-              onOpenFile(relFile, {
-                startLine: editInfo?.startLine,
-                endLine: editInfo?.endLine,
+              onOpenFile(effectiveRelFile, {
+                startLine: effectiveEditInfo?.startLine,
+                endLine: effectiveEditInfo?.endLine,
               })
             }
             className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-white/[0.05] hover:bg-amber-500/15 font-mono text-[11px] text-zinc-300 hover:text-amber-200 transition-colors"
           >
             <FileCode2 aria-hidden="true" className="w-3 h-3 shrink-0" />
             <span className="truncate">
-              {relFile}
-              {editInfo?.startLine ? `:${editInfo.startLine}` : ""}
+              {effectiveRelFile}
+              {effectiveEditInfo?.startLine ? `:${effectiveEditInfo.startLine}` : ""}
             </span>
           </button>
-          {editInfo && (
+          {effectiveEditInfo && (
             <button
               type="button"
               onClick={() =>
-                onOpenFile(relFile, {
+                onOpenFile(effectiveRelFile, {
                   diff: true,
-                  startLine: editInfo.startLine,
-                  endLine: editInfo.endLine,
+                  startLine: effectiveEditInfo.startLine,
+                  endLine: effectiveEditInfo.endLine,
                 })
               }
               className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/[0.05] hover:bg-white/[0.1] font-mono text-[11px] text-zinc-300 transition-colors shrink-0"
@@ -385,9 +470,9 @@ const ToolTraceDetail = memo(function ToolTraceDetail({
         </div>
       )}
 
-      {showHunks && editInfo ? (
+      {showHunks && effectiveEditInfo ? (
         <div className="space-y-2 max-h-64 overflow-y-auto overscroll-contain">
-          {editInfo.hunksPreview.map((hunk, idx) => {
+          {effectiveEditInfo.hunksPreview.map((hunk, idx) => {
             const oldLines = hunk.oldText.replace(/\r\n/g, "\n").split("\n");
             const newLines = hunk.newText.replace(/\r\n/g, "\n").split("\n");
             return (
@@ -420,19 +505,19 @@ const ToolTraceDetail = memo(function ToolTraceDetail({
       ) : (
         <>
           <pre className="text-[11px] font-mono text-zinc-400 whitespace-pre-wrap break-all max-h-40 overflow-y-auto overscroll-contain leading-relaxed">
-            {typeof tool.input === "string"
-              ? tool.input
-              : JSON.stringify(tool.input, null, 2)}
+            {typeof effectiveTool.input === "string"
+              ? effectiveTool.input
+              : JSON.stringify(effectiveTool.input, null, 2)}
           </pre>
-          {tool.output !== undefined && (
+          {effectiveTool.output !== undefined && (
             <pre
               className={`p-2.5 rounded-lg text-[11px] font-mono whitespace-pre-wrap break-words max-h-56 overflow-y-auto overscroll-contain leading-relaxed ${
-                tool.isError
+                effectiveTool.isError
                   ? "bg-rose-950/35 text-rose-300 border border-rose-500/20"
                   : "bg-agy-sidebar/90 text-zinc-300 border border-white/[0.06]"
               }`}
             >
-              {tool.output}
+              {effectiveTool.output}
             </pre>
           )}
         </>
@@ -586,6 +671,7 @@ const EditToolRow = memo(function EditToolRow({
 });
 
 export const ActivityBatchView = memo(function ActivityBatchView({
+  sessionId,
   turnId,
   batch,
   workDir,
@@ -595,6 +681,7 @@ export const ActivityBatchView = memo(function ActivityBatchView({
   onOpenSubagent,
   onStreamProgress,
 }: {
+  sessionId?: string;
   turnId: string;
   batch: ActivityBatchSegment;
   workDir: string;
@@ -679,6 +766,10 @@ export const ActivityBatchView = memo(function ActivityBatchView({
             <div className="pt-1">
               <ToolTraceDetail
                 tool={tool}
+                sessionId={sessionId}
+                turnId={turnId}
+                workDir={workDir}
+                open={open}
                 relFile={editInfo.relFile ?? relFile}
                 editInfo={editInfo}
                 onOpenFile={onOpenFile}
@@ -749,7 +840,15 @@ export const ActivityBatchView = memo(function ActivityBatchView({
         <SmoothCollapse open={open} lambda={14}>
           <div className="pt-1 space-y-1">
             {/(^|__|:)schedule$/.test(tool.name) && <ScheduleToolDetail tool={tool} />}
-            <ToolTraceDetail tool={tool} relFile={relFile} onOpenFile={onOpenFile} />
+            <ToolTraceDetail
+              tool={tool}
+              sessionId={sessionId}
+              turnId={turnId}
+              workDir={workDir}
+              open={open}
+              relFile={relFile}
+              onOpenFile={onOpenFile}
+            />
           </div>
         </SmoothCollapse>
       </div>
@@ -872,6 +971,10 @@ export const ActivityBatchView = memo(function ActivityBatchView({
               <div className={batch.thinking ? "pt-1" : undefined}>
                 <ToolTraceDetail
                   tool={singleEditTool}
+                  sessionId={sessionId}
+                  turnId={turnId}
+                  workDir={workDir}
+                  open={effectiveSingleEditOpen}
                   relFile={singleEditInfo.relFile ?? extractRelativeToolFile(singleEditTool.input, workDir)}
                   editInfo={singleEditInfo}
                   onOpenFile={onOpenFile}
@@ -953,7 +1056,15 @@ export const ActivityBatchView = memo(function ActivityBatchView({
                                   )}
                                 </div>
                                 <SmoothCollapse open={subOpen} lambda={15}>
-                                  <ToolTraceDetail tool={t} relFile={rel} onOpenFile={onOpenFile} />
+                                  <ToolTraceDetail
+                                    tool={t}
+                                    sessionId={sessionId}
+                                    turnId={turnId}
+                                    workDir={workDir}
+                                    open={subOpen}
+                                    relFile={rel}
+                                    onOpenFile={onOpenFile}
+                                  />
                                 </SmoothCollapse>
                               </div>
                             );
@@ -1038,6 +1149,10 @@ export const ActivityBatchView = memo(function ActivityBatchView({
                     <div className="pt-1">
                       <ToolTraceDetail
                         tool={tool}
+                        sessionId={sessionId}
+                        turnId={turnId}
+                        workDir={workDir}
+                        open={open}
                         relFile={editInfo?.relFile ?? relFile}
                         editInfo={editInfo}
                         onOpenFile={onOpenFile}
