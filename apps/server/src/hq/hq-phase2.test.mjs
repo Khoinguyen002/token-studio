@@ -415,6 +415,40 @@ test("HqApprovalService covers always_ask, reject + 409 duplicate guard, approve
     assert.equal(srvRes.approval.payload.requiresRestart, true);
     assert.equal(srvRes.approval.payload.activeTurnsCount, 2);
 
+    // 5) auto_deploy: auto-approves even server_restart without creating pending approval
+    ctx.repo.upsertHqAgentProfile({
+      id: "devops",
+      role: "devops",
+      projectId: null,
+      adapterId: "codex-openai",
+      model: "gpt-6.3-astra",
+      thinkingLevel: "low",
+      approvalPolicy: "auto_deploy",
+      compactTokenThreshold: 80_000,
+    });
+    const taskAuto = ctx.repo.createHqTask({
+      chiefSessionId: chief.id,
+      chiefTurnId: chiefTurn.id,
+      projectId: proj.id,
+      assignedRole: "worker",
+      status: "ready_to_deploy",
+      headline: "Server auto deploy",
+      needsDeploy: true,
+    });
+    const autoSrvRes = await approvalSvc.requestDeployApproval({
+      taskId: taskAuto.id,
+      files: ["apps/server/src/index.ts"],
+      commitMessage: "feat(server): auto deploy",
+      awaitExecution: true,
+    });
+    assert.equal(autoSrvRes.ok, true);
+    if (!autoSrvRes.ok) return;
+    assert.equal(autoSrvRes.autoApproved, true);
+    assert.equal(autoSrvRes.approval.status, "approved");
+    assert.equal(autoSrvRes.approval.decisionNote, "auto_deploy");
+    assert.equal(autoSrvRes.task.status, "completed");
+    assert.equal(deployRuns, 3);
+
     lockMgr.disposeAll();
   } finally {
     ctx.cleanup();

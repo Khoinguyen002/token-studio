@@ -25,6 +25,7 @@ import {
   Settings,
   Square,
   SquarePen,
+  Terminal,
   Trash2,
   X,
   Zap,
@@ -77,6 +78,9 @@ interface StudioSidebarProps {
   onOpenLogs: () => void;
   hqPendingApprovalsCount?: number;
   onOpenChiefHq?: () => void;
+  onOpenDevOps?: () => void;
+  devopsActive?: boolean;
+  devopsRunning?: boolean;
   workspaceNodeId: string;
   nodes: RemoteNodeSummary[];
   onSelectWorkspace: (nodeId: string) => void;
@@ -241,6 +245,9 @@ export function StudioSidebar({
   onOpenLogs,
   hqPendingApprovalsCount = 0,
   onOpenChiefHq,
+  onOpenDevOps,
+  devopsActive = false,
+  devopsRunning = false,
   workspaceNodeId,
   nodes,
   onSelectWorkspace,
@@ -826,6 +833,29 @@ export function StudioSidebar({
           )}
         </Button>
 
+        {onOpenDevOps && (
+          <Button
+            size="icon-md"
+            variant="secondary"
+            tabIndex={collapsed ? 0 : -1}
+            onClick={onOpenDevOps}
+            title={`@devops · ${workspaceLabel}`}
+            aria-label={`@devops · ${workspaceLabel}`}
+            className={cn(
+              "relative",
+              devopsActive && "ring-1 ring-emerald-400/50 bg-emerald-500/12 text-emerald-200",
+            )}
+          >
+            <Terminal aria-hidden="true" className="w-4 h-4 text-emerald-300" />
+            {devopsRunning && (
+              <span
+                aria-hidden="true"
+                className="absolute top-0.5 right-0.5 w-2 h-2 rounded-full bg-emerald-400 animate-pulse"
+              />
+            )}
+          </Button>
+        )}
+
         {onOpenChiefHq && (
           <Button
             size="icon-md"
@@ -939,6 +969,27 @@ export function StudioSidebar({
                 <Loader2 aria-hidden="true" className="w-3 h-3 animate-spin" />
                 <span>Queue{concurrencyBadge.queued > 0 ? ` ${concurrencyBadge.queued}` : ""}</span>
               </span>
+            )}
+            {onOpenDevOps && (
+              <Button
+                size="icon-md"
+                variant="secondary"
+                onClick={onOpenDevOps}
+                title={`@devops · ${workspaceLabel}`}
+                aria-label={`@devops · ${workspaceLabel}`}
+                className={cn(
+                  "relative",
+                  devopsActive && "ring-1 ring-emerald-400/50 bg-emerald-500/12 text-emerald-200",
+                )}
+              >
+                <Terminal aria-hidden="true" className="w-4 h-4 text-emerald-300" />
+                {devopsRunning && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute top-0.5 right-0.5 w-2 h-2 rounded-full bg-emerald-400 animate-pulse"
+                  />
+                )}
+              </Button>
             )}
             {onOpenChiefHq && (
               <Button

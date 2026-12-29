@@ -139,6 +139,7 @@ interface SettingsModalProps {
   onRefreshModels?: () => Promise<void>;
   onExtensionsChanged?: () => void;
   onClose: () => void;
+  onOpenDevOps?: () => void;
   onSaved: () => Promise<void>;
   onToast: NotifyFn;
 }
@@ -287,6 +288,7 @@ export function SettingsModal({
   onRefreshModels,
   onExtensionsChanged,
   onClose,
+  onOpenDevOps,
   onSaved,
   onToast,
 }: SettingsModalProps) {
@@ -1882,6 +1884,14 @@ export function SettingsModal({
             projects={projects}
             nodes={nodes}
             activeNodeId={selectedNode?.id ?? nodes[0]?.id ?? null}
+            onOpenDevOps={
+              onOpenDevOps
+                ? () => {
+                    onClose();
+                    onOpenDevOps();
+                  }
+                : undefined
+            }
             onToast={onToast}
           />
         )}

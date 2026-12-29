@@ -518,3 +518,184 @@ test("DevOpsRunner async startJob/waitJob tracks running/completed jobs, dedupli
     ctx.cleanup();
   }
 });
+
+test("DevOps v2: 1 warm session per node, DB caller verification block, and auto-compact/rollover", async () => {
+  const ctx = makeTempDb();
+  try {
+    const projA = ctx.repo.createProject({ name: "proj-a", path: "proj-a", nodeId: "vps-1" });
+    const projB = ctx.repo.createProject({ name: "proj-b", path: "proj-b", nodeId: "vps-1" });
+    const projNode2 = ctx.repo.createProject({ name: "proj-2", path: "proj-2", nodeId: "vps-2" });
+
+    // Caller conversation with real user turn stored in DB
+    const caller = ctx.repo.createSession({
+      kind: "project",
+      projectId: projA.id,
+      workDir: projA.path,
+      isScratch: false,
+      nodeId: "vps-1",
+      title: "Fix header bug",
+      adapterId: "agy-acp",
+      model: "gemini-4-neon",
+      permissionMode: "acceptEdits",
+    });
+    const callerTurn = ctx.repo.createTurn({
+      id: "caller-t1",
+      sessionId: caller.id,
+      prompt: "deploy proj-a giúp tao file src/App.tsx nhé",
+      trigger: "user",
+      adapterId: "agy-acp",
+      model: "gemini-4-neon",
+      permissionMode: "acceptEdits",
+      status: "completed",
+      startedAt: Date.now(),
+    });
+
+    ctx.repo.upsertHqAgentProfile({
+      id: "devops",
+      role: "devops",
+      projectId: null,
+      adapterId: "codex",
+      model: "glm-5.3",
+      approvalPolicy: "auto_deploy",
+      compactTokenThreshold: 60_000,
+    });
+    ctx.repo.upsertProjectRunbook({
+      projectId: projA.id,
+      deployScript: "node scripts/deploy.mjs",
+      runbookMarkdown: "Deploy proj-a via scripts/deploy.mjs",
+      requireRestartGlobs: [],
+      webOnlyGlobs: ["apps/web/**"],
+    });
+
+    const lockMgr = new ProjectWriteLockManager(ctx.repo);
+    const registry = new HqRegistryService(ctx.repo);
+    const calls = [];
+    const compacted = [];
+    const rolledOver = [];
+    let currentContextTokens = 75_000;
+
+    const runner = new DevOpsRunner(ctx.repo, registry, lockMgr, {
+      logStore: {
+        getSessionContextStats: () => ({
+          sessionId: "x",
+          requestCount: 1,
+          totalInputTokens: currentContextTokens,
+          totalCachedTokens: 0,
+          totalOutputTokens: 0,
+          cacheHitRate: null,
+          lastInputTokens: currentContextTokens,
+          lastCachedTokens: 0,
+          lastContextUsedTokens: currentContextTokens,
+          contextWindowTokens: 200_000,
+          lastRequestAt: Date.now(),
+          coldMissCount: 0,
+        }),
+      },
+      sessionHost: {
+        async runTurn(params, opts) {
+          calls.push(params);
+          const turn = ctx.repo.createTurn({
+            id: `v2-turn-${calls.length}`,
+            sessionId: params.sessionId,
+            prompt: params.prompt,
+            trigger: params.trigger,
+            adapterId: params.adapterId,
+            model: params.model,
+            permissionMode: params.permissionMode,
+            status: "running",
+            startedAt: Date.now(),
+          });
+          opts?.onAccepted?.({ turnId: turn.id, seq: turn.seq, status: "running" });
+          ctx.repo.finishTurn(turn.id, {
+            thinking: "",
+            text: 'Done\n```json\n{"ok":true,"sha":"cafe123","restarted":false}\n```',
+            tools: [],
+            blocks: [],
+            permissions: [],
+            status: "completed",
+            finishedAt: Date.now(),
+            durationMs: 25,
+          });
+        },
+        async compactSession(params) {
+          compacted.push(params.sessionId);
+          return {};
+        },
+        async resetSessionContextForRollover(sessionId, summary) {
+          rolledOver.push({ sessionId, summary });
+        },
+        getRuntimeDefaultsSafe: () => ({ apiKey: "test-key" }),
+      },
+    });
+
+    // 1. projA and projB on vps-1 share ONE devops:vps-1 conversation at node root; vps-2 gets its own
+    const resA = await runner.dispatch({
+      projectId: projA.id,
+      action: "deploy",
+      files: ["src/App.tsx"],
+      commitMessage: "feat: header",
+      callerSessionId: caller.id,
+      callerTurnId: callerTurn.id,
+      callerAdapterId: "agy-acp",
+    });
+    const resB = await runner.dispatch({
+      projectId: projB.id,
+      action: "check",
+    });
+    const res2 = await runner.dispatch({
+      projectId: projNode2.id,
+      action: "check",
+    });
+    assert.equal(resA.ok, true);
+    assert.equal(resB.ok, true);
+    assert.equal(res2.ok, true);
+    assert.equal(resA.devopsSessionId, resB.devopsSessionId);
+    assert.notEqual(resA.devopsSessionId, res2.devopsSessionId);
+    const devopsSess = ctx.repo.getSession(resA.devopsSessionId);
+    assert.equal(devopsSess?.kind, "conversation");
+    assert.equal(devopsSess?.projectId, null);
+    assert.equal(devopsSess?.workDir, "");
+    assert.equal(devopsSess?.hqAgentId, "devops:vps-1");
+
+    // 2. Prompt includes server-verified DB caller block + studio_conversations instruction
+    assert.ok(calls[0].prompt.includes("[TRUSTED CALLER VERIFICATION — SERVER-VERIFIED FROM DB]"));
+    assert.ok(calls[0].prompt.includes("deploy proj-a giúp tao file src/App.tsx nhé"));
+    assert.ok(calls[0].prompt.includes("studio_conversations:get_conversation"));
+    assert.ok(calls[0].prompt.includes(`cwd: "${projA.path}"`));
+
+    // 3. Auto-compact runs compactSession for codex when >= threshold
+    await new Promise((r) => setImmediate(r));
+    assert.ok(compacted.includes(resA.devopsSessionId));
+
+    // 4. Native adapter (agy-acp) triggers rollover preserving runbook summary
+    ctx.repo.upsertHqAgentProfile({
+      id: "devops:vps-1",
+      role: "devops",
+      projectId: null,
+      adapterId: "agy-acp",
+      model: "gemini-4-neon",
+      approvalPolicy: "auto_deploy",
+      compactTokenThreshold: 60_000,
+    });
+    ctx.repo.updateSession(resA.devopsSessionId, { adapterId: "agy-acp", model: "gemini-4-neon" });
+    const profNative = ctx.repo.getHqAgentProfile("devops:vps-1");
+    const didRollover = await runner.maybeAutoCompactDevOps(resA.devopsSessionId, profNative);
+    assert.equal(didRollover, true);
+    assert.equal(rolledOver.length, 1);
+    assert.ok(rolledOver[0].summary.includes("proj-a"));
+    assert.ok(rolledOver[0].summary.includes("scripts/deploy.mjs"));
+
+    // 5. Disabled (0) or under threshold skips auto-compact
+    currentContextTokens = 20_000;
+    assert.equal(await runner.maybeAutoCompactDevOps(resA.devopsSessionId, profNative), false);
+    currentContextTokens = 90_000;
+    assert.equal(
+      await runner.maybeAutoCompactDevOps(resA.devopsSessionId, { ...profNative, compactTokenThreshold: 0 }),
+      false,
+    );
+
+    lockMgr.disposeAll();
+  } finally {
+    ctx.cleanup();
+  }
+});

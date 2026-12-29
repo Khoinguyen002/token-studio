@@ -91,7 +91,7 @@ export class HqRegistryService {
           model: chosenModelId,
           thinkingLevel: lowThinking,
           systemPromptOverride: null,
-          approvalPolicy: "always_ask",
+          approvalPolicy: role === "devops" ? "auto_deploy" : "always_ask",
           compactTokenThreshold: 80_000,
           updatedAt: Date.now(),
         };
@@ -150,8 +150,16 @@ export class HqRegistryService {
     profileOverride?: HqAgentProfile | null,
     opts?: { nodeId?: string | null; nodeName?: string | null },
   ): Promise<{ session: SessionSummary; profile: HqAgentProfile; created: boolean }> {
+    const targetNodeId =
+      role === "chief"
+        ? (opts?.nodeId ?? null)
+        : role === "devops"
+          ? (opts?.nodeId ?? project?.nodeId ?? null)
+          : (project?.nodeId ?? null);
     const scopeId =
-      role === "chief" ? (opts?.nodeId ?? null) : (project?.id ?? opts?.nodeId ?? null);
+      role === "chief" || role === "devops"
+        ? targetNodeId
+        : (project?.id ?? opts?.nodeId ?? null);
     const profile = profileOverride ?? (await this.getEffectiveProfile(role, scopeId));
     if (!profile) {
       throw new Error(
@@ -163,18 +171,16 @@ export class HqRegistryService {
     }
     const hqAgentId =
       role === "devops"
-        ? project
-          ? `devops:${project.id}`
-          : scopeId
-            ? `devops:${scopeId}`
-            : "devops"
+        ? targetNodeId
+          ? `devops:${targetNodeId}`
+          : "devops"
         : buildProfileId(role, scopeId);
-    const targetNodeId = role === "chief" ? (opts?.nodeId ?? null) : (project?.nodeId ?? null);
+    const lookupProjectId = role === "devops" ? null : (project?.id ?? null);
 
     const existing = this.repo.findHqSession({
       hqRole: role,
       hqAgentId,
-      projectId: project?.id ?? null,
+      projectId: lookupProjectId,
     });
 
     if (existing) {
@@ -195,12 +201,15 @@ export class HqRegistryService {
       return { session: existing, profile, created: false };
     }
 
-    const workDir = project
-      ? project.path
-      : ensureScratchDir(`hq-${hqAgentId.replace(/[^a-zA-Z0-9_-]/g, "-")}`);
+    const workDir =
+      role === "devops"
+        ? ""
+        : project
+          ? project.path
+          : ensureScratchDir(`hq-${hqAgentId.replace(/[^a-zA-Z0-9_-]/g, "-")}`);
     const title =
       role === "devops"
-        ? `@devops · ${project?.name ?? opts?.nodeName ?? "global"}`
+        ? `@devops · ${opts?.nodeName ?? targetNodeId ?? "global"}`
         : role === "chief"
           ? opts?.nodeName
             ? `Chief HQ · ${opts.nodeName}`
@@ -210,10 +219,10 @@ export class HqRegistryService {
           : `Lead · ${project?.name ?? "default"}`;
 
     const created = this.repo.createSession({
-      kind: project ? "project" : "conversation",
-      projectId: project?.id ?? null,
+      kind: role === "devops" ? "conversation" : project ? "project" : "conversation",
+      projectId: lookupProjectId,
       workDir,
-      isScratch: !project,
+      isScratch: role === "devops" ? true : !project,
       nodeId: targetNodeId,
       title,
       adapterId: profile.adapterId,

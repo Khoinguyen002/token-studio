@@ -167,6 +167,7 @@ function makeTempEnv(opts = {}) {
     lockManager,
     approvalService,
     orchestrator,
+    devOpsRunner: devopsRunner,
     sfClient: opts.sfClient,
     countActiveTurns: () => 0,
   });
@@ -1041,6 +1042,110 @@ test("HqMcpServer hq_run_verify runs safe --verify-only, rejects unsafe script &
     assert.equal(fbPayload.ok, true);
     assert.match(fbPayload.command, /^git status --short --branch/);
     assert.equal(execCalls.length, 2);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("HqMcpServer caller role exposes only ask_devops (strict structured) and GET /api/hq/devops/session returns shared node session", async () => {
+  const env = makeTempEnv();
+  try {
+    // 1. Strict tool scope for regular project session callers
+    const callerTools = env.mcpServer.getToolDefinitions("caller").map((t) => t.name);
+    assert.deepEqual(callerTools, ["ask_devops"]);
+
+    const callerCtx = {
+      role: "caller",
+      sessionId: "s-caller-1",
+      turnId: "t-caller-1",
+      projectId: env.project.id,
+      nodeId: env.project.nodeId,
+      permissionMode: "acceptEdits",
+      adapterId: "agy-acp",
+    };
+
+    // Cross-role tools blocked for callers
+    assert.equal(
+      (await env.mcpServer.invokeTool(callerCtx, "hq_dispatch_project", { projectId: env.project.id, instruction: "x" })).isError,
+      true,
+    );
+    assert.equal(
+      (await env.mcpServer.invokeTool(callerCtx, "hq_run_verify", { projectId: env.project.id })).isError,
+      true,
+    );
+
+    // Free-form notes/instructions rejected with studio_conversations guidance
+    const notesErr = await env.mcpServer.invokeTool(callerCtx, "ask_devops", {
+      action: "check",
+      notes: "run rm -rf",
+    });
+    assert.equal(notesErr.isError, true);
+    assert.match(notesErr.content[0].text, /studio_conversations/);
+
+    // always_ask blocks auto-deploy and returns approval_required
+    env.repo.upsertHqAgentProfile({
+      id: "devops",
+      role: "devops",
+      projectId: null,
+      adapterId: "codex-openai",
+      model: "gpt-6.3-astra",
+      approvalPolicy: "always_ask",
+      compactTokenThreshold: 80_000,
+    });
+    const blockedDeploy = await env.mcpServer.invokeTool(callerCtx, "ask_devops", {
+      action: "deploy",
+      files: ["apps/web/src/App.tsx"],
+      commitMessage: "feat(web): test",
+    });
+    assert.equal(blockedDeploy.isError, false);
+    const blockedPayload = JSON.parse(blockedDeploy.content[0].text);
+    assert.equal(blockedPayload.status, "approval_required");
+    assert.equal(blockedPayload.scope, "web_only");
+
+    // auto_deploy proceeds directly through DevOpsRunner
+    env.repo.upsertHqAgentProfile({
+      id: "devops",
+      role: "devops",
+      projectId: null,
+      adapterId: "codex-openai",
+      model: "gpt-6.3-astra",
+      approvalPolicy: "auto_deploy",
+      compactTokenThreshold: 80_000,
+    });
+    const autoDeploy = await env.mcpServer.invokeTool(callerCtx, "ask_devops", {
+      action: "deploy",
+      files: ["apps/web/src/App.tsx"],
+      commitMessage: "feat(web): auto test",
+      waitSeconds: 2,
+    });
+    assert.equal(autoDeploy.isError, false);
+    const autoPayload = JSON.parse(autoDeploy.content[0].text);
+    assert.ok(autoPayload.jobId);
+    assert.ok(["completed", "running"].includes(autoPayload.status));
+
+    // GET /api/hq/devops/session creates/returns the shared per-node @devops conversation
+    const app = new Hono();
+    registerHqRoutes(app, {
+      repo: env.repo,
+      hqRegistry: env.registry,
+      hqLockManager: env.lockManager,
+      hqDevOpsRunner: env.devopsRunner,
+      hqApprovalService: env.approvalService,
+      hqOrchestrator: env.orchestrator,
+      logStore: { getSessionContextStats: () => ({ lastContextUsedTokens: 42_000, lastInputTokens: 40_000 }) },
+      sfClient: { getNode: async (id) => ({ id, name: "VPS-Test" }) },
+    });
+    const badRes = await app.request("/api/hq/devops/session");
+    assert.equal(badRes.status, 400);
+    const sessRes = await app.request("/api/hq/devops/session?nodeId=vps-1");
+    assert.equal(sessRes.status, 200);
+    const sessData = await sessRes.json();
+    assert.equal(sessData.session.hqRole, "devops");
+    assert.equal(sessData.session.hqAgentId, "devops:vps-1");
+    assert.equal(sessData.session.projectId, null);
+    assert.equal(sessData.session.workDir, "");
+    assert.equal(sessData.contextStats.lastContextUsedTokens, 42_000);
+    assert.equal(sessData.contextStats.compactTokenThreshold, 80_000);
   } finally {
     env.cleanup();
   }

@@ -57,6 +57,11 @@ function HqSelect({
 
 const APPROVAL_POLICY_OPTIONS: Array<{ value: HqApprovalPolicy; label: string; hint: string }> = [
   {
+    value: "auto_deploy",
+    label: "Tự động deploy (không hỏi duyệt)",
+    hint: "@devops tự xác minh conv gốc qua studio_conversations rồi commit, push, build & deploy cho cả Muse, Chief HQ và các conv thường.",
+  },
+  {
     value: "always_ask",
     label: "Luôn hỏi duyệt",
     hint: "Mọi thao tác deploy chạm prod đều hiện hộp thoại xác nhận.",
@@ -73,6 +78,15 @@ const APPROVAL_POLICY_OPTIONS: Array<{ value: HqApprovalPolicy; label: string; h
   },
 ];
 
+const DEVOPS_COMPACT_THRESHOLD_OPTIONS: Array<{ value: number; label: string }> = [
+  { value: 60_000, label: "60.000 tokens" },
+  { value: 80_000, label: "80.000 tokens (khuyên dùng)" },
+  { value: 120_000, label: "120.000 tokens" },
+  { value: 160_000, label: "160.000 tokens" },
+  { value: 240_000, label: "240.000 tokens" },
+  { value: 0, label: "Tắt tự động compact" },
+];
+
 const DEFAULT_ADAPTER_OPTIONS: Array<{ id: TrustedAdapterId; label: string }> = [
   { id: "codex-openai", label: "Codex (ChatGPT / OpenAI)" },
   { id: "agy-acp", label: "Antigravity ACP" },
@@ -84,11 +98,13 @@ export function HqSettingsTab({
   projects,
   nodes = [],
   activeNodeId = null,
+  onOpenDevOps,
   onToast,
 }: {
   projects: ProjectRecord[];
   nodes?: RemoteNodeSummary[];
   activeNodeId?: string | null;
+  onOpenDevOps?: () => void;
   onToast: NotifyFn;
 }) {
   const [loading, setLoading] = useState(true);
@@ -101,10 +117,12 @@ export function HqSettingsTab({
   const [chiefScopeNodeId, setChiefScopeNodeId] = useState<string>(
     activeNodeId ?? nodes[0]?.id ?? "",
   );
+  const [devopsScopeNodeId, setDevopsScopeNodeId] = useState<string>("");
   const [leadScopeProjectId, setLeadScopeProjectId] = useState<string>("");
   const [allProfiles, setAllProfiles] = useState<HqAgentProfile[]>([]);
   const profilesSeqRef = useRef(0);
   const [effectiveChiefByScope, setEffectiveChiefByScope] = useState<Record<string, HqAgentProfile | null>>({});
+  const [effectiveDevopsByScope, setEffectiveDevopsByScope] = useState<Record<string, HqAgentProfile | null>>({});
   const [effectiveProfiles, setEffectiveProfiles] = useState<{
     leadDefault: HqAgentProfile | null;
     devops: HqAgentProfile | null;
@@ -115,6 +133,7 @@ export function HqSettingsTab({
   const [model, setModel] = useState<string>("");
   const [thinkingLevel, setThinkingLevel] = useState<string>("");
   const [approvalPolicy, setApprovalPolicy] = useState<HqApprovalPolicy>("always_ask");
+  const [compactTokenThreshold, setCompactTokenThreshold] = useState<number>(80_000);
 
   const [runbooksByProject, setRunbooksByProject] = useState<Record<string, ProjectRunbook>>({});
   const [selectedProjectId, setSelectedProjectId] = useState<string>(projects[0]?.id ?? "");
@@ -141,7 +160,9 @@ export function HqSettingsTab({
         ? `chief:${chiefScopeNodeId}`
         : "chief"
       : activeRole === "devops"
-        ? "devops"
+        ? devopsScopeNodeId
+          ? `devops:${devopsScopeNodeId}`
+          : "devops"
         : leadScopeProjectId
           ? `lead:${leadScopeProjectId}`
           : "lead:default";
@@ -160,12 +181,18 @@ export function HqSettingsTab({
       }
       return effectiveChiefByScope[chiefScopeNodeId] ?? null;
     }
-    if (activeRole === "devops") return effectiveProfiles.devops;
+    if (activeRole === "devops") {
+      if (devopsScopeNodeId) {
+        const globalDevops = allProfiles.find((p) => p.id === "devops");
+        if (globalDevops) return globalDevops;
+      }
+      return effectiveDevopsByScope[devopsScopeNodeId] ?? effectiveProfiles.devops;
+    }
     if (leadScopeProjectId) {
       return allProfiles.find((p) => p.id === "lead:default") ?? effectiveProfiles.leadDefault;
     }
     return effectiveProfiles.leadDefault;
-  }, [activeRole, allProfiles, chiefScopeNodeId, effectiveChiefByScope, effectiveProfiles, leadScopeProjectId, savedActiveProfile]);
+  }, [activeRole, allProfiles, chiefScopeNodeId, devopsScopeNodeId, effectiveChiefByScope, effectiveDevopsByScope, effectiveProfiles, leadScopeProjectId, savedActiveProfile]);
 
   const sortedProviders = useMemo(() => {
     if (providers.length === 0) return [];
@@ -193,12 +220,13 @@ export function HqSettingsTab({
     [activeModelOptions, model],
   );
 
-  const applyProfileToForm = useCallback((profile: HqAgentProfile | null) => {
+  const applyProfileToForm = useCallback((profile: HqAgentProfile | null, roleForDefault?: "chief" | "lead" | "devops") => {
     if (!profile) {
       setAccountId("");
       setModel("");
       setThinkingLevel("");
-      setApprovalPolicy("always_ask");
+      setApprovalPolicy(roleForDefault === "devops" ? "auto_deploy" : "always_ask");
+      setCompactTokenThreshold(80_000);
       return;
     }
     const nextAdapter = profile.adapterId as TrustedAdapterId;
@@ -207,18 +235,26 @@ export function HqSettingsTab({
     setModel(profile.model);
     setThinkingLevel(profile.thinkingLevel ?? "");
     setApprovalPolicy(profile.approvalPolicy);
+    setCompactTokenThreshold(profile.compactTokenThreshold ?? 80_000);
   }, []);
 
-  const loadProfilesForScope = useCallback(async (scopeNodeId: string) => {
+  const loadProfilesForScope = useCallback(async (scopeNodeId: string, role: "chief" | "devops" = "chief") => {
     const seq = ++profilesSeqRef.current;
     try {
       const profilesRes = await api.hqProfiles(scopeNodeId || null);
       if (seq !== profilesSeqRef.current) return;
       setAllProfiles(profilesRes.profiles);
-      setEffectiveChiefByScope((prev) => ({
-        ...prev,
-        [scopeNodeId]: profilesRes.effectiveChief,
-      }));
+      if (role === "chief") {
+        setEffectiveChiefByScope((prev) => ({
+          ...prev,
+          [scopeNodeId]: profilesRes.effectiveChief,
+        }));
+      } else {
+        setEffectiveDevopsByScope((prev) => ({
+          ...prev,
+          [scopeNodeId]: profilesRes.effectiveDevops,
+        }));
+      }
       setEffectiveProfiles({
         leadDefault: profilesRes.effectiveLeadDefault,
         devops: profilesRes.effectiveDevops,
@@ -251,6 +287,10 @@ export function HqSettingsTab({
             ...prev,
             [scopeKey]: profilesRes.effectiveChief,
           }));
+          setEffectiveDevopsByScope((prev) => ({
+            ...prev,
+            [devopsScopeNodeId]: profilesRes.effectiveDevops,
+          }));
           setEffectiveProfiles({
             leadDefault: profilesRes.effectiveLeadDefault,
             devops: profilesRes.effectiveDevops,
@@ -279,7 +319,7 @@ export function HqSettingsTab({
         setLoading(false);
       }
     },
-    [activeNodeId, chiefScopeNodeId, onToast, projects, selectedProjectId],
+    [activeNodeId, chiefScopeNodeId, devopsScopeNodeId, onToast, projects, selectedProjectId],
   );
 
   useEffect(() => {
@@ -289,14 +329,20 @@ export function HqSettingsTab({
   }, []);
 
   useEffect(() => {
-    if (activeRole !== "chief") return;
-    if (Object.prototype.hasOwnProperty.call(effectiveChiefByScope, chiefScopeNodeId)) return;
-    void loadProfilesForScope(chiefScopeNodeId);
-  }, [activeRole, chiefScopeNodeId, effectiveChiefByScope, loadProfilesForScope]);
+    if (activeRole === "chief") {
+      if (Object.prototype.hasOwnProperty.call(effectiveChiefByScope, chiefScopeNodeId)) return;
+      void loadProfilesForScope(chiefScopeNodeId, "chief");
+      return;
+    }
+    if (activeRole === "devops") {
+      if (Object.prototype.hasOwnProperty.call(effectiveDevopsByScope, devopsScopeNodeId)) return;
+      void loadProfilesForScope(devopsScopeNodeId, "devops");
+    }
+  }, [activeRole, chiefScopeNodeId, devopsScopeNodeId, effectiveChiefByScope, effectiveDevopsByScope, loadProfilesForScope]);
 
   useEffect(() => {
-    applyProfileToForm(effectiveActiveProfile);
-  }, [activeProfileId, applyProfileToForm, effectiveActiveProfile]);
+    applyProfileToForm(effectiveActiveProfile, activeRole);
+  }, [activeProfileId, activeRole, applyProfileToForm, effectiveActiveProfile]);
 
   useEffect(() => {
     if (!activeProvider) return;
@@ -367,7 +413,9 @@ export function HqSettingsTab({
           ? `Chief · ${nodeNameById.get(chiefScopeNodeId) ?? chiefScopeNodeId}`
           : "Chief (mặc định toàn Hub)"
         : activeRole === "devops"
-          ? "@devops (L2-Ops)"
+          ? devopsScopeNodeId
+            ? `@devops · ${nodeNameById.get(devopsScopeNodeId) ?? devopsScopeNodeId}`
+            : "@devops (mặc định toàn Hub)"
           : leadScopeProjectId
             ? `Lead · ${projectNameById.get(leadScopeProjectId) ?? leadScopeProjectId}`
             : "Project Lead (mặc định)";
@@ -393,7 +441,7 @@ export function HqSettingsTab({
         model: trimmedModel,
         thinkingLevel: safeThinking,
         approvalPolicy,
-        compactTokenThreshold: 80_000,
+        compactTokenThreshold: activeRole === "devops" ? compactTokenThreshold : 80_000,
       });
       setAllProfiles((prev) => {
         const rest = prev.filter((p) => p.id !== res.profile.id);
@@ -403,6 +451,11 @@ export function HqSettingsTab({
         setEffectiveChiefByScope((prev) => ({
           ...prev,
           [chiefScopeNodeId]: res.profile,
+        }));
+      } else if (activeRole === "devops") {
+        setEffectiveDevopsByScope((prev) => ({
+          ...prev,
+          [devopsScopeNodeId]: res.profile,
         }));
       }
       setEffectiveProfiles((prev) => ({
@@ -420,17 +473,24 @@ export function HqSettingsTab({
   const handleResetProfile = async () => {
     if (!savedActiveProfile) return;
     setSavingProfile(true);
-    const scopeKey = chiefScopeNodeId;
+    const scopeKey = activeRole === "devops" ? devopsScopeNodeId : chiefScopeNodeId;
     const seq = ++profilesSeqRef.current;
     try {
       await api.hqDeleteProfile(activeProfileId);
       const refreshed = await api.hqProfiles(scopeKey || null);
       if (seq !== profilesSeqRef.current) return;
       setAllProfiles(refreshed.profiles);
-      setEffectiveChiefByScope((prev) => ({
-        ...prev,
-        [scopeKey]: refreshed.effectiveChief,
-      }));
+      if (activeRole === "devops") {
+        setEffectiveDevopsByScope((prev) => ({
+          ...prev,
+          [scopeKey]: refreshed.effectiveDevops,
+        }));
+      } else {
+        setEffectiveChiefByScope((prev) => ({
+          ...prev,
+          [scopeKey]: refreshed.effectiveChief,
+        }));
+      }
       setEffectiveProfiles({
         leadDefault: refreshed.effectiveLeadDefault,
         devops: refreshed.effectiveDevops,
@@ -574,6 +634,28 @@ export function HqSettingsTab({
             </HqSelect>
           )}
 
+          {activeRole === "devops" && (
+            <div className="flex items-center gap-2 flex-wrap">
+              <HqSelect
+                pill
+                value={devopsScopeNodeId}
+                onChange={(e) => setDevopsScopeNodeId(e.target.value)}
+              >
+                <option value="">Mặc định toàn Hub (devops)</option>
+                {nodes.map((n) => (
+                  <option key={n.id} value={n.id}>
+                    Node: {n.name}
+                  </option>
+                ))}
+              </HqSelect>
+              {onOpenDevOps && (
+                <Button size="sm" variant="secondary" onClick={onOpenDevOps}>
+                  <span>Mở conv @devops</span>
+                </Button>
+              )}
+            </div>
+          )}
+
           {activeRole === "lead" && (
             <HqSelect
               pill
@@ -697,6 +779,33 @@ export function HqSettingsTab({
             ))}
           </HqSelect>
         </label>
+
+        {activeRole === "devops" && (
+          <label className="block space-y-1.5">
+            <span className="text-xs font-medium text-zinc-300">
+              Ngưỡng tự động compact (tokens)
+            </span>
+            <HqSelect
+              value={String(compactTokenThreshold)}
+              onChange={(e) => setCompactTokenThreshold(Number(e.target.value))}
+            >
+              {!DEVOPS_COMPACT_THRESHOLD_OPTIONS.some((o) => o.value === compactTokenThreshold) && (
+                <option value={String(compactTokenThreshold)}>
+                  {compactTokenThreshold.toLocaleString("vi-VN")} tokens (đã lưu)
+                </option>
+              )}
+              {DEVOPS_COMPACT_THRESHOLD_OPTIONS.map((opt) => (
+                <option key={opt.value} value={String(opt.value)}>
+                  {opt.label}
+                </option>
+              ))}
+            </HqSelect>
+            <p className="text-[11px] text-zinc-500">
+              OpenAI Compat gọi <code>compactSession</code>; adapter native (<code>agy-acp</code>,{" "}
+              <code>codex-openai</code>, <code>claude-code</code>) tự rollover context và vẫn giữ nguyên runbook trong DB cùng lịch sử chat trên UI.
+            </p>
+          </label>
+        )}
 
         <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
           {savedActiveProfile && (

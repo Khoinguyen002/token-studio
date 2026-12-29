@@ -73,7 +73,10 @@ import type { ConversationsMcpServer } from "../conversations/mcp-server.js";
 import { getBuiltinMcpServers } from "../extensions/builtins.js";
 import { isBuiltinMcpEnabled, isSkillsMcpEnabled } from "../extensions/manager.js";
 import type { ExtMcpProxy } from "../extensions/mcp-proxy.js";
+import type { StudioRepository } from "../db/repository.js";
+import { evaluateDeployScope } from "../hq/approval-service.js";
 import type { DevOpsRunner } from "../hq/devops-runner.js";
+import type { HqRegistryService } from "../hq/registry.js";
 import type { TaskMcpServer } from "../tasks/mcp-server.js";
 import type { TodoMcpServer } from "../todos/mcp-server.js";
 import type { WidgetMcpServer } from "../widgets/mcp-server.js";
@@ -244,7 +247,7 @@ const DEVOPS_TOOL_DEFINITIONS = [
   {
     name: "ask_devops",
     description:
-      "Delegate deploy, pre-deploy check, or prod verification for the active project to the persistent @devops agent (uses the saved project runbook / deploy script instead of cold-starting a subagent). action='deploy' ALWAYS requires explicit user approval even in Sandbox mode AND requires BOTH non-empty 'files' and 'commitMessage'. Long runs (>20s) return status='running' with a 'jobId' instead of timing out — poll with ask_devops({ action: 'status', jobId }) until finished (do NOT re-call deploy). Read-only action='check'/'verify'/'status' runs without modal approval.",
+      "Delegate commit, push, build, deploy, pre-deploy check, or prod verification for the active project to the persistent node-wide @devops agent (uses saved project runbooks instead of cold-starting a subagent). @devops reads this conversation directly via studio_conversations to verify user intent — do NOT pass free-form notes or instructions. action='deploy' requires BOTH non-empty 'files' and 'commitMessage' and runs automatically when @devops policy is 'auto_deploy' (otherwise opens a compact confirmation popup). Long runs (>20s) return status='running' with a 'jobId' instead of timing out — poll with ask_devops({ action: 'status', jobId }) until finished (do NOT re-call deploy). Read-only action='check'/'verify'/'status' never asks approval.",
     inputSchema: withLeaseToken({
       type: "object",
       properties: {
@@ -258,14 +261,6 @@ const DEVOPS_TOOL_DEFINITIONS = [
         commitMessage: {
           type: "string",
           description: "Conventional Commit message (required for action='deploy').",
-        },
-        notes: {
-          type: "string",
-          description: "Optional brief context for @devops.",
-        },
-        instructions: {
-          type: "string",
-          description: "Alias of 'notes' for brief context passed to @devops.",
         },
         jobId: {
           type: "string",
@@ -918,15 +913,15 @@ const ListSubagentModelsArgs = z.object({
   provider: z.enum(["agy-acp", "codex-openai", "claude-code", "codex"]).optional(),
   refresh: z.boolean().optional(),
 });
-const AskDevOpsArgs = z.object({
-  action: z.enum(["deploy", "check", "verify", "status"]),
-  files: z.array(z.string().trim().min(1).max(500)).max(100).optional(),
-  commitMessage: z.string().trim().min(1).max(200).optional(),
-  notes: z.string().trim().max(4_000).optional(),
-  instructions: z.string().trim().max(4_000).optional(),
-  jobId: z.string().trim().min(1).max(120).optional(),
-  waitSeconds: z.number().int().min(1).max(20).optional(),
-});
+const AskDevOpsArgs = z
+  .object({
+    action: z.enum(["deploy", "check", "verify", "status"]),
+    files: z.array(z.string().trim().min(1).max(500)).max(100).optional(),
+    commitMessage: z.string().trim().min(1).max(200).optional(),
+    jobId: z.string().trim().min(1).max(120).optional(),
+    waitSeconds: z.number().int().min(1).max(20).optional(),
+  })
+  .strict();
 const SpawnSubagentArgs = z.object({
   role: z.string().trim().min(1).max(60),
   prompt: z.string().trim().min(1).max(32_000),
@@ -2349,6 +2344,8 @@ export interface MuseServiceOptions {
   attachmentsDirResolver?: (sessionId: string) => string;
   subagentManager?: MuseSubagentBridge;
   hqDevOpsRunner?: DevOpsRunner;
+  hqRegistry?: HqRegistryService;
+  repo?: StudioRepository;
   conversationsMcpServer?: ConversationsMcpServer;
   todoMcpServer?: TodoMcpServer;
   widgetMcpServer?: WidgetMcpServer;
@@ -2993,6 +2990,8 @@ export class MuseService {
   private lifecycleHooks: MuseLifecycleHooks;
   private subagentManager: MuseSubagentBridge | null = null;
   private hqDevOpsRunner: DevOpsRunner | null = null;
+  private hqRegistry: HqRegistryService | null = null;
+  private repo: StudioRepository | null = null;
   private conversationsMcpServer: ConversationsMcpServer | null = null;
   private todoMcpServer: TodoMcpServer | null = null;
   private widgetMcpServer: WidgetMcpServer | null = null;
@@ -3040,6 +3039,8 @@ export class MuseService {
     this.attachmentsDirResolver = opts.attachmentsDirResolver ?? ensureAttachmentsDir;
     this.subagentManager = opts.subagentManager ?? null;
     this.hqDevOpsRunner = opts.hqDevOpsRunner ?? null;
+    this.hqRegistry = opts.hqRegistry ?? null;
+    this.repo = opts.repo ?? null;
     this.conversationsMcpServer = opts.conversationsMcpServer ?? null;
     this.todoMcpServer = opts.todoMcpServer ?? null;
     this.widgetMcpServer = opts.widgetMcpServer ?? null;
@@ -3104,8 +3105,14 @@ export class MuseService {
     this.subagentManager = manager;
   }
 
-  setHqDevOpsRunner(runner: DevOpsRunner | null): void {
+  setHqDevOpsRunner(
+    runner: DevOpsRunner | null,
+    registry?: HqRegistryService | null,
+    repo?: StudioRepository | null,
+  ): void {
     this.hqDevOpsRunner = runner;
+    if (registry !== undefined) this.hqRegistry = registry;
+    if (repo !== undefined) this.repo = repo;
   }
 
   setMcpBridges(bridges: {
@@ -5599,7 +5606,7 @@ export class MuseService {
             ? " và 3 tool đọc skills/rules (skill_list, skill_read, skill_read_file)"
             : "";
           const devopsHintWritable = this.hqDevOpsRunner
-            ? " Khi user yêu cầu commit/push/deploy/verify prod, ưu tiên gọi `ask_devops` (agent @devops chuyên biệt có sẵn runbook project, action='deploy' luôn cần user bấm duyệt) thay vì cold-start `spawn_subagent` mới."
+            ? " Khi user yêu cầu commit/push/deploy/verify prod, ưu tiên gọi `ask_devops` (agent @devops chuyên biệt có sẵn runbook project; @devops tự đọc conv này qua studio_conversations để xác minh ý định user, KHÔNG truyền notes/instructions tự do) thay vì cold-start `spawn_subagent` mới."
             : "";
           const modeTag = input.writable
             ? input.sandboxExec
@@ -7946,15 +7953,18 @@ export class MuseService {
         }
         const parsed = AskDevOpsArgs.safeParse(rawArgs);
         if (!parsed.success) {
+          const hasUnrecognized = parsed.error.issues.some((i) => i.code === "unrecognized_keys");
+          const hint = hasUnrecognized
+            ? " Do not pass free-form notes/instructions — @devops reads this conversation directly via studio_conversations to verify user intent."
+            : "";
           return errOut(
-            `Invalid args for ask_devops: ${parsed.error.issues.map((i) => `${i.path.join(".") || "args"}: ${i.message}`).join("; ")}`,
+            `Invalid args for ask_devops: ${parsed.error.issues.map((i) => `${i.path.join(".") || "args"}: ${i.message}`).join("; ")}.${hint}`,
           );
         }
         if (lease.signal.aborted) return errOut("Muse lease aborted.");
         if (isSuspectBlockedNow()) return errOut(SUSPECT_BLOCKED_ERR);
 
         const callStartedAt = Date.now();
-        const mergedNotes = parsed.data.notes || parsed.data.instructions || undefined;
         const maxInlineWaitMs = Math.min(parsed.data.waitSeconds ?? 18, 20) * 1_000;
 
         if (parsed.data.action === "status") {
@@ -7998,6 +8008,7 @@ export class MuseService {
           }
         }
 
+        let approvedByOwner = false;
         if (parsed.data.action === "deploy") {
           if (!lease.writable) {
             return errOut(
@@ -8009,7 +8020,7 @@ export class MuseService {
           if (!parsed.data.commitMessage) missing.push("commitMessage (Conventional Commit string)");
           if (missing.length > 0) {
             return errOut(
-              `ask_devops action='deploy' is missing required field(s): ${missing.join(", ")}. Example: { action: "deploy", files: ["apps/web/src/App.tsx"], commitMessage: "feat(web): update UI", notes: "optional context" }`,
+              `ask_devops action='deploy' is missing required field(s): ${missing.join(", ")}. Example: { action: "deploy", files: ["apps/web/src/App.tsx"], commitMessage: "feat(web): update UI" }`,
             );
           }
           const activeJob = this.hqDevOpsRunner.getActiveJobForProject(lease.projectId);
@@ -8025,26 +8036,46 @@ export class MuseService {
               ),
             );
           }
-          const approvalDetails = [
-            `Project: ${lease.projectName}`,
-            `Action: deploy`,
-            `Commit: ${parsed.data.commitMessage}`,
-            `Files (${files.length}):`,
-            ...files.map((f) => `- ${f}`),
-            ...(mergedNotes ? ["", `Notes: ${mergedNotes}`] : []),
-          ].join("\n");
-          // Always require explicit human approval for Muse-initiated deploy, even in Sandbox mode.
-          const approved = await this.enqueueApproval(
-            lease,
-            {
-              kind: "devops",
-              path: lease.projectName,
-              text: approvalDetails,
-              summary: `Deploy ${lease.projectName}: ${parsed.data.commitMessage}`,
-            },
-            reqSignal,
-          );
-          if (!approved) return errOut("User denied DevOps deploy.");
+
+          const effectiveProfile = this.hqRegistry
+            ? await this.hqRegistry.getEffectiveProfile("devops", lease.nodeId)
+            : null;
+          const approvalPolicy = effectiveProfile?.approvalPolicy ?? "auto_deploy";
+          const projectRec = this.repo?.getProject(lease.projectId) ?? null;
+          const runbook =
+            this.hqRegistry && projectRec
+              ? this.hqRegistry.getEffectiveRunbook(projectRec)
+              : null;
+          const scopeEval = runbook ? evaluateDeployScope(files, runbook) : null;
+          const needsPopup =
+            approvalPolicy === "auto_deploy"
+              ? false
+              : approvalPolicy === "auto_web_only" && scopeEval
+                ? !(scopeEval.isWebOnly && !scopeEval.requiresRestart)
+                : true;
+
+          if (needsPopup) {
+            const approvalDetails = [
+              `Project: ${lease.projectName}`,
+              `Action: deploy`,
+              ...(scopeEval ? [`Scope: ${scopeEval.scope}${scopeEval.requiresRestart ? " (requires restart)" : ""}`] : []),
+              `Commit: ${parsed.data.commitMessage}`,
+              `Files (${files.length}):`,
+              ...files.map((f) => `- ${f}`),
+            ].join("\n");
+            const approved = await this.enqueueApproval(
+              lease,
+              {
+                kind: "devops",
+                path: lease.projectName,
+                text: approvalDetails,
+                summary: `Deploy ${lease.projectName}: ${parsed.data.commitMessage}`,
+              },
+              reqSignal,
+            );
+            if (!approved) return errOut("User denied DevOps deploy.");
+            approvedByOwner = true;
+          }
         }
 
         if (lease.signal.aborted) return errOut("Muse lease aborted.");
@@ -8078,11 +8109,11 @@ export class MuseService {
             action: parsed.data.action,
             files: files.length > 0 ? files : undefined,
             commitMessage: parsed.data.commitMessage ? this.sanitizeMsg(parsed.data.commitMessage) : undefined,
-            notes: mergedNotes ? this.sanitizeMsg(mergedNotes) : undefined,
             callerSessionId: lease.sessionId,
             callerTurnId: lease.turnId,
+            callerAdapterId: "muse",
             fromMuse: true,
-            approvedByOwner: parsed.data.action === "deploy",
+            approvedByOwner,
           });
 
           const remainingWaitMs = Math.max(0, 20_000 - (Date.now() - callStartedAt));

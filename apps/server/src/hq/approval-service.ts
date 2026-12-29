@@ -241,7 +241,7 @@ export class HqApprovalService {
     const runbook = this.registry.getEffectiveRunbook(project);
     const scopeEval = evaluateDeployScope(files, runbook);
     const profile = await this.registry.getEffectiveProfile("devops", project.nodeId);
-    const approvalPolicy = profile?.approvalPolicy ?? "always_ask";
+    const approvalPolicy = profile?.approvalPolicy ?? "auto_deploy";
     const activeTurnsCount = this.opts.sessionHost.countActiveTurns?.() ?? 0;
 
     const payload: HqApprovalPayload = {
@@ -258,10 +258,11 @@ export class HqApprovalService {
       : `Deploy ${project.name} (web only)`;
 
     const canAutoApprove =
-      approvalPolicy === "auto_web_only" &&
-      files.length > 0 &&
-      scopeEval.isWebOnly &&
-      !scopeEval.requiresRestart;
+      approvalPolicy === "auto_deploy" ||
+      (approvalPolicy === "auto_web_only" &&
+        files.length > 0 &&
+        scopeEval.isWebOnly &&
+        !scopeEval.requiresRestart);
 
     const approvalId = crypto.randomUUID();
     const approval = this.repo.createHqApproval({
@@ -275,7 +276,7 @@ export class HqApprovalService {
       summary,
       payload,
       status: canAutoApprove ? "approved" : "pending",
-      decisionNote: canAutoApprove ? "auto_web_only" : null,
+      decisionNote: canAutoApprove ? approvalPolicy : null,
       resolvedAt: canAutoApprove ? Date.now() : null,
     });
 
@@ -404,6 +405,8 @@ export class HqApprovalService {
         commitMessage: approval.payload.commitMessage,
         notes: approval.payload.notes,
         hqTaskId: task.id,
+        callerSessionId: task.workerSessionId ?? task.chiefSessionId,
+        callerTurnId: task.workerTurnId ?? task.chiefTurnId,
         approvedByOwner: true,
       });
 

@@ -25,8 +25,9 @@ export const HqTaskStatusSchema = z.enum([
 export type HqTaskStatus = z.infer<typeof HqTaskStatusSchema>;
 
 export const HqApprovalPolicySchema = z.enum([
-  "always_ask",
+  "auto_deploy",
   "auto_web_only",
+  "always_ask",
   "never_auto",
 ]);
 export type HqApprovalPolicy = z.infer<typeof HqApprovalPolicySchema>;
@@ -51,7 +52,13 @@ export const HqAgentProfileSchema = z.object({
   thinkingLevel: z.string().trim().min(1).max(60).nullable().optional(),
   systemPromptOverride: z.string().max(16_000).nullable().optional(),
   approvalPolicy: HqApprovalPolicySchema.default("always_ask"),
-  compactTokenThreshold: z.number().int().min(20_000).max(200_000).default(80_000),
+  compactTokenThreshold: z
+    .number()
+    .int()
+    .refine((v) => v === 0 || (v >= 20_000 && v <= 400_000), {
+      message: "compactTokenThreshold must be 0 (off) or between 20000 and 400000",
+    })
+    .default(80_000),
   updatedAt: z.number(),
 });
 export type HqAgentProfile = z.infer<typeof HqAgentProfileSchema>;
@@ -352,4 +359,14 @@ export interface HqArchiveResponse {
   compacted: boolean;
   totalTurns: number;
   message?: string;
+}
+
+export interface HqDevOpsSessionResponse {
+  session: SessionSummary;
+  profile: HqAgentProfile | null;
+  contextStats: {
+    lastContextUsedTokens: number | null;
+    lastInputTokens: number;
+    compactTokenThreshold: number;
+  };
 }

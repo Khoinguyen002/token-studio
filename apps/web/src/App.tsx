@@ -2153,6 +2153,28 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
     [hydratedDrawerSession, studio, updateSessionDrawer],
   );
 
+  const [devopsSessionIdByNode, setDevopsSessionIdByNode] = useState<Record<string, string>>({});
+  const openDevOpsSession = useCallback(async () => {
+    setMobileSidebarOpen(false);
+    try {
+      const res = await api.hqDevOpsSession(workspaceNodeId);
+      setDevopsSessionIdByNode((prev) =>
+        prev[workspaceNodeId] === res.session.id ? prev : { ...prev, [workspaceNodeId]: res.session.id },
+      );
+      studio.selectSession(res.session.id);
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : "Không mở được conversation @devops",
+        "error",
+      );
+    }
+  }, [showToast, studio, workspaceNodeId]);
+  const trackedDevOpsSessionId = devopsSessionIdByNode[workspaceNodeId] ?? null;
+  const devopsRunning = Boolean(
+    (activeSession?.hqRole === "devops" && studio.runningMap[activeSession.id]) ||
+      (trackedDevOpsSessionId && studio.runningMap[trackedDevOpsSessionId]),
+  );
+
   return (
     <div className="app-viewport-fixed flex bg-agy-canvas text-zinc-100 overflow-hidden">
       {mobileSidebarOpen && (
@@ -2211,6 +2233,9 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
         onOpenAddProject={() => setAddProjectOpen(true)}
         onOpenNodes={() => setNodesOpen(true)}
         hqPendingApprovalsCount={studio.hqPendingApprovalsCount}
+        onOpenDevOps={() => void openDevOpsSession()}
+        devopsActive={activeSession?.hqRole === "devops"}
+        devopsRunning={devopsRunning}
         onOpenChiefHq={() => {
           setMobileSidebarOpen(false);
           navigate(`/node/${encodeURIComponent(workspaceNodeId)}/hq`);
@@ -2810,6 +2835,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
               setSettingsOpen(false);
               refreshMuseStatus();
             }}
+            onOpenDevOps={() => void openDevOpsSession()}
             onToast={showToast}
             onExtensionsChanged={() => setExtensionsRevision((v) => v + 1)}
             onSaved={async () => {

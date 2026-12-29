@@ -247,7 +247,14 @@ function widgetPromptBlock(): string {
   return "studio_widgets:suggest_next_steps works in plan mode too. Use once at turn end only for 2–4 concrete next actions or choices.";
 }
 
-function hqPromptBlock(role: HqPersistentRole): string {
+function hqPromptBlock(role: HqPersistentRole | "caller"): string {
+  if (role === "caller") {
+    return [
+      "[DEVOPS DELEGATION (studio_hq MCP)]",
+      "When the user asks to commit, push, build, deploy, or verify production for this project, prefer calling `studio_hq:ask_devops` (`action: \"deploy\" | \"check\" | \"verify\" | \"status\"`, structured `files` + `commitMessage`) instead of manually running deploy scripts.",
+      "Do NOT pass free-form instructions/notes — `@devops` reads this conversation directly via `studio_conversations` to verify user intent and follows the project runbook.",
+    ].join("\n");
+  }
   if (role === "chief") {
     return [
       "[CHIEF HQ — L1 ORCHESTRATOR (studio_hq MCP)]",
@@ -256,7 +263,7 @@ function hqPromptBlock(role: HqPersistentRole): string {
       "- Available MCP tools under `studio_hq`: `hq_list_projects`, `hq_list_active_tasks`, `hq_dispatch_project`, `hq_request_deploy`, `hq_dispatch_devops_readonly`, `hq_cancel_task`.",
       "- When the owner message includes `[HQ_REPLY_REF]`, forward `refTaskId`, `refSessionId`, and `refTurnId` directly to `hq_dispatch_project` without reading old raw transcripts.",
       "- `hq_dispatch_project` runs asynchronously and attaches a live interactive Card to your turn immediately. After calling it, reply concisely (1–2 sentences) in the owner's language confirming the dispatch; do NOT claim work is already finished while status is `routing`.",
-      "- For any production deploy, ALWAYS call `hq_request_deploy` so the owner approves first.",
+      "- For any production deploy, ALWAYS call `hq_request_deploy` (auto-deploys immediately if policy is `auto_deploy`).",
     ].join("\n");
   }
   if (role === "lead") {
@@ -270,12 +277,15 @@ function hqPromptBlock(role: HqPersistentRole): string {
     ].join("\n");
   }
   return [
-    "[DEVOPS SPECIALIST — L2-Ops (studio_hq MCP)]",
-    "You are `@devops` (L2-Ops), cross-project deployment and verification specialist.",
-    "- For `check` / `verify` in `plan` mode (read-only), call `hq_run_verify` (runs the project's saved `--verify-only` script or read-only git checks) and `hq_check_deploy_safety` — do NOT look for `node_exec`.",
-    "- Use `hq_get_runbook`, `hq_check_deploy_safety`, `hq_run_verify`, `hq_mark_pending_restart` (before any service restart), and `hq_update_runbook` (if a runbook was missing/outdated).",
-    "- ONLY call `hq_report_deploy` when the prompt explicitly provides an `hqTaskId`; skip it for standalone or `ask_devops` runs.",
-    "- Follow the project runbook strictly and return a concise ```json summary block.",
+    "[DEVOPS SPECIALIST — L2-Ops (studio_hq + studio_conversations MCP)]",
+    "You are `@devops` (L2-Ops), the persistent node-wide deployment and verification specialist serving ALL projects on this node.",
+    "- Your workspace root is the node `fs_root`: always pass `cwd: \"<project.path>\"` on `node_exec` / git tools and `projectId` on `hq_*` tools.",
+    "- CALLER VERIFICATION (mandatory before any commit/push/deploy): check `[TRUSTED CALLER VERIFICATION]` user messages and call `studio_conversations:get_conversation` / `read_conversation_turn` on `callerSessionId` whenever you need more context on what changed or whether the user actually authorized deploy. Fail closed (`ok: false`) if unauthorized or mismatched.",
+    "- If a project has no saved runbook, explore deploy instructions minimally once, save them with `hq_update_runbook`, then execute so future runs never re-explore (even after auto-compact/rollover).",
+    "- For `check` / `verify` in `plan` mode (read-only), call `hq_run_verify({ projectId })` and `hq_check_deploy_safety({ projectId })` directly.",
+    "- Before restarting `token-studio`, ALWAYS check `hq_check_deploy_safety` — NEVER restart if another unrelated session is actively running.",
+    "- Call `hq_mark_pending_restart` before any service restart. ONLY call `hq_report_deploy` when the prompt explicitly provides an `hqTaskId`; skip it for standalone or `ask_devops` runs.",
+    "- Return a concise Vietnamese summary plus a ```json summary block.",
   ].join("\n");
 }
 
@@ -3311,6 +3321,7 @@ export class AgentSessionManager {
     let widgetMcp: import("@studio/protocol").WidgetMcpConfig | undefined;
     let skillsMcpCfg: import("@studio/protocol").SkillsMcpConfig | undefined;
     let hqMcp: HqMcpConfig | undefined;
+    let hqMcpRole: HqPersistentRole | "caller" | undefined;
     let skillsMcpEager = false;
     let lazyTaskMcp: import("@studio/protocol").TaskMcpConfig | undefined;
     let lazyNodeMcp: import("@studio/protocol").NodeMcpConfig | undefined;
@@ -4183,7 +4194,8 @@ export class AgentSessionManager {
         this.taskServices?.conversationsMcpServer &&
         !isBuiltinDisabled("studio_conversations")
       ) {
-        const canEager = isBuiltinActive("studio_conversations");
+        const canEager =
+          isBuiltinActive("studio_conversations") || session.hqRole === "devops";
         const canLazy = hasLazyBridge && lazyBuiltinMeta.has("studio_conversations");
         if (canEager || canLazy) {
           const convCfg = this.taskServices.conversationsMcpServer.registerTurnToken({
@@ -4305,15 +4317,32 @@ export class AgentSessionManager {
         }
       }
 
-      if (useHubMcp && isHqSystemRole && this.taskServices?.hqMcpServer) {
-        hqMcp = this.taskServices.hqMcpServer.registerTurnToken({
-          role: session.hqRole as HqPersistentRole,
-          sessionId: session.id,
-          turnId,
-          projectId: session.projectId ?? null,
-          nodeId: session.nodeId ?? null,
-          turnGate: rt.toolGate,
-        });
+      if (useHubMcp && this.taskServices?.hqMcpServer) {
+        if (isHqSystemRole) {
+          hqMcpRole = session.hqRole as HqPersistentRole;
+          hqMcp = this.taskServices.hqMcpServer.registerTurnToken({
+            role: hqMcpRole,
+            sessionId: session.id,
+            turnId,
+            projectId: session.projectId ?? null,
+            nodeId: session.nodeId ?? null,
+            permissionMode: params.permissionMode,
+            adapterId: params.adapterId,
+            turnGate: rt.toolGate,
+          });
+        } else if (session.sessionType !== "sub" && session.projectId && session.nodeId) {
+          hqMcpRole = "caller";
+          hqMcp = this.taskServices.hqMcpServer.registerTurnToken({
+            role: "caller",
+            sessionId: session.id,
+            turnId,
+            projectId: session.projectId,
+            nodeId: session.nodeId,
+            permissionMode: params.permissionMode,
+            adapterId: params.adapterId,
+            turnGate: rt.toolGate,
+          });
+        }
       }
 
       if (hasLazyBridge && this.taskServices?.extMcpProxy) {
@@ -4372,7 +4401,7 @@ export class AgentSessionManager {
         todoMcp ? todoPromptBlock() : "",
         widgetMcp ? widgetPromptBlock() : "",
         skillsMcpEager ? skillsPromptBlock() : "",
-        hqMcp ? hqPromptBlock(session.hqRole as HqPersistentRole) : "",
+        hqMcp && hqMcpRole ? hqPromptBlock(hqMcpRole) : "",
         resolvedExt.systemPromptAddition.trim(),
       ]
         .filter(Boolean)
@@ -5731,6 +5760,47 @@ export class AgentSessionManager {
       };
     } finally {
       this.compactingSessions.delete(params.sessionId);
+    }
+  }
+
+  async resetSessionContextForRollover(sessionId: string, summary: string): Promise<void> {
+    if (this.shuttingDown || this.activeTurns.has(sessionId) || this.compactingSessions.has(sessionId)) {
+      return;
+    }
+    const session = this.repo.getSessionWithTurns(sessionId);
+    if (!session) return;
+    this.compactingSessions.add(sessionId);
+    try {
+      if (
+        this.autonomousTurns.has(sessionId) ||
+        session.externalSessionAdapterId === "agy-acp" ||
+        this.taskServices?.agyManager?.getRuntimeState?.(sessionId)
+      ) {
+        this.settleAgyAutonomousTurn(sessionId);
+        try {
+          await this.taskServices?.agyManager?.closeSession(sessionId);
+        } catch {
+          // ignore close failure on stale AGY slot
+        }
+      }
+      const now = Date.now();
+      const lastSeq = session.turns[session.turns.length - 1]?.seq ?? session.turnCount;
+      this.repo.setSessionCompaction(sessionId, {
+        summary: redactString(summary, this.obs?.redactContext),
+        archivePath: null,
+        compactedAt: now,
+        compactedUpToSeq: lastSeq,
+        resetExternalSessionId: true,
+        handoverKind: "compact",
+      });
+      this.broadcast({
+        type: "session_updated",
+        sessionId,
+        updatedAt: now,
+        lastMessageAt: session.lastMessageAt,
+      });
+    } finally {
+      this.compactingSessions.delete(sessionId);
     }
   }
 }

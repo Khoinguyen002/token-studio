@@ -4,29 +4,48 @@ import {
   type AdapterId,
   type HqMcpConfig,
   type HqPersistentRole,
+  type PermissionMode,
 } from "@studio/protocol";
 import type { Context } from "hono";
 import { z } from "zod";
+import { isBlockedMusePath, isWriteProtectedMusePath } from "../agent/muse-guard.js";
 import type { TurnToolGate } from "../agent/turn-tool-gate.js";
 import type { StudioRepository } from "../db/repository.js";
 import { redactString } from "../logging/redact.js";
 import type { SfClient } from "../nodes/sf-client.js";
-import type { HqApprovalService } from "./approval-service.js";
+import { evaluateDeployScope, type HqApprovalService } from "./approval-service.js";
+import type { DevOpsRunner } from "./devops-runner.js";
 import type { ProjectWriteLockManager } from "./lock-manager.js";
 import type { HqOrchestrator } from "./orchestrator.js";
 import type { HqRegistryService } from "./registry.js";
 
 const MCP_TOKEN_ENV_VAR = "STUDIO_HQ_MCP_TOKEN";
 
+export type HqMcpTokenRole = HqPersistentRole | "caller";
+
 export interface HqMcpTurnContext {
-  role: HqPersistentRole;
+  role: HqMcpTokenRole;
   sessionId: string;
   turnId: string;
   projectId: string | null;
   nodeId?: string | null;
+  permissionMode?: PermissionMode;
+  adapterId?: AdapterId;
   turnGate?: TurnToolGate;
   closed: boolean;
 }
+
+const CALLER_TOOL_NAMES = new Set(["ask_devops"]);
+
+export const AskDevOpsStructuredArgsSchema = z
+  .object({
+    action: z.enum(["deploy", "check", "verify", "status"]),
+    files: z.array(z.string().trim().min(1).max(500)).max(100).optional(),
+    commitMessage: z.string().trim().min(1).max(200).optional(),
+    jobId: z.string().trim().min(1).max(120).optional(),
+    waitSeconds: z.number().int().min(1).max(20).optional(),
+  })
+  .strict();
 
 const CHIEF_TOOL_NAMES = new Set([
   "hq_list_projects",
@@ -189,6 +208,7 @@ export interface HqMcpServerDeps {
   lockManager: ProjectWriteLockManager;
   approvalService: HqApprovalService;
   orchestrator: HqOrchestrator;
+  devOpsRunner?: DevOpsRunner;
   sfClient?: Pick<SfClient, "exec">;
   countActiveTurns?: () => number;
 }
@@ -224,7 +244,46 @@ export class HqMcpServer {
     this.tokens.clear();
   }
 
-  getToolDefinitions(role: HqPersistentRole) {
+  getToolDefinitions(role: HqMcpTokenRole) {
+    if (role === "caller") {
+      return [
+        {
+          name: "ask_devops",
+          description:
+            "Delegate commit, push, build, deploy, pre-deploy check, or prod verification for this project to the persistent node-wide @devops agent. @devops reads this conversation directly via studio_conversations to verify user intent — do NOT pass free-form notes or instructions. action='deploy' requires BOTH non-empty 'files' and 'commitMessage' and runs automatically when @devops policy is 'auto_deploy'. Long runs (>20s) return status='running' with a 'jobId' — poll with ask_devops({ action: 'status', jobId }) until finished.",
+          inputSchema: {
+            type: "object",
+            required: ["action"],
+            additionalProperties: false,
+            properties: {
+              action: { type: "string", enum: ["deploy", "check", "verify", "status"] },
+              files: {
+                type: "array",
+                items: { type: "string" },
+                maxItems: 100,
+                description: "Exact relative file paths to stage, commit, and deploy (required for action='deploy').",
+              },
+              commitMessage: {
+                type: "string",
+                maxLength: 200,
+                description: "Single-line Conventional Commit message (required for action='deploy').",
+              },
+              jobId: {
+                type: "string",
+                maxLength: 120,
+                description: "Optional @devops jobId to poll when action='status'.",
+              },
+              waitSeconds: {
+                type: "integer",
+                minimum: 1,
+                maximum: 20,
+                description: "Max seconds to wait inline (1..20) before returning status='running'.",
+              },
+            },
+          },
+        },
+      ];
+    }
     if (role === "chief") {
       return [
         {
@@ -433,10 +492,171 @@ export class HqMcpServer {
     ];
   }
 
-  private isToolAllowedForRole(role: HqPersistentRole, toolName: string): boolean {
+  private isToolAllowedForRole(role: HqMcpTokenRole, toolName: string): boolean {
+    if (role === "caller") return CALLER_TOOL_NAMES.has(toolName);
     if (role === "chief") return CHIEF_TOOL_NAMES.has(toolName);
     if (role === "lead") return LEAD_TOOL_NAMES.has(toolName);
     return DEVOPS_TOOL_NAMES.has(toolName);
+  }
+
+  private async handleAskDevOpsTool(ctx: HqMcpTurnContext, rawArgs: unknown) {
+    if (!this.deps.devOpsRunner) {
+      return mcpToolErr("@devops runner is not available.");
+    }
+    if (!ctx.projectId) {
+      return mcpToolErr("ask_devops requires a project session bound to a remote node.");
+    }
+    const project = this.deps.repo.getProject(ctx.projectId);
+    if (!project) {
+      return mcpToolErr(`Project not found: ${ctx.projectId}`);
+    }
+    if (!project.nodeId) {
+      return mcpToolErr(`Project "${project.name}" is missing nodeId.`);
+    }
+    const parsed = AskDevOpsStructuredArgsSchema.safeParse(rawArgs);
+    if (!parsed.success) {
+      const hasUnrecognized = parsed.error.issues.some((i) => i.code === "unrecognized_keys");
+      const hint = hasUnrecognized
+        ? " Do not pass free-form notes/instructions — @devops reads this conversation directly via studio_conversations to verify user intent."
+        : "";
+      return mcpToolErr(
+        `Invalid args for ask_devops: ${parsed.error.issues.map((i) => `${i.path.join(".") || "args"}: ${i.message}`).join("; ")}.${hint}`,
+      );
+    }
+
+    const callStartedAt = Date.now();
+    const maxInlineWaitMs = Math.min(parsed.data.waitSeconds ?? 18, 20) * 1_000;
+
+    if (parsed.data.action === "status") {
+      const targetJob = parsed.data.jobId
+        ? this.deps.devOpsRunner.getJob(parsed.data.jobId)
+        : this.deps.devOpsRunner.getLatestJobForProject(project.id);
+      if (parsed.data.jobId && (!targetJob || targetJob.projectId !== project.id)) {
+        return mcpToolErr(`@devops job not found for this project: ${parsed.data.jobId}`);
+      }
+      if (!targetJob) {
+        return mcpToolOk({
+          ok: true,
+          status: "idle",
+          summary: "No active or recent @devops job for this project.",
+        });
+      }
+      const snap =
+        targetJob.status === "running"
+          ? (await this.deps.devOpsRunner.waitJob(
+              targetJob.jobId,
+              Math.min(parsed.data.waitSeconds ?? 15, 20) * 1_000,
+            )) ?? targetJob
+          : targetJob;
+      return mcpToolOk(
+        snap.status === "running"
+          ? {
+              ...snap,
+              nextStep: `Call ask_devops({ action: "status", jobId: "${snap.jobId}" }) to keep polling until completion.`,
+            }
+          : snap,
+      );
+    }
+
+    const files = parsed.data.files ?? [];
+    for (const f of files) {
+      if (isBlockedMusePath(f) || isWriteProtectedMusePath(f)) {
+        return mcpToolErr(`Blocked sensitive or protected path in ask_devops files: ${f}`);
+      }
+    }
+
+    if (parsed.data.action === "deploy") {
+      if (ctx.permissionMode === "plan") {
+        return mcpToolErr(
+          "Plan mode (read-only) cannot deploy. Switch the session to Accept Edits / auto mode first.",
+        );
+      }
+      const missing: string[] = [];
+      if (files.length === 0) missing.push("files (non-empty array of relative file paths)");
+      if (!parsed.data.commitMessage) missing.push("commitMessage (Conventional Commit string)");
+      if (missing.length > 0) {
+        return mcpToolErr(
+          `ask_devops action='deploy' is missing required field(s): ${missing.join(", ")}. Example: { action: "deploy", files: ["apps/web/src/App.tsx"], commitMessage: "feat(web): update UI" }`,
+        );
+      }
+      if (/[\r\n]/.test(parsed.data.commitMessage!)) {
+        return mcpToolErr("commitMessage must be a single line.");
+      }
+
+      const profile = await this.deps.registry.getEffectiveProfile("devops", project.nodeId);
+      const approvalPolicy = profile?.approvalPolicy ?? "auto_deploy";
+      const runbook = this.deps.registry.getEffectiveRunbook(project);
+      const scopeEval = evaluateDeployScope(files, runbook);
+      const allowedAuto =
+        approvalPolicy === "auto_deploy" ||
+        (approvalPolicy === "auto_web_only" &&
+          scopeEval.isWebOnly &&
+          !scopeEval.requiresRestart);
+      if (!allowedAuto) {
+        return mcpToolOk({
+          ok: false,
+          status: "approval_required",
+          scope: scopeEval.scope,
+          requiresRestart: scopeEval.requiresRestart,
+          approvalPolicy,
+          summary: `Current @devops policy ("${approvalPolicy}") requires owner approval for scope "${scopeEval.scope}". Switch @devops policy to "auto_deploy" in Settings → Chief HQ or request deploy via Chief HQ.`,
+        });
+      }
+
+      const activeJob = this.deps.devOpsRunner.getActiveJobForProject(project.id);
+      if (activeJob) {
+        return mcpToolOk({
+          ...activeJob,
+          alreadyRunning: true,
+          nextStep: `Call ask_devops({ action: "status", jobId: "${activeJob.jobId}" }) instead of starting a duplicate deploy.`,
+        });
+      }
+    } else {
+      const activeJob = this.deps.devOpsRunner.getActiveJobForProject(project.id);
+      if (activeJob) {
+        const waited =
+          (await this.deps.devOpsRunner.waitJob(activeJob.jobId, Math.min(15_000, maxInlineWaitMs))) ??
+          activeJob;
+        if (waited.status === "running") {
+          return mcpToolOk({
+            ...waited,
+            alreadyRunning: true,
+            summary: `@devops đang bận chạy tác vụ trước đó (${waited.action}). Gọi ask_devops(action='status', jobId='${waited.jobId}') để theo dõi.`,
+            nextStep: `Call ask_devops({ action: "status", jobId: "${waited.jobId}" }) until finished.`,
+          });
+        }
+      }
+    }
+
+    const started = this.deps.devOpsRunner.startJob({
+      projectId: project.id,
+      action: parsed.data.action,
+      files: files.length > 0 ? files : undefined,
+      commitMessage: parsed.data.commitMessage,
+      callerSessionId: ctx.sessionId,
+      callerTurnId: ctx.turnId,
+      callerAdapterId: ctx.adapterId,
+      fromMuse: false,
+      approvedByOwner: false,
+    });
+    const remainingWaitMs = Math.max(0, 20_000 - (Date.now() - callStartedAt));
+    const finalSnap =
+      started.alreadyRunning && started.job.status === "running"
+        ? started.job
+        : remainingWaitMs >= 2_000
+          ? (await this.deps.devOpsRunner.waitJob(
+              started.job.jobId,
+              Math.min(remainingWaitMs, maxInlineWaitMs),
+            )) ?? started.job
+          : started.job;
+    return mcpToolOk(
+      finalSnap.status === "running"
+        ? {
+            ...finalSnap,
+            nextStep: `Still running — poll with ask_devops({ action: "status", jobId: "${finalSnap.jobId}" }) instead of re-calling ${parsed.data.action}.`,
+          }
+        : finalSnap,
+    );
   }
 
   private async handleToolCall(ctx: HqMcpTurnContext, toolName: string, rawArgs: unknown) {
@@ -445,6 +665,11 @@ export class HqMcpServer {
     }
     if (!this.isToolAllowedForRole(ctx.role, toolName)) {
       return mcpToolErr(`Tool "${toolName}" is not permitted for HQ role "${ctx.role}".`);
+    }
+
+    // ---- Caller tools (all regular project sessions) ----
+    if (ctx.role === "caller" && toolName === "ask_devops") {
+      return this.handleAskDevOpsTool(ctx, rawArgs);
     }
 
     // ---- Chief tools ----
@@ -547,6 +772,11 @@ export class HqMcpServer {
       if (!pid) return mcpToolErr("projectId is required.");
       const project = this.deps.repo.getProject(pid);
       if (!project) return mcpToolErr(`Project not found: ${pid}`);
+      if (ctx.nodeId && project.nodeId && project.nodeId !== ctx.nodeId) {
+        return mcpToolErr(
+          `Project "${project.name}" belongs to node "${project.nodeId}", not "${ctx.nodeId}".`,
+        );
+      }
       return mcpToolOk({ runbook: this.deps.registry.getEffectiveRunbook(project) });
     }
     if (toolName === "hq_update_runbook") {
@@ -556,6 +786,11 @@ export class HqMcpServer {
       if (!pid) return mcpToolErr("projectId is required.");
       const project = this.deps.repo.getProject(pid);
       if (!project) return mcpToolErr(`Project not found: ${pid}`);
+      if (ctx.nodeId && project.nodeId && project.nodeId !== ctx.nodeId) {
+        return mcpToolErr(
+          `Project "${project.name}" belongs to node "${project.nodeId}", not "${ctx.nodeId}".`,
+        );
+      }
       const existing = this.deps.registry.getEffectiveRunbook(project);
       const saved = this.deps.repo.upsertProjectRunbook({
         projectId: pid,

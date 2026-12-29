@@ -222,6 +222,38 @@ export function registerHqRoutes(app: Hono, deps: ServerDeps): void {
     return c.json({ ok: true, released });
   });
 
+  app.get("/api/hq/devops/session", async (c) => {
+    const nodeId = c.req.query("nodeId")?.trim() || null;
+    if (!nodeId) {
+      return c.json({ error: "nodeId query parameter is required." }, 400);
+    }
+    try {
+      const nodeRec = await deps.sfClient?.getNode(nodeId).catch(() => null);
+      const { session, profile } = await hqRegistry.getOrCreateWarmSession(
+        "devops",
+        null,
+        null,
+        { nodeId, nodeName: nodeRec?.name ?? null },
+      );
+      const stats = deps.logStore?.getSessionContextStats?.(
+        session.id,
+        session.adapterId,
+        session.compactedAt ?? undefined,
+      );
+      return c.json({
+        session,
+        profile,
+        contextStats: {
+          lastContextUsedTokens: stats?.lastContextUsedTokens ?? null,
+          lastInputTokens: stats?.lastInputTokens ?? 0,
+          compactTokenThreshold: profile.compactTokenThreshold ?? 80_000,
+        },
+      });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  });
+
   app.post("/api/hq/devops/dispatch", async (c) => {
     const body = (await c.req.json().catch(() => null)) as unknown;
     const parsed = DispatchDevOpsBodySchema.safeParse(body);

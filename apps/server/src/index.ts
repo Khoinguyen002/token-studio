@@ -528,9 +528,13 @@ const hqRegistry = new HqRegistryService(repo, {
 const hqDevOpsRunner = new DevOpsRunner(repo, hqRegistry, hqLockManager, {
   sessionHost: {
     runTurn: (params, opts) => sessionManager.runTurn(params, opts),
+    compactSession: (params) => sessionManager.compactSession(params),
+    resetSessionContextForRollover: (sessionId, summary) =>
+      sessionManager.resetSessionContextForRollover(sessionId, summary),
     getRuntimeDefaultsSafe: () => sessionManager.getRuntimeDefaultsSafe(),
   },
   sfClient,
+  logStore,
   loggerBus,
 });
 const hqApprovalService = new HqApprovalService(repo, hqRegistry, hqDevOpsRunner, hqLockManager, {
@@ -569,11 +573,12 @@ const hqMcpServer = new HqMcpServer({
   lockManager: hqLockManager,
   approvalService: hqApprovalService,
   orchestrator: hqOrchestrator,
+  devOpsRunner: hqDevOpsRunner,
   sfClient,
   countActiveTurns: () => sessionManager.getActiveTurnCount(),
 });
 hqMcpRef = hqMcpServer;
-museService.setHqDevOpsRunner(hqDevOpsRunner);
+museService.setHqDevOpsRunner(hqDevOpsRunner, hqRegistry, repo);
 
 const subagentMcpServer = new SubagentMcpServer({
   portProvider: getListeningPort,

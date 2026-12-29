@@ -418,6 +418,10 @@ export const api = {
       `/api/hq/locks/${encodeURIComponent(projectId)}${nodeId ? `?nodeId=${encodeURIComponent(nodeId)}` : ""}`,
       { method: "DELETE" },
     ),
+  hqDevOpsSession: (nodeId: string) =>
+    requestJson<import("@studio/protocol").HqDevOpsSessionResponse>(
+      `/api/hq/devops/session?nodeId=${encodeURIComponent(nodeId)}`,
+    ),
   hqPeekTurn: (sessionId: string, turnId: string) =>
     requestJson<import("@studio/protocol").HqPeekTurnResponse>(
       `/api/hq/peek/${encodeURIComponent(sessionId)}/${encodeURIComponent(turnId)}`,
