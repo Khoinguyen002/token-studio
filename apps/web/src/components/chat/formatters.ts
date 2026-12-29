@@ -357,24 +357,93 @@ export function mergeActivityTiming(
   }
 }
 
+/**
+ * Batch boundaries must not depend on whether the provider exposes thinking:
+ * agents like Muse hide it, so a whole turn would collapse into one endless
+ * batch. Beyond thinking/text blocks, a new batch starts when the tool stream
+ * itself shows a break — a long silent gap (the hidden thinking), a phase
+ * change between inspecting and acting, or a hard size cap.
+ */
+const BATCH_MAX_TOOLS = 8;
+const BATCH_GAP_MS = 10_000;
+const BATCH_PHASE_MIN_TOOLS = 3;
+
+type ToolPhase = "inspect" | "act" | "neutral";
+
+function toolPhase(trace: StoredToolTrace): ToolPhase {
+  const cat = getToolCategory(trace.name, trace.input);
+  if (cat === "read" || cat === "search") return "inspect";
+  if (cat === "edit" || cat === "command") return "act";
+  const base = toolBaseName(trace.name);
+  if (/spawn|subagent|deploy|ask_devops|send_to_subagent/.test(base)) return "act";
+  if (/git_status|git_log|git_diff|list|tree|get_context|status|read|search|grep|glob/.test(base)) {
+    return "inspect";
+  }
+  return "neutral";
+}
+
+function shouldStartNewBatch(
+  last: ActivityBatchSegment,
+  trace: StoredToolTrace,
+  adapterId: string | undefined,
+): boolean {
+  // Codex reasoning stays its own segment; tools never merge into it.
+  if (last.thinking && adapterId === "codex-openai") return true;
+  if (last.tools.length === 0) return false;
+  if (last.tools.length >= BATCH_MAX_TOOLS) return true;
+  const prev = last.tools[last.tools.length - 1]!;
+  if (
+    last.tools.length >= 2 &&
+    trace.startedAt !== undefined &&
+    prev.finishedAt !== undefined &&
+    trace.startedAt - prev.finishedAt > BATCH_GAP_MS
+  ) {
+    return true;
+  }
+  if (last.tools.length >= BATCH_PHASE_MIN_TOOLS) {
+    const batchPhase = last.tools.map(toolPhase).find((p) => p !== "neutral");
+    const nextPhase = toolPhase(trace);
+    if (batchPhase && nextPhase !== "neutral" && nextPhase !== batchPhase) return true;
+  }
+  return false;
+}
+
+function appendToolToSegments(
+  segments: TurnTimelineSegment[],
+  trace: StoredToolTrace,
+  adapterId: string | undefined,
+  blockStartedAt?: number,
+): void {
+  const last = segments[segments.length - 1];
+  if (last && last.kind === "activity" && !shouldStartNewBatch(last, trace, adapterId)) {
+    last.tools.push(trace);
+    mergeActivityTiming(last, trace.startedAt ?? blockStartedAt, trace.finishedAt);
+    return;
+  }
+  segments.push({
+    kind: "activity",
+    id: `batch:${trace.id}`,
+    tools: [trace],
+    startedAt: trace.startedAt ?? blockStartedAt,
+    finishedAt: trace.finishedAt,
+  });
+}
+
 export function buildTurnTimelineSegments(turn: StoredTurn): TurnTimelineSegment[] {
   const blocks = turn.blocks;
   if (!blocks || blocks.length === 0) {
     const legacy: TurnTimelineSegment[] = [];
     const legacyThinking = turn.thinking?.trim() ? turn.thinking : "";
     const visibleTools = turn.tools.filter((t) => !isHiddenTurnTool(t.name, t.input));
-    if (legacyThinking || visibleTools.length > 0) {
-      const seg: ActivityBatchSegment = {
+    if (legacyThinking) {
+      legacy.push({
         kind: "activity",
         id: `${turn.id}:legacy-activity`,
-        thinking: legacyThinking
-          ? { id: `${turn.id}:legacy-think`, text: legacyThinking }
-          : undefined,
-        tools: visibleTools,
-      };
-      for (const t of visibleTools) mergeActivityTiming(seg, t.startedAt, t.finishedAt);
-      legacy.push(seg);
+        thinking: { id: `${turn.id}:legacy-think`, text: legacyThinking },
+        tools: [],
+      });
     }
+    for (const t of visibleTools) appendToolToSegments(legacy, t, turn.adapterId);
     if (turn.text) {
       legacy.push({ kind: "text", id: `${turn.id}:legacy-text`, text: turn.text });
     }
@@ -416,39 +485,14 @@ export function buildTurnTimelineSegments(turn: StoredTurn): TurnTimelineSegment
       const trace = toolMap.get(block.toolCallId);
       if (!trace || isHiddenTurnTool(trace.name, trace.input) || seenToolIds.has(trace.id)) continue;
       seenToolIds.add(trace.id);
-      const last = segments[segments.length - 1];
-      if (last && last.kind === "activity" && !(last.thinking && turn.adapterId === "codex-openai")) {
-        last.tools.push(trace);
-        mergeActivityTiming(last, trace.startedAt ?? block.startedAt, trace.finishedAt);
-      } else {
-        const seg: ActivityBatchSegment = {
-          kind: "activity",
-          id: `batch:${trace.id}`,
-          tools: [trace],
-          startedAt: trace.startedAt ?? block.startedAt,
-          finishedAt: trace.finishedAt,
-        };
-        segments.push(seg);
-      }
+      appendToolToSegments(segments, trace, turn.adapterId, block.startedAt);
     }
   }
 
   // Defensive: append any tool traces missing from blocks
   for (const trace of turn.tools) {
     if (isHiddenTurnTool(trace.name, trace.input) || seenToolIds.has(trace.id)) continue;
-    const last = segments[segments.length - 1];
-    if (last && last.kind === "activity" && !(last.thinking && turn.adapterId === "codex-openai")) {
-      last.tools.push(trace);
-      mergeActivityTiming(last, trace.startedAt, trace.finishedAt);
-    } else {
-      segments.push({
-        kind: "activity",
-        id: `batch:${trace.id}`,
-        tools: [trace],
-        startedAt: trace.startedAt,
-        finishedAt: trace.finishedAt,
-      });
-    }
+    appendToolToSegments(segments, trace, turn.adapterId);
   }
 
   return segments;
@@ -1275,6 +1319,10 @@ export function summarizeActivityBatch(
 
   if (clauses.length === 0) {
     return `${batch.tools.length} steps`;
+  }
+  // Keep the header a headline, not a sentence: at most three clauses.
+  if (clauses.length > 3) {
+    return `${clauses.slice(0, 3).join(" and ")} and more`;
   }
   return clauses.join(" and ");
 }

@@ -9,13 +9,51 @@ import type {
   ProjectRunbook,
   RemoteNodeSummary,
 } from "@studio/protocol";
-import { Lock, RefreshCw, RotateCcw, Save, ShieldCheck, Unlock } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ChevronDown, Lock, RefreshCw, RotateCcw, Save, ShieldCheck, Unlock } from "lucide-react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type SelectHTMLAttributes,
+} from "react";
 import { api } from "../../lib/api";
 import type { NotifyFn } from "../ToastViewport";
 import { Button } from "../ui/Button";
 
 type TrustedAdapterId = Exclude<HqTrustedAdapterId, "muse">;
+
+/** Shared field chrome for HQ settings: elevated surface, custom chevron,
+ *  clear hover/focus — same pattern as SettingsModal selects. */
+const HQ_FIELD_CLASS =
+  "border border-white/[0.1] bg-agy-elevated text-[13px] font-medium text-zinc-100 transition-[border-color,background-color,box-shadow] duration-150 hover:border-white/[0.2] hover:bg-white/[0.06] focus:outline-none focus:border-amber-400/50 focus:ring-2 focus:ring-agy-accent/40 disabled:cursor-not-allowed disabled:opacity-50 [color-scheme:dark]";
+
+function HqSelect({
+  pill = false,
+  children,
+  ...props
+}: SelectHTMLAttributes<HTMLSelectElement> & { pill?: boolean; children: ReactNode }) {
+  return (
+    <span className={`relative ${pill ? "inline-block max-w-full" : "block w-full"}`}>
+      <select
+        {...props}
+        className={`${HQ_FIELD_CLASS} w-full cursor-pointer appearance-none truncate ${
+          pill ? "h-[34px] rounded-full pl-3 pr-8 text-xs" : "h-10 rounded-xl pl-3 pr-9"
+        }`}
+      >
+        {children}
+      </select>
+      <ChevronDown
+        aria-hidden="true"
+        className={`pointer-events-none absolute top-1/2 -translate-y-1/2 text-zinc-400 ${
+          pill ? "right-2.5 h-3.5 w-3.5" : "right-3 h-4 w-4"
+        }`}
+      />
+    </span>
+  );
+}
 
 const APPROVAL_POLICY_OPTIONS: Array<{ value: HqApprovalPolicy; label: string; hint: string }> = [
   {
@@ -522,10 +560,10 @@ export function HqSettingsTab({
           </div>
 
           {activeRole === "chief" && (
-            <select
+            <HqSelect
+              pill
               value={chiefScopeNodeId}
               onChange={(e) => setChiefScopeNodeId(e.target.value)}
-              className="rounded-xl border border-white/[0.1] bg-agy-canvas px-2.5 py-1.5 text-xs text-zinc-100 focus:outline-none focus:ring-1 focus:ring-agy-accent/40"
             >
               <option value="">Mặc định toàn Hub (chief)</option>
               {nodes.map((n) => (
@@ -533,14 +571,14 @@ export function HqSettingsTab({
                   Node: {n.name}
                 </option>
               ))}
-            </select>
+            </HqSelect>
           )}
 
           {activeRole === "lead" && (
-            <select
+            <HqSelect
+              pill
               value={leadScopeProjectId}
               onChange={(e) => setLeadScopeProjectId(e.target.value)}
-              className="rounded-xl border border-white/[0.1] bg-agy-canvas px-2.5 py-1.5 text-xs text-zinc-100 focus:outline-none focus:ring-1 focus:ring-agy-accent/40"
             >
               <option value="">Mặc định (mọi project)</option>
               {projects.map((p) => {
@@ -552,17 +590,16 @@ export function HqSettingsTab({
                   </option>
                 );
               })}
-            </select>
+            </HqSelect>
           )}
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <label className="space-y-1 text-xs text-zinc-400">
-            <span>Provider (loại trừ Muse)</span>
-            <select
+          <label className="space-y-1.5">
+            <span className="text-xs font-medium text-zinc-300">Provider (loại trừ Muse)</span>
+            <HqSelect
               value={adapterId}
               onChange={(e) => handleAdapterChange(e.target.value as TrustedAdapterId)}
-              className="w-full rounded-xl border border-white/[0.1] bg-agy-canvas px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:ring-1 focus:ring-agy-accent/40"
             >
               {sortedProviders.length > 0
                 ? sortedProviders.map((prov) => (
@@ -576,16 +613,15 @@ export function HqSettingsTab({
                       {opt.label}
                     </option>
                   ))}
-            </select>
+            </HqSelect>
           </label>
 
-          <label className="space-y-1 text-xs text-zinc-400">
-            <span>Tài khoản / Profile</span>
-            <select
+          <label className="space-y-1.5">
+            <span className="text-xs font-medium text-zinc-300">Tài khoản / Profile</span>
+            <HqSelect
               value={accountId}
               disabled={activeAccounts.length === 0}
               onChange={(e) => handleAccountChange(e.target.value)}
-              className="w-full rounded-xl border border-white/[0.1] bg-agy-canvas px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:ring-1 focus:ring-agy-accent/40 disabled:opacity-50"
             >
               <option value="">
                 {activeAccounts.length === 0 ? "Mặc định của provider" : "Mặc định (tự động)"}
@@ -596,13 +632,14 @@ export function HqSettingsTab({
                   {acc.authenticated ? "" : " (Chưa đăng nhập)"}
                 </option>
               ))}
-            </select>
+            </HqSelect>
           </label>
 
-          <label className="space-y-1 text-xs text-zinc-400">
-            <span>Model</span>
-            <select
+          <label className="space-y-1.5">
+            <span className="text-xs font-medium text-zinc-300">Model</span>
+            <HqSelect
               value={model}
+              title={model}
               disabled={activeModelOptions.length === 0 && !hasSavedModelOutsideLiveList}
               onChange={(e) => {
                 const nextId = e.target.value;
@@ -610,7 +647,6 @@ export function HqSettingsTab({
                 const found = activeModelOptions.find((m) => m.id === nextId);
                 setThinkingLevel(found?.defaultThinkingLevel ?? "");
               }}
-              className="w-full rounded-xl border border-white/[0.1] bg-agy-canvas px-3 py-2 text-xs text-zinc-100 font-mono focus:outline-none focus:ring-1 focus:ring-agy-accent/40 disabled:opacity-50"
             >
               {activeModelOptions.length === 0 && !hasSavedModelOutsideLiveList && (
                 <option value="">Chưa có model khả dụng — bấm Làm mới</option>
@@ -623,16 +659,15 @@ export function HqSettingsTab({
                   {m.label} ({m.id})
                 </option>
               ))}
-            </select>
+            </HqSelect>
           </label>
 
-          <label className="space-y-1 text-xs text-zinc-400">
-            <span>Thinking level</span>
-            <select
+          <label className="space-y-1.5">
+            <span className="text-xs font-medium text-zinc-300">Thinking level</span>
+            <HqSelect
               value={thinkingLevel}
               disabled={thinkingOptions.length === 0}
               onChange={(e) => setThinkingLevel(e.target.value)}
-              className="w-full rounded-xl border border-white/[0.1] bg-agy-canvas px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:ring-1 focus:ring-agy-accent/40 disabled:opacity-50"
             >
               <option value="">
                 {thinkingOptions.length === 0
@@ -644,23 +679,23 @@ export function HqSettingsTab({
                   {lvl}
                 </option>
               ))}
-            </select>
+            </HqSelect>
           </label>
         </div>
 
-        <label className="block space-y-1 text-xs text-zinc-400">
-          <span>Chính sách phê duyệt deploy</span>
-          <select
+        <label className="block space-y-1.5">
+          <span className="text-xs font-medium text-zinc-300">Chính sách phê duyệt deploy</span>
+          <HqSelect
             value={approvalPolicy}
+            title={APPROVAL_POLICY_OPTIONS.find((p) => p.value === approvalPolicy)?.hint}
             onChange={(e) => setApprovalPolicy(e.target.value as HqApprovalPolicy)}
-            className="w-full rounded-xl border border-white/[0.1] bg-agy-canvas px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:ring-1 focus:ring-agy-accent/40"
           >
             {APPROVAL_POLICY_OPTIONS.map((p) => (
               <option key={p.value} value={p.value}>
                 {p.label} — {p.hint}
               </option>
             ))}
-          </select>
+          </HqSelect>
         </label>
 
         <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
@@ -711,41 +746,40 @@ export function HqSettingsTab({
         ) : (
           <>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <label className="space-y-1 text-xs text-zinc-400">
-                <span>Project</span>
-                <select
+              <label className="space-y-1.5">
+                <span className="text-xs font-medium text-zinc-300">Project</span>
+                <HqSelect
                   value={selectedProjectId}
                   onChange={(e) => setSelectedProjectId(e.target.value)}
-                  className="w-full rounded-xl border border-white/[0.1] bg-agy-canvas px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:ring-1 focus:ring-agy-accent/40"
                 >
                   {projects.map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.name}
                     </option>
                   ))}
-                </select>
+                </HqSelect>
               </label>
 
-              <label className="space-y-1 text-xs text-zinc-400">
-                <span>Deploy script</span>
+              <label className="space-y-1.5">
+                <span className="text-xs font-medium text-zinc-300">Deploy script</span>
                 <input
                   type="text"
                   value={deployScript}
                   onChange={(e) => setDeployScript(e.target.value)}
                   placeholder="vd: node scripts/deploy.mjs"
-                  className="w-full rounded-xl border border-white/[0.1] bg-agy-canvas px-3 py-2 text-xs font-mono text-zinc-100 focus:outline-none focus:ring-1 focus:ring-agy-accent/40"
+                  className={`${HQ_FIELD_CLASS} h-10 w-full rounded-xl px-3 font-mono placeholder:text-zinc-500`}
                 />
               </label>
             </div>
 
-            <label className="block space-y-1 text-xs text-zinc-400">
-              <span>Runbook Markdown (nguồn sự thật duy nhất cho @devops)</span>
+            <label className="block space-y-1.5">
+              <span className="text-xs font-medium text-zinc-300">Runbook Markdown (nguồn sự thật duy nhất cho @devops)</span>
               <textarea
                 rows={7}
                 value={runbookMarkdown}
                 onChange={(e) => setRunbookMarkdown(e.target.value)}
                 placeholder="Ghi ngắn gọn lệnh build, scope restart và checklist verify…"
-                className="w-full rounded-xl border border-white/[0.1] bg-agy-canvas px-3 py-2 text-xs font-mono text-zinc-100 leading-relaxed focus:outline-none focus:ring-1 focus:ring-agy-accent/40"
+                className={`${HQ_FIELD_CLASS} w-full rounded-xl px-3 py-2.5 font-mono leading-relaxed placeholder:text-zinc-500`}
               />
             </label>
 
