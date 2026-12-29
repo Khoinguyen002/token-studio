@@ -2738,12 +2738,12 @@ export const ChatComposer = memo(function ChatComposer({
         {/* Always-on halo; pulse-outside (not the travelling beam) so composer
             dropdowns/popovers are never clipped. The 2px coloured shell border
             carries the rim so the glow never reads as a broken thin line. */}
-        <BorderBeam size="pulse-outside" colorVariant="ocean" strength={1}>
+        <BorderBeam size="pulse-outside" colorVariant="ocean" strength={0.7}>
         <div
           className={`p-0.5 sm:p-1 rounded-[20px] sm:rounded-[24px] border-2 transition-[border-color,background-color,box-shadow] duration-150 ${
             dragActive
               ? "border-amber-300/70 bg-amber-300/[0.05] ring-2 ring-amber-300/20 focus-within:ring-agy-accent/40 focus-within:border-amber-200"
-              : "border-sky-300/50 bg-sky-300/[0.04] shadow-[0_0_28px_rgba(56,150,255,0.20)] focus-within:border-sky-200/80 focus-within:bg-sky-200/[0.03] focus-within:shadow-[0_0_36px_rgba(56,150,255,0.30)]"
+              : "border-sky-300/35 bg-sky-300/[0.03] shadow-[0_0_22px_rgba(56,150,255,0.12)] focus-within:border-sky-200/55 focus-within:bg-sky-200/[0.02] focus-within:shadow-[0_0_26px_rgba(56,150,255,0.18)]"
           }`}
         >
           {canSwitchProject && (

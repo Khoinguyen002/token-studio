@@ -707,16 +707,27 @@ export const TurnItem = memo(function TurnItem({
               {turn.thinkingLevel ? ` · ${turn.thinkingLevel}` : ""}
             </span>
           </span>
-          {segments.length > 0 && turn.status === "queued" && (
-            <span className="inline-flex items-center gap-1.5">
-              <ActivityOrb state="breathing" />
-              <span className="agy-shimmer-text font-medium">Queued</span>
-            </span>
-          )}
-          {segments.length > 0 && turn.status === "running" && (
-            <span className="inline-flex items-center gap-1.5">
-              <ActivityOrb state="working" />
-              <span className="agy-shimmer-text font-medium">Working</span>
+          {segments.length > 0 && (
+            <span
+              aria-hidden={turn.status !== "queued" && turn.status !== "running"}
+              className="inline-flex items-center gap-1.5 overflow-hidden whitespace-nowrap transition-[max-width,margin,opacity] duration-300 ease-out"
+              style={{
+                maxWidth:
+                  turn.status === "queued" || turn.status === "running" ? 120 : 0,
+                marginRight:
+                  turn.status === "queued" || turn.status === "running" ? 0 : -10,
+                opacity:
+                  turn.status === "queued" || turn.status === "running" ? 1 : 0,
+              }}
+            >
+              <ActivityOrb
+                state={turn.status === "queued" ? "breathing" : "working"}
+                visible={turn.status === "queued" || turn.status === "running"}
+                gap={6}
+              />
+              <span className="agy-shimmer-text font-medium">
+                {turn.status === "queued" ? "Queued" : "Working"}
+              </span>
             </span>
           )}
           {turn.durationMs !== undefined && !isLive && (

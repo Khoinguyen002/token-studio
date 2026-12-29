@@ -38,16 +38,45 @@ function orbStateForTool(toolName: string | undefined): OrbState {
   return "working";
 }
 
-/** Inline 20px orb; the adjacent shimmer text already says what is happening. */
-export function ActivityOrb({ state }: { state: OrbState }) {
+/**
+ * Inline 20px orb; the adjacent shimmer text already says what is happening.
+ * Turning `visible` off fades and collapses the slot over 300ms instead of
+ * unmounting instantly, so the row text glides back rather than jumping.
+ * `gap` is the parent flex gap the collapsed slot has to cancel out.
+ */
+export function ActivityOrb({
+  state,
+  visible = true,
+  gap = 8,
+}: {
+  state: OrbState;
+  visible?: boolean;
+  gap?: number;
+}) {
+  const [mounted, setMounted] = useState(visible);
+  useEffect(() => {
+    if (visible) {
+      setMounted(true);
+      return;
+    }
+    const timer = window.setTimeout(() => setMounted(false), 320);
+    return () => window.clearTimeout(timer);
+  }, [visible]);
   return (
-    <ThinkingOrb
-      state={state}
-      size={20}
-      theme="dark"
+    <span
       aria-hidden="true"
-      className="shrink-0"
-    />
+      className="inline-flex h-5 shrink-0 items-center overflow-hidden transition-[width,margin,opacity,transform] duration-300 ease-out"
+      style={{
+        width: visible ? 20 : 0,
+        marginRight: visible ? 0 : -gap,
+        opacity: visible ? 1 : 0,
+        transform: visible ? "scale(1)" : "scale(0.6)",
+      }}
+    >
+      {mounted && (
+        <ThinkingOrb state={state} size={20} theme="dark" className="shrink-0" />
+      )}
+    </span>
   );
 }
 
@@ -240,7 +269,7 @@ const ThinkingBlockView = memo(function ThinkingBlockView({
         onClick={() => setUserOpen(!isOpen)}
         className="group/think inline-flex items-center gap-1.5 min-h-10 sm:min-h-0 py-1.5 sm:py-0.5 text-[13px] sm:text-[12.5px] text-zinc-400 hover:text-zinc-200 transition-colors text-left"
       >
-        {showOrb && <ActivityOrb state="breathing" />}
+        <ActivityOrb state="breathing" visible={showOrb} />
         <span className={isActiveThinking ? "agy-shimmer-text font-medium" : ""}>
           {title}
         </span>
@@ -463,7 +492,7 @@ const EditToolRow = memo(function EditToolRow({
         compact ? "min-h-8 sm:min-h-0 py-0.5 text-[12.5px]" : "min-h-9 sm:min-h-0 py-1 sm:py-0.5 text-[13px]",
       )}
     >
-      {showOrb && <ActivityOrb state="composing" />}
+      <ActivityOrb state="composing" visible={showOrb} />
       <button
         type="button"
         aria-expanded={open}
@@ -671,7 +700,7 @@ export const ActivityBatchView = memo(function ActivityBatchView({
             onClick={() => toggleItem(tool.id)}
             className="group/row inline-flex items-center gap-1.5 max-w-full min-h-9 sm:min-h-0 py-1 sm:py-0.5 text-[13px] text-zinc-400 hover:text-zinc-200 transition-colors text-left"
           >
-            {showOrb && isRunningTool && <ActivityOrb state={orbState} />}
+            <ActivityOrb state={orbState} visible={showOrb && isRunningTool} />
             <span
               className={`truncate ${
                 isRunningTool
@@ -774,7 +803,7 @@ export const ActivityBatchView = memo(function ActivityBatchView({
                   onClick={() => setUserToggled(!isExpanded)}
                   className="group/batch inline-flex items-center gap-1.5 min-w-0 max-w-full min-h-9 sm:min-h-0 py-1 sm:py-0.5 text-[13px] text-zinc-400 hover:text-zinc-100 transition-colors text-left"
                 >
-                  {showOrb && isRunning && <ActivityOrb state={orbState} />}
+                  <ActivityOrb state={orbState} visible={showOrb && isRunning} />
                   <span
                     className={`truncate ${
                       isRunning
