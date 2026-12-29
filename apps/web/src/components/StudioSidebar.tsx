@@ -8,7 +8,6 @@ import {
   Check,
   ChevronDown,
   Clock,
-  Compass,
   Copy,
   FolderPlus,
   Laptop,
@@ -25,11 +24,11 @@ import {
   Settings,
   Square,
   SquarePen,
-  Terminal,
   Trash2,
   X,
   Zap,
 } from "lucide-react";
+import { BotAvatar } from "bot-avatars";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { cn } from "../lib/cn";
@@ -41,6 +40,40 @@ import { canWakeNode, getPowerStateMeta } from "../lib/node-status";
 import type { UnreadStatus } from "../hooks/useStudioSessions";
 import type { ConcurrencySnapshot, HealthResponse } from "../lib/api";
 import type { NotifyFn } from "./ToastViewport";
+
+function DevOpsBotIcon({ running, paused }: { running: boolean; paused: boolean }) {
+  return (
+    <BotAvatar
+      type="mech"
+      color="#34d399"
+      shading="plastic"
+      face="eyes"
+      size={22}
+      state={running ? "working" : "default"}
+      jumpEvery={running ? 4 : 0}
+      jumpHeight={16}
+      paused={paused}
+      theme="dark"
+      aria-hidden="true"
+    />
+  );
+}
+
+function ChiefBotIcon({ paused }: { paused: boolean }) {
+  return (
+    <BotAvatar
+      type="hexagon"
+      color="#7c6cf0"
+      shading="plastic"
+      face="eyes"
+      size={22}
+      state="default"
+      paused={paused}
+      theme="dark"
+      aria-hidden="true"
+    />
+  );
+}
 
 interface StudioSidebarProps {
   collapsed: boolean;
@@ -846,7 +879,7 @@ export function StudioSidebar({
               devopsActive && "ring-1 ring-emerald-400/50 bg-emerald-500/12 text-emerald-200",
             )}
           >
-            <Terminal aria-hidden="true" className="w-4 h-4 text-emerald-300" />
+            <DevOpsBotIcon running={devopsRunning} paused={!collapsed || isMobile} />
             {devopsRunning && (
               <span
                 aria-hidden="true"
@@ -866,7 +899,7 @@ export function StudioSidebar({
             aria-label={`Chief HQ · ${workspaceLabel}`}
             className="relative"
           >
-            <Compass aria-hidden="true" className="w-4 h-4 text-agy-accent" />
+            <ChiefBotIcon paused={!collapsed || isMobile} />
             {hqPendingApprovalsCount > 0 && (
               <span className="absolute -top-1 -right-1 text-[9px] font-mono tabular-nums px-1 rounded-full bg-amber-400 text-zinc-950 font-semibold">
                 {hqPendingApprovalsCount}
@@ -982,7 +1015,7 @@ export function StudioSidebar({
                   devopsActive && "ring-1 ring-emerald-400/50 bg-emerald-500/12 text-emerald-200",
                 )}
               >
-                <Terminal aria-hidden="true" className="w-4 h-4 text-emerald-300" />
+                <DevOpsBotIcon running={devopsRunning} paused={collapsed && !isMobile} />
                 {devopsRunning && (
                   <span
                     aria-hidden="true"
@@ -1000,7 +1033,7 @@ export function StudioSidebar({
                 aria-label={`Chief HQ · ${workspaceLabel}`}
                 className="relative"
               >
-                <Compass aria-hidden="true" className="w-4 h-4 text-agy-accent" />
+                <ChiefBotIcon paused={collapsed && !isMobile} />
                 {hqPendingApprovalsCount > 0 && (
                   <span className="absolute -top-1 -right-1 text-[9px] font-mono tabular-nums px-1 rounded-full bg-amber-400 text-zinc-950 font-semibold">
                     {hqPendingApprovalsCount}

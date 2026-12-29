@@ -44,6 +44,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
+import { ThinkingOrb } from "thinking-orbs";
 import type { PendingUploadFile } from "../../hooks/useStudioSessions";
 import { api, buildApiAssetUrl, buildWsUrl } from "../../lib/api";
 import { previewKindFromMime, previewKindFromName } from "../../lib/media";
@@ -1315,19 +1316,20 @@ export function ChiefHqPage({
                   </Button>
                 </div>
               ) : turns.length === 0 ? (
-                <div className="py-16 text-center space-y-5">
+                <div className="flex min-h-[55vh] flex-col items-center justify-center space-y-5 text-center">
+                  <ThinkingOrb state="breathing" size={64} theme="dark" aria-hidden="true" />
                   <div className="space-y-1.5">
                     <h1 className="text-lg font-semibold text-zinc-100">
                       Chief HQ{activeNode ? ` · ${activeNode.name}` : ""}
                     </h1>
-                    <p className="text-xs text-zinc-400 max-w-md mx-auto leading-relaxed">
-                      Mày chỉ cần nói việc cần làm trên node này. Chief (L1) điều phối Project Lead &amp; Worker từng project, trả Card gọn nhẹ kèm nút Xem kết quả gốc — không làm phình ngữ cảnh.
+                    <p className="text-xs text-zinc-400">
+                      Nói việc cần làm trên node này.
                     </p>
                   </div>
                   <div className="flex flex-wrap justify-center gap-2">
                     {[
-                      "Liệt kê các project đang đăng ký trên node này và trạng thái lock",
-                      "Có tác vụ HQ nào đang chạy hoặc chờ duyệt không?",
+                      "Project trên node này + trạng thái lock?",
+                      "Tác vụ HQ đang chạy / chờ duyệt?",
                     ].map((starter) => (
                       <Button
                         key={starter}
