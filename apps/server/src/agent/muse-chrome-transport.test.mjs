@@ -3546,6 +3546,26 @@ test("Fix #1B/1C: computeStableDelta holds back trailing fences, hydrates data-l
     assert.equal(r.delta, "\n\nearth!");
     assert.equal(r.nextEmitted, "Hello earth!");
   }
+
+  // Case 7: mid-stream insertion before an already-emitted tail (session bfb083be Turn #3 regression)
+  // must not duplicate the shared paragraph or split " mobile:" into a new paragraph.
+  {
+    const snap1 =
+      "Dứt theo hướng mock trước đây mày — bấm qua 3 trạng thái **Idle / Đang chạy / Chờ duyệt** để xem cả desktop lẫn\n\nMột chỗ tao đổi so với đề xuất ban đầu sau khi đọc kỹ docs: **không dùng beam chạy vòng quanh composer**. Loại đó set `overflow: hidden` nên sẽ clip dropdown model picker và slash menu nằm trong composer. Thay bằng **pulse-outside** — halo thở ngoài viền, không clip gì, mà còn";
+    const snap2 =
+      "Dứt theo hướng mock trước đây mày — bấm qua 3 trạng thái **Idle / Đang chạy / Chờ duyệt** để xem cả desktop lẫn mobile:\n\nMột chỗ tao đổi so với đề xuất ban đầu sau khi đọc kỹ docs: **không dùng beam chạy vòng quanh composer**. Loại đó set `overflow: hidden` nên sẽ clip dropdown model picker và slash menu nằm trong composer. Thay bằng **pulse-outside** — halo thở ngoài viền, không clip gì, mà còn tự tắt khi `prefers-reduced-motion`.";
+    const r1 = computeStableDelta("", snap1, false);
+    const r2 = computeStableDelta(r1.nextEmitted, snap2, true);
+    const merged = r1.delta + r2.delta;
+    assert.equal(r2.delta, " tự tắt khi `prefers-reduced-motion`.");
+    assert.equal(r2.nextEmitted, snap2);
+    assert.equal(merged.includes(" mobile:"), false, "must not splice mid-stream correction as a duplicate paragraph");
+    assert.equal(
+      (merged.match(/Một chỗ tao đổi so với đề xuất ban đầu/g) ?? []).length,
+      1,
+      "shared suffix paragraph must appear exactly once",
+    );
+  }
 });
 
 test("Fix #2: studio_get_context strips all remaining resolveMuseMcpContext leaseToken hints in cleanMessageMode", async () => {

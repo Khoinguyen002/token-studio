@@ -312,6 +312,7 @@ export function useStudioSessions(
   const [wsConnected, setWsConnected] = useState(false);
   const [wsReconnectNonce, setWsReconnectNonce] = useState(0);
   const hqPendingApprovalIdsRef = useRef<Set<string>>(new Set());
+  const hqApprovalsSeqRef = useRef(0);
   const [hqPendingApprovalsCount, setHqPendingApprovalsCount] = useState(0);
 
   // Per-session prompt drafts, attached editor context, and pending file uploads
@@ -1188,13 +1189,18 @@ export function useStudioSessions(
           return;
         }
         if (event.type === "hq_approval_updated") {
-          const ids = hqPendingApprovalIdsRef.current;
-          if (event.approval.status === "pending") {
-            ids.add(event.approval.id);
-          } else {
-            ids.delete(event.approval.id);
-          }
-          setHqPendingApprovalsCount(ids.size);
+          const seq = ++hqApprovalsSeqRef.current;
+          void api
+            .hqApprovals({ status: "pending", nodeId: workspaceNodeId })
+            .then((res) => {
+              if (seq !== hqApprovalsSeqRef.current) return;
+              const ids = new Set(res.approvals.map((a) => a.id));
+              hqPendingApprovalIdsRef.current = ids;
+              setHqPendingApprovalsCount(ids.size);
+            })
+            .catch(() => {
+              // Keep last verified per-node count rather than merging unverified Hub-wide events.
+            });
           return;
         }
 
@@ -2871,10 +2877,11 @@ export function useStudioSessions(
 
   useEffect(() => {
     let cancelled = false;
+    const seq = ++hqApprovalsSeqRef.current;
     api
-      .hqApprovals({ status: "pending" })
+      .hqApprovals({ status: "pending", nodeId: workspaceNodeId })
       .then((res) => {
-        if (cancelled) return;
+        if (cancelled || seq !== hqApprovalsSeqRef.current) return;
         const ids = new Set(res.approvals.map((a) => a.id));
         hqPendingApprovalIdsRef.current = ids;
         setHqPendingApprovalsCount(ids.size);
@@ -2885,7 +2892,7 @@ export function useStudioSessions(
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [workspaceNodeId]);
 
   return {
     projects,

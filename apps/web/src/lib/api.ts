@@ -367,17 +367,28 @@ export const api = {
       "/api/muse/" + encodeURIComponent(session) + "/approvals/" + encodeURIComponent(id),
       { method: "POST", body: JSON.stringify({ approved }) },
     ),
-  hqProfiles: () =>
+  hqModels: (refresh = false) =>
+    requestJson<{ providers: import("@studio/protocol").HqProviderCatalog[] }>(
+      refresh ? "/api/hq/models?refresh=1" : "/api/hq/models",
+    ),
+  hqProfiles: (nodeId?: string | null) =>
     requestJson<{
       profiles: import("@studio/protocol").HqAgentProfile[];
       effectiveChief: import("@studio/protocol").HqAgentProfile | null;
       effectiveLeadDefault: import("@studio/protocol").HqAgentProfile | null;
       effectiveDevops: import("@studio/protocol").HqAgentProfile | null;
-    }>("/api/hq/profiles"),
+    }>(
+      nodeId ? `/api/hq/profiles?nodeId=${encodeURIComponent(nodeId)}` : "/api/hq/profiles",
+    ),
   hqUpsertProfile: (id: string, body: import("@studio/protocol").UpsertHqAgentProfile) =>
     requestJson<{ profile: import("@studio/protocol").HqAgentProfile }>(
       "/api/hq/profiles/" + encodeURIComponent(id),
       { method: "PUT", body: JSON.stringify(body) },
+    ),
+  hqPatchProfileModel: (id: string, body: import("@studio/protocol").PatchHqProfileModelBody) =>
+    requestJson<{ profile: import("@studio/protocol").HqAgentProfile }>(
+      "/api/hq/profiles/" + encodeURIComponent(id) + "/model",
+      { method: "PATCH", body: JSON.stringify(body) },
     ),
   hqDeleteProfile: (id: string) =>
     requestJson<{ ok: boolean }>("/api/hq/profiles/" + encodeURIComponent(id), {
@@ -398,21 +409,24 @@ export const api = {
       "/api/hq/runbooks/" + encodeURIComponent(projectId),
       { method: "PUT", body: JSON.stringify(body) },
     ),
-  hqLocks: () =>
-    requestJson<{ locks: import("@studio/protocol").HqProjectLock[] }>("/api/hq/locks"),
-  hqReleaseLock: (projectId: string) =>
+  hqLocks: (nodeId?: string | null) =>
+    requestJson<{ locks: import("@studio/protocol").HqProjectLock[] }>(
+      nodeId ? `/api/hq/locks?nodeId=${encodeURIComponent(nodeId)}` : "/api/hq/locks",
+    ),
+  hqReleaseLock: (projectId: string, nodeId?: string | null) =>
     requestJson<{ ok: boolean; released: boolean }>(
-      "/api/hq/locks/" + encodeURIComponent(projectId),
+      `/api/hq/locks/${encodeURIComponent(projectId)}${nodeId ? `?nodeId=${encodeURIComponent(nodeId)}` : ""}`,
       { method: "DELETE" },
     ),
   hqPeekTurn: (sessionId: string, turnId: string) =>
     requestJson<import("@studio/protocol").HqPeekTurnResponse>(
       `/api/hq/peek/${encodeURIComponent(sessionId)}/${encodeURIComponent(turnId)}`,
     ),
-  hqTasks: (opts?: { chiefSessionId?: string; projectId?: string; status?: string; limit?: number }) => {
+  hqTasks: (opts?: { chiefSessionId?: string; projectId?: string; nodeId?: string; status?: string; limit?: number }) => {
     const qs = new URLSearchParams();
     if (opts?.chiefSessionId) qs.set("chiefSessionId", opts.chiefSessionId);
     if (opts?.projectId) qs.set("projectId", opts.projectId);
+    if (opts?.nodeId) qs.set("nodeId", opts.nodeId);
     if (opts?.status) qs.set("status", opts.status);
     if (opts?.limit) qs.set("limit", String(opts.limit));
     const q = qs.toString();
@@ -422,7 +436,7 @@ export const api = {
   },
   hqTaskDeploy: (
     taskId: string,
-    body?: { files?: string[]; commitMessage?: string; notes?: string },
+    body?: { nodeId?: string; files?: string[]; commitMessage?: string; notes?: string },
   ) =>
     requestJson<{
       ok: true;
@@ -433,15 +447,24 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body ?? {}),
     }),
-  hqTaskCancel: (taskId: string) =>
+  hqTaskCancel: (taskId: string, nodeId?: string | null) =>
     requestJson<{ ok: true; task: import("@studio/protocol").HqTaskRecord }>(
       `/api/hq/tasks/${encodeURIComponent(taskId)}/cancel`,
-      { method: "POST" },
+      {
+        method: "POST",
+        body: JSON.stringify(nodeId ? { nodeId } : {}),
+      },
     ),
-  hqApprovals: (opts?: { status?: string; chiefSessionId?: string; taskId?: string }) => {
+  hqApprovals: (opts?: {
+    status?: string;
+    chiefSessionId?: string;
+    nodeId?: string;
+    taskId?: string;
+  }) => {
     const qs = new URLSearchParams();
     if (opts?.status) qs.set("status", opts.status);
     if (opts?.chiefSessionId) qs.set("chiefSessionId", opts.chiefSessionId);
+    if (opts?.nodeId) qs.set("nodeId", opts.nodeId);
     if (opts?.taskId) qs.set("taskId", opts.taskId);
     const q = qs.toString();
     return requestJson<{ approvals: import("@studio/protocol").HqApprovalItem[] }>(
@@ -452,6 +475,7 @@ export const api = {
     approvalId: string,
     decision: "approve" | "reject",
     note?: string,
+    nodeId?: string | null,
   ) =>
     requestJson<{
       ok: true;
@@ -459,25 +483,45 @@ export const api = {
       task: import("@studio/protocol").HqTaskRecord | null;
     }>(`/api/hq/approvals/${encodeURIComponent(approvalId)}/decide`, {
       method: "POST",
-      body: JSON.stringify({ decision, ...(note ? { note } : {}) }),
+      body: JSON.stringify({
+        decision,
+        ...(note ? { note } : {}),
+        ...(nodeId ? { nodeId } : {}),
+      }),
     }),
-  hqBootstrap: (limit?: number) =>
-    requestJson<import("@studio/protocol").HqBootstrapResponse>(
-      limit ? `/api/hq/bootstrap?limit=${encodeURIComponent(String(limit))}` : "/api/hq/bootstrap",
-    ),
+  hqBootstrap: (opts?: { nodeId?: string | null; limit?: number } | number) => {
+    const qs = new URLSearchParams();
+    if (typeof opts === "number") {
+      qs.set("limit", String(opts));
+    } else if (opts) {
+      if (opts.nodeId) qs.set("nodeId", opts.nodeId);
+      if (opts.limit) qs.set("limit", String(opts.limit));
+    }
+    const q = qs.toString();
+    return requestJson<import("@studio/protocol").HqBootstrapResponse>(
+      q ? `/api/hq/bootstrap?${q}` : "/api/hq/bootstrap",
+    );
+  },
   hqSendMessage: (body: {
     prompt: string;
+    nodeId?: string;
     projectId?: string;
     replyRef?: import("@studio/protocol").HqReplyRef | null;
+    attachedContext?: AttachedContext[];
+    adapterId?: import("@studio/protocol").HqTrustedAdapterId;
+    accountId?: string | null;
+    model?: string;
+    thinkingLevel?: string | null;
     clientTurnId?: string;
   }) =>
     requestJson<import("@studio/protocol").HqSendMessageResponse>("/api/hq/message", {
       method: "POST",
       body: JSON.stringify(body),
     }),
-  hqArchiveOld: () =>
+  hqArchiveOld: (nodeId?: string | null) =>
     requestJson<import("@studio/protocol").HqArchiveResponse>("/api/hq/archive-old", {
       method: "POST",
+      ...(nodeId ? { body: JSON.stringify({ nodeId }) } : {}),
     }),
   museStatus: (accountId?: string) =>
     requestJson<MuseStatus>(

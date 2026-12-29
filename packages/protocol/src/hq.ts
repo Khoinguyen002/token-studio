@@ -1,5 +1,7 @@
 import { z } from "zod";
+import type { AttachedContext } from "./adapter.js";
 import type { AdapterId } from "./events.js";
+import type { RemoteNodeSummary } from "./nodes.js";
 import type { ProjectRecord, SessionSummary, StoredTurn } from "./sessions.js";
 
 export const HqRoleSchema = z.enum(["chief", "lead", "devops", "worker"]);
@@ -56,6 +58,16 @@ export type HqAgentProfile = z.infer<typeof HqAgentProfileSchema>;
 
 export const UpsertHqAgentProfileSchema = HqAgentProfileSchema.omit({ updatedAt: true });
 export type UpsertHqAgentProfile = z.infer<typeof UpsertHqAgentProfileSchema>;
+
+export const PatchHqProfileModelBodySchema = z.object({
+  role: HqPersistentRoleSchema,
+  projectId: z.string().min(1).nullable().optional(),
+  adapterId: HqTrustedAdapterIdSchema,
+  accountId: z.string().trim().min(1).max(64).nullable().optional(),
+  model: z.string().trim().min(1).max(200),
+  thinkingLevel: z.string().trim().min(1).max(60).nullable().optional(),
+});
+export type PatchHqProfileModelBody = z.infer<typeof PatchHqProfileModelBodySchema>;
 
 export const ProjectRunbookSchema = z.object({
   projectId: z.string().min(1),
@@ -245,7 +257,49 @@ export interface HqPendingRestartRecord {
   createdAt: number;
 }
 
+export interface HqModelOption {
+  id: string;
+  label: string;
+  thinkingLevels: string[];
+  defaultThinkingLevel?: string;
+  description?: string;
+}
+
+export interface HqProviderAccountCatalog {
+  id: string;
+  label?: string;
+  email?: string;
+  providerId?: string;
+  isDefault: boolean;
+  authenticated: boolean;
+  defaultModel?: string;
+  models: HqModelOption[];
+}
+
+export interface HqProviderCatalog {
+  adapterId: HqTrustedAdapterId;
+  label: string;
+  available: boolean;
+  defaultModel?: string;
+  accounts?: HqProviderAccountCatalog[];
+  models: HqModelOption[];
+}
+
+export const HqAttachedContextSchema = z.object({
+  path: z.string(),
+  kind: z.literal("upload").optional().default("upload"),
+  name: z.string().optional(),
+  mimeType: z.string().optional(),
+  size: z.number().optional(),
+  previewUrl: z.string().optional(),
+  selection: z.string().optional(),
+  startLine: z.number().int().positive().optional(),
+  endLine: z.number().int().positive().optional(),
+});
+
 export interface HqBootstrapResponse {
+  nodeId: string | null;
+  nodes?: RemoteNodeSummary[];
   chiefSession: SessionSummary | null;
   setupRequired?: boolean;
   setupMessage?: string;
@@ -263,13 +317,26 @@ export interface HqBootstrapResponse {
   };
 }
 
-export const HqSendMessageBodySchema = z.object({
-  prompt: z.string().trim().min(1).max(32_000),
-  projectId: z.string().min(1).optional(),
-  replyRef: HqReplyRefSchema.nullable().optional(),
-  clientTurnId: z.string().min(1).max(120).optional(),
-});
-export type HqSendMessageBody = z.infer<typeof HqSendMessageBodySchema>;
+export const HqSendMessageBodySchema = z
+  .object({
+    prompt: z.string().max(32_000).default(""),
+    nodeId: z.string().min(1).optional(),
+    projectId: z.string().min(1).optional(),
+    replyRef: HqReplyRefSchema.nullable().optional(),
+    attachedContext: z.array(HqAttachedContextSchema).max(16).optional(),
+    adapterId: HqTrustedAdapterIdSchema.optional(),
+    accountId: z.string().trim().min(1).max(64).nullable().optional(),
+    model: z.string().trim().min(1).max(200).optional(),
+    thinkingLevel: z.string().trim().min(1).max(60).nullable().optional(),
+    clientTurnId: z.string().min(1).max(120).optional(),
+  })
+  .refine(
+    (d) => d.prompt.trim().length > 0 || (d.attachedContext?.length ?? 0) > 0,
+    { message: "Prompt or attachedContext is required." },
+  );
+export type HqSendMessageBody = Omit<z.infer<typeof HqSendMessageBodySchema>, "attachedContext"> & {
+  attachedContext?: AttachedContext[];
+};
 
 export interface HqSendMessageResponse {
   ok: true;

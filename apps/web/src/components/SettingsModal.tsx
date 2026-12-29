@@ -1880,7 +1880,8 @@ export function SettingsModal({
         {activeTab === "hq" && (
           <HqSettingsTab
             projects={projects}
-            providerModelsCatalog={providerModelsCatalog}
+            nodes={nodes}
+            activeNodeId={selectedNode?.id ?? nodes[0]?.id ?? null}
             onToast={onToast}
           />
         )}

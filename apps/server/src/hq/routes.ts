@@ -3,6 +3,7 @@ import {
   HqDevOpsActionSchema,
   HqSendMessageBodySchema,
   HqTaskStatusSchema,
+  PatchHqProfileModelBodySchema,
   UpsertHqAgentProfileSchema,
   UpsertProjectRunbookSchema,
 } from "@studio/protocol";
@@ -10,9 +11,11 @@ import type { Hono } from "hono";
 import { z } from "zod";
 import type { ServerDeps } from "../routes/deps.js";
 import { HqOrchestratorError } from "./orchestrator.js";
+import { assertProjectInNode } from "./scope.js";
 
 const DispatchDevOpsBodySchema = z.object({
   projectId: z.string().min(1),
+  nodeId: z.string().min(1).optional(),
   action: HqDevOpsActionSchema,
   files: z.array(z.string().min(1).max(500)).max(100).optional(),
   commitMessage: z.string().trim().min(1).max(200).optional(),
@@ -21,26 +24,81 @@ const DispatchDevOpsBodySchema = z.object({
 });
 
 const RequestDeployBodySchema = z.object({
+  nodeId: z.string().min(1).optional(),
   files: z.array(z.string().min(1).max(500)).max(100).optional(),
   commitMessage: z.string().trim().min(1).max(200).optional(),
   notes: z.string().max(4_000).optional(),
 });
 
 const DecideApprovalBodySchema = z.object({
+  nodeId: z.string().min(1).optional(),
   decision: z.enum(["approve", "reject"]),
   note: z.string().max(500).optional(),
 });
 
 export function registerHqRoutes(app: Hono, deps: ServerDeps): void {
-  const { repo, hqRegistry, hqLockManager, hqDevOpsRunner, hqApprovalService, hqOrchestrator } = deps;
+  const {
+    repo,
+    hqRegistry,
+    hqLockManager,
+    hqDevOpsRunner,
+    hqApprovalService,
+    hqOrchestrator,
+    subagentManager,
+  } = deps;
   if (!hqRegistry || !hqLockManager || !hqDevOpsRunner) return;
 
+  app.get("/api/hq/models", async (c) => {
+    if (!subagentManager) {
+      return c.json({ providers: [] });
+    }
+    const refresh = c.req.query("refresh") === "1" || c.req.query("refresh") === "true";
+    const catalogs = await subagentManager.listValidModels({ excludeMuse: true, refresh });
+    const providers = catalogs
+      .filter((cat) => cat.adapterId !== "muse")
+      .map((cat) => ({
+        adapterId: cat.adapterId,
+        label: cat.label,
+        available: cat.available,
+        ...(cat.defaultModel ? { defaultModel: cat.defaultModel } : {}),
+        ...(cat.accounts
+          ? {
+              accounts: cat.accounts.map((a) => ({
+                id: a.id,
+                ...(a.label ? { label: a.label } : {}),
+                ...(a.email ? { email: a.email } : {}),
+                ...(a.providerId ? { providerId: a.providerId } : {}),
+                isDefault: a.isDefault,
+                authenticated: a.authenticated,
+                ...(a.defaultModel ? { defaultModel: a.defaultModel } : {}),
+                models: (a.models ?? []).map((m) => ({
+                  id: m.id,
+                  label: m.label,
+                  thinkingLevels: m.thinkingLevels,
+                  ...(m.defaultThinkingLevel ? { defaultThinkingLevel: m.defaultThinkingLevel } : {}),
+                  ...(m.description ? { description: m.description } : {}),
+                })),
+              })),
+            }
+          : {}),
+        models: cat.models.map((m) => ({
+          id: m.id,
+          label: m.label,
+          thinkingLevels: m.thinkingLevels,
+          ...(m.defaultThinkingLevel ? { defaultThinkingLevel: m.defaultThinkingLevel } : {}),
+          ...(m.description ? { description: m.description } : {}),
+        })),
+      }));
+    return c.json({ providers });
+  });
+
   app.get("/api/hq/profiles", async (c) => {
+    const nodeId = c.req.query("nodeId")?.trim() || null;
     const profiles = repo.listHqAgentProfiles();
     const [effectiveChief, effectiveLeadDefault, effectiveDevops] = await Promise.all([
-      hqRegistry.getEffectiveProfile("chief", null),
+      hqRegistry.getEffectiveProfile("chief", nodeId),
       hqRegistry.getEffectiveProfile("lead", null),
-      hqRegistry.getEffectiveProfile("devops", null),
+      hqRegistry.getEffectiveProfile("devops", nodeId),
     ]);
     return c.json({ profiles, effectiveChief, effectiveLeadDefault, effectiveDevops });
   });
@@ -60,6 +118,34 @@ export function registerHqRoutes(app: Hono, deps: ServerDeps): void {
     }
     try {
       const profile = repo.upsertHqAgentProfile(parsed.data);
+      return c.json({ profile });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  });
+
+  app.patch("/api/hq/profiles/:id/model", async (c) => {
+    const id = c.req.param("id").trim();
+    const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!body || typeof body !== "object") {
+      return c.json({ error: "Invalid JSON body." }, 400);
+    }
+    const parsed = PatchHqProfileModelBodySchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json(
+        { error: parsed.error.issues[0]?.message ?? "Invalid model patch payload.", details: parsed.error.flatten() },
+        400,
+      );
+    }
+    try {
+      const globalFallbackId =
+        parsed.data.role === "chief"
+          ? "chief"
+          : parsed.data.role === "lead"
+            ? "lead:default"
+            : "devops";
+      const fallback = id !== globalFallbackId ? repo.getHqAgentProfile(globalFallbackId) : null;
+      const profile = repo.patchHqProfileModel(id, parsed.data, fallback);
       return c.json({ profile });
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
@@ -111,12 +197,27 @@ export function registerHqRoutes(app: Hono, deps: ServerDeps): void {
   });
 
   app.get("/api/hq/locks", (c) => {
-    const locks = hqLockManager.listLocks();
-    return c.json({ locks });
+    const nodeId = c.req.query("nodeId")?.trim() || null;
+    const allLocks = hqLockManager.listLocks();
+    if (!nodeId) return c.json({ locks: allLocks });
+    const nodeProjectIds = new Set(
+      repo
+        .listProjects()
+        .filter((p) => p.nodeId === nodeId)
+        .map((p) => p.id),
+    );
+    return c.json({ locks: allLocks.filter((l) => nodeProjectIds.has(l.projectId)) });
   });
 
   app.delete("/api/hq/locks/:projectId", (c) => {
     const projectId = c.req.param("projectId");
+    const nodeId = c.req.query("nodeId")?.trim() || null;
+    if (nodeId) {
+      const project = repo.getProject(projectId);
+      if (!project) return c.json({ error: "Project not found." }, 404);
+      const scope = assertProjectInNode(project, nodeId);
+      if (!scope.ok) return c.json({ error: scope.error }, scope.status);
+    }
     const released = hqLockManager.release(projectId);
     return c.json({ ok: true, released });
   });
@@ -129,6 +230,13 @@ export function registerHqRoutes(app: Hono, deps: ServerDeps): void {
         { error: parsed.error.issues[0]?.message ?? "Invalid dispatch payload.", details: parsed.error.flatten() },
         400,
       );
+    }
+    const nodeId = parsed.data.nodeId ?? c.req.query("nodeId")?.trim() ?? null;
+    if (nodeId) {
+      const project = repo.getProject(parsed.data.projectId);
+      if (!project) return c.json({ error: "Project not found." }, 404);
+      const scope = assertProjectInNode(project, nodeId);
+      if (!scope.ok) return c.json({ error: scope.error }, scope.status);
     }
     const result = await hqDevOpsRunner.dispatch(parsed.data);
     const statusCode = result.status === "conflict" ? 409 : result.ok ? 200 : 500;
@@ -148,6 +256,7 @@ export function registerHqRoutes(app: Hono, deps: ServerDeps): void {
   app.get("/api/hq/tasks", (c) => {
     const chiefSessionId = c.req.query("chiefSessionId")?.trim() || undefined;
     const projectId = c.req.query("projectId")?.trim() || undefined;
+    const nodeId = c.req.query("nodeId")?.trim() || undefined;
     const statusRaw = c.req.query("status")?.trim();
     const statuses = statusRaw
       ? statusRaw
@@ -158,7 +267,7 @@ export function registerHqRoutes(app: Hono, deps: ServerDeps): void {
       : undefined;
     const limitParam = Number(c.req.query("limit") ?? "100");
     const limit = Number.isFinite(limitParam) ? Math.min(Math.max(Math.floor(limitParam), 1), 200) : 100;
-    const tasks = repo.listHqTasks({ chiefSessionId, projectId, statuses, limit });
+    const tasks = repo.listHqTasks({ chiefSessionId, projectId, nodeId, statuses, limit });
     return c.json({ tasks });
   });
 
@@ -173,25 +282,30 @@ export function registerHqRoutes(app: Hono, deps: ServerDeps): void {
         400,
       );
     }
+    const expectedNodeId = parsed.data.nodeId ?? c.req.query("nodeId")?.trim() ?? null;
     const res = await hqApprovalService.requestDeployApproval({
       taskId,
       files: parsed.data.files,
       commitMessage: parsed.data.commitMessage,
       notes: parsed.data.notes,
+      expectedNodeId,
     });
     if (!res.ok) return c.json({ error: res.error }, res.status as 400);
     return c.json(res);
   });
 
-  app.post("/api/hq/tasks/:id/cancel", (c) => {
+  app.post("/api/hq/tasks/:id/cancel", async (c) => {
     const taskId = c.req.param("id");
+    const body = (await c.req.json().catch(() => ({}))) as { nodeId?: unknown } | null;
+    const bodyNodeId = typeof body?.nodeId === "string" && body.nodeId.trim() ? body.nodeId.trim() : null;
+    const expectedNodeId = bodyNodeId ?? c.req.query("nodeId")?.trim() ?? null;
     if (hqOrchestrator) {
-      const res = hqOrchestrator.cancelTask(taskId);
+      const res = hqOrchestrator.cancelTask(taskId, { expectedNodeId });
       if (!res.ok) return c.json({ error: res.error }, res.status as 400);
       return c.json(res);
     }
     if (!hqApprovalService) return c.json({ error: "HQ approval service not available." }, 503);
-    const res = hqApprovalService.cancelTask(taskId);
+    const res = hqApprovalService.cancelTask(taskId, { expectedNodeId });
     if (!res.ok) return c.json({ error: res.error }, res.status as 400);
     return c.json(res);
   });
@@ -200,10 +314,18 @@ export function registerHqRoutes(app: Hono, deps: ServerDeps): void {
 
   app.get("/api/hq/bootstrap", async (c) => {
     if (!hqOrchestrator) return c.json({ error: "HQ orchestrator not available." }, 503);
+    const nodeId = c.req.query("nodeId")?.trim() || null;
     const limitParam = Number(c.req.query("limit") ?? "30");
     const turnLimit = Number.isFinite(limitParam) ? Math.min(Math.max(Math.floor(limitParam), 1), 100) : 30;
-    const state = await hqOrchestrator.getBootstrapState({ turnLimit });
-    return c.json(state);
+    try {
+      const state = await hqOrchestrator.getBootstrapState({ nodeId, turnLimit });
+      return c.json(state);
+    } catch (err) {
+      if (err instanceof HqOrchestratorError) {
+        return c.json({ error: err.message, code: err.code }, err.status as 400);
+      }
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
+    }
   });
 
   app.post("/api/hq/message", async (c) => {
@@ -229,14 +351,24 @@ export function registerHqRoutes(app: Hono, deps: ServerDeps): void {
 
   app.post("/api/hq/archive-old", async (c) => {
     if (!hqOrchestrator) return c.json({ error: "HQ orchestrator not available." }, 503);
-    const res = await hqOrchestrator.archiveOldChiefHistory();
-    return c.json(res);
+    const body = (await c.req.json().catch(() => null)) as { nodeId?: unknown } | null;
+    const nodeId = typeof body?.nodeId === "string" && body.nodeId.trim() ? body.nodeId.trim() : null;
+    try {
+      const res = await hqOrchestrator.archiveOldChiefHistory({ nodeId });
+      return c.json(res);
+    } catch (err) {
+      if (err instanceof HqOrchestratorError) {
+        return c.json({ error: err.message, code: err.code }, err.status as 400);
+      }
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
+    }
   });
 
   app.get("/api/hq/approvals", (c) => {
     const statusRaw = c.req.query("status")?.trim();
     const parsedStatus = statusRaw ? HqApprovalStatusSchema.safeParse(statusRaw) : null;
     const chiefSessionId = c.req.query("chiefSessionId")?.trim() || undefined;
+    const nodeId = c.req.query("nodeId")?.trim() || undefined;
     const taskId = c.req.query("taskId")?.trim() || undefined;
     const limitParam = Number(c.req.query("limit") ?? "100");
     const limit = Number.isFinite(limitParam) ? Math.min(Math.max(Math.floor(limitParam), 1), 200) : 100;
@@ -244,6 +376,7 @@ export function registerHqRoutes(app: Hono, deps: ServerDeps): void {
       status: parsedStatus?.success ? parsedStatus.data : undefined,
       chiefSessionId,
       taskId,
+      nodeId,
       limit,
     });
     return c.json({ approvals });
@@ -260,7 +393,10 @@ export function registerHqRoutes(app: Hono, deps: ServerDeps): void {
         400,
       );
     }
-    const res = await hqApprovalService.decideApproval(id, parsed.data.decision, parsed.data.note);
+    const expectedNodeId = parsed.data.nodeId ?? c.req.query("nodeId")?.trim() ?? null;
+    const res = await hqApprovalService.decideApproval(id, parsed.data.decision, parsed.data.note, {
+      expectedNodeId,
+    });
     if (!res.ok) return c.json({ error: res.error }, res.status as 400);
     return c.json(res);
   });

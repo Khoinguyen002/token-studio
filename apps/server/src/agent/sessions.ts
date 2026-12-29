@@ -4309,6 +4309,7 @@ export class AgentSessionManager {
           sessionId: session.id,
           turnId,
           projectId: session.projectId ?? null,
+          nodeId: session.nodeId ?? null,
           turnGate: rt.toolGate,
         });
       }
@@ -4326,13 +4327,15 @@ export class AgentSessionManager {
       }
 
       const effectiveNodeMcp = nodeMcp ?? lazyNodeMcp;
-      const nodeMcpMode: "always" | "on-demand" | "disabled" | "unavailable" = !session.nodeId
-        ? "unavailable"
-        : nodeMcp
-          ? "always"
-          : lazyNodeMcp
-            ? "on-demand"
-            : isBuiltinDisabled("studio_node")
+      const nodeMcpMode: "always" | "on-demand" | "disabled" | "unavailable" = isHqChief
+        ? "disabled"
+        : !session.nodeId
+          ? "unavailable"
+          : nodeMcp
+            ? "always"
+            : lazyNodeMcp
+              ? "on-demand"
+              : isBuiltinDisabled("studio_node")
               ? "disabled"
               : "unavailable";
       const museOriginGuardBlock = (() => {

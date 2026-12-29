@@ -800,6 +800,25 @@ export function StudioSidebar({
           )}
         </Button>
 
+        {onOpenChiefHq && (
+          <Button
+            size="icon-md"
+            variant="secondary"
+            tabIndex={collapsed ? 0 : -1}
+            onClick={onOpenChiefHq}
+            title={`Chief HQ · ${workspaceLabel}`}
+            aria-label={`Chief HQ · ${workspaceLabel}`}
+            className="relative"
+          >
+            <Compass aria-hidden="true" className="w-4 h-4 text-agy-accent" />
+            {hqPendingApprovalsCount > 0 && (
+              <span className="absolute -top-1 -right-1 text-[9px] font-mono tabular-nums px-1 rounded-full bg-amber-400 text-zinc-950 font-semibold">
+                {hqPendingApprovalsCount}
+              </span>
+            )}
+          </Button>
+        )}
+
         <Button
           size="icon-md"
           variant="secondary"
@@ -885,7 +904,7 @@ export function StudioSidebar({
       <div ref={workspaceMenuRef} className="relative shrink-0">
         <div className="h-[52px] md:h-11 px-3 md:px-3.5 pt-2 md:pt-0 flex items-center justify-between">
           <StudioMark className="w-4.5 h-4.5 shrink-0" />
-          <div className="flex items-center gap-2.5 md:gap-4">
+          <div className="flex items-center gap-2 md:gap-2.5">
             {concurrencyBadge.show && (
               <span
                 title={concurrencyBadge.title}
@@ -894,6 +913,23 @@ export function StudioSidebar({
                 <Loader2 aria-hidden="true" className="w-3 h-3 animate-spin" />
                 <span>Queue{concurrencyBadge.queued > 0 ? ` ${concurrencyBadge.queued}` : ""}</span>
               </span>
+            )}
+            {onOpenChiefHq && (
+              <Button
+                size="icon-md"
+                variant="secondary"
+                onClick={onOpenChiefHq}
+                title={`Chief HQ · ${workspaceLabel}`}
+                aria-label={`Chief HQ · ${workspaceLabel}`}
+                className="relative"
+              >
+                <Compass aria-hidden="true" className="w-4 h-4 text-agy-accent" />
+                {hqPendingApprovalsCount > 0 && (
+                  <span className="absolute -top-1 -right-1 text-[9px] font-mono tabular-nums px-1 rounded-full bg-amber-400 text-zinc-950 font-semibold">
+                    {hqPendingApprovalsCount}
+                  </span>
+                )}
+              </Button>
             )}
             <Button
               size="icon-md"
@@ -954,27 +990,6 @@ export function StudioSidebar({
               )}
             />
           </Button>
-          {onOpenChiefHq && (
-            <Button
-              variant="subtle"
-              size="md"
-              fullWidth
-              align="between"
-              onClick={onOpenChiefHq}
-              title="Chief HQ"
-              className="mt-1.5 gap-2"
-            >
-              <span className="flex items-center gap-2 min-w-0">
-                <Compass aria-hidden="true" className="w-4 h-4 text-agy-accent shrink-0" />
-                <span className="truncate font-medium text-[13px] text-zinc-100">Chief HQ</span>
-              </span>
-              {hqPendingApprovalsCount > 0 && (
-                <span className="rounded-full bg-amber-400 px-2 py-0.5 text-[10px] font-mono tabular-nums font-semibold text-zinc-950 shrink-0">
-                  {hqPendingApprovalsCount}
-                </span>
-              )}
-            </Button>
-          )}
         </div>
 
         {workspaceMenuOpen && (

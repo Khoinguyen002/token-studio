@@ -9,6 +9,7 @@ import type {
   HqApprovalItem,
   HqApprovalKind,
   HqApprovalPayload,
+  HqApprovalPolicy,
   HqApprovalStatus,
   HqDeployScope,
   HqPeekTurnResponse,
@@ -19,6 +20,7 @@ import type {
   HqTaskAssignedRole,
   HqTaskRecord,
   HqTaskStatus,
+  PatchHqProfileModelBody,
   PermissionMode,
   ProjectRecord,
   ProjectRunbook,
@@ -2807,6 +2809,51 @@ export class StudioRepository {
     return this.getHqAgentProfile(input.id)!;
   }
 
+  patchHqProfileModel(
+    id: string,
+    input: PatchHqProfileModelBody,
+    fallbackProfile?: {
+      approvalPolicy?: HqApprovalPolicy;
+      systemPromptOverride?: string | null;
+      compactTokenThreshold?: number;
+    } | null,
+  ): HqAgentProfile {
+    if ((input.adapterId as string) === "muse") {
+      throw new Error("Chief, Lead, and DevOps profiles cannot use muse adapter.");
+    }
+    const existing = this.getHqAgentProfile(id);
+    const now = Date.now();
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE hq_agent_profiles
+           SET adapter_id = ?, account_id = ?, model = ?, thinking_level = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          input.adapterId,
+          input.accountId ?? null,
+          input.model,
+          input.thinkingLevel ?? null,
+          now,
+          id,
+        );
+      return this.getHqAgentProfile(id)!;
+    }
+    return this.upsertHqAgentProfile({
+      id,
+      role: input.role,
+      projectId: input.projectId ?? null,
+      adapterId: input.adapterId,
+      accountId: input.accountId ?? null,
+      model: input.model,
+      thinkingLevel: input.thinkingLevel ?? null,
+      systemPromptOverride: fallbackProfile?.systemPromptOverride ?? null,
+      approvalPolicy: fallbackProfile?.approvalPolicy ?? "always_ask",
+      compactTokenThreshold: fallbackProfile?.compactTokenThreshold ?? 80_000,
+    });
+  }
+
   deleteHqAgentProfile(id: string): boolean {
     const info = this.db.prepare(`DELETE FROM hq_agent_profiles WHERE id = ?`).run(id);
     return Number(info.changes ?? 0) > 0;
@@ -3288,6 +3335,7 @@ export class StudioRepository {
     filters: {
       chiefSessionId?: string;
       projectId?: string;
+      nodeId?: string;
       statuses?: HqTaskStatus[];
       limit?: number;
     } = {},
@@ -3302,6 +3350,10 @@ export class StudioRepository {
       where.push("t.project_id = ?");
       params.push(filters.projectId);
     }
+    if (filters.nodeId) {
+      where.push("(p.node_id = ? OR (t.project_id IS NULL AND cs.node_id = ?))");
+      params.push(filters.nodeId, filters.nodeId);
+    }
     if (filters.statuses && filters.statuses.length > 0) {
       where.push(`t.status IN (${filters.statuses.map(() => "?").join(", ")})`);
       params.push(...filters.statuses);
@@ -3314,6 +3366,7 @@ export class StudioRepository {
         `SELECT t.*, p.name AS project_name
          FROM hq_tasks t
          LEFT JOIN projects p ON p.id = t.project_id
+         LEFT JOIN sessions cs ON cs.id = t.chief_session_id
          ${whereClause}
          ORDER BY t.updated_at DESC
          LIMIT ?`,
@@ -3402,6 +3455,7 @@ export class StudioRepository {
       status?: HqApprovalStatus;
       chiefSessionId?: string;
       taskId?: string;
+      nodeId?: string;
       limit?: number;
     } = {},
   ): HqApprovalItem[] {
@@ -3419,6 +3473,10 @@ export class StudioRepository {
       where.push("a.task_id = ?");
       params.push(filters.taskId);
     }
+    if (filters.nodeId) {
+      where.push("(p.node_id = ? OR (a.project_id IS NULL AND cs.node_id = ?))");
+      params.push(filters.nodeId, filters.nodeId);
+    }
     const limit = Math.min(Math.max(filters.limit ?? 100, 1), 200);
     params.push(limit);
     const whereClause = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
@@ -3427,6 +3485,7 @@ export class StudioRepository {
         `SELECT a.*, p.name AS project_name
          FROM hq_approvals a
          LEFT JOIN projects p ON p.id = a.project_id
+         LEFT JOIN sessions cs ON cs.id = a.chief_session_id
          ${whereClause}
          ORDER BY a.created_at DESC
          LIMIT ?`,

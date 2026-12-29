@@ -16,6 +16,7 @@ import { HqMcpServer } from "../../dist/hq/mcp-server.js";
 import { HqOrchestrator } from "../../dist/hq/orchestrator.js";
 import { HqRegistryService } from "../../dist/hq/registry.js";
 import { registerHqRoutes } from "../../dist/hq/routes.js";
+import { ensureAttachmentsDir } from "../../dist/workspace/security.js";
 
 function makeTempEnv(opts = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "studio-hq-p3-"));
@@ -531,6 +532,416 @@ test("HQ HTTP routes expose bootstrap, message, archive-old, and all effective r
     assert.equal(archJson.compacted, true);
     assert.equal(archJson.totalTurns >= 1, true);
   } finally {
+    env.cleanup();
+  }
+});
+
+test("Per-node Chief HQ isolates sessions/projects, blocks cross-node dispatch, serves /api/hq/models without muse, and supports attachments + rejects muse override", async () => {
+  const env = makeTempEnv();
+  try {
+    const projectB = env.repo.createProject({
+      name: "other-app",
+      path: "other-app",
+      nodeId: "vps-2",
+    });
+
+    const nodeA = env.orchestrator.getBootstrapState({ nodeId: "vps-1" });
+    const bootA = await nodeA;
+    const bootB = await env.orchestrator.getBootstrapState({ nodeId: "vps-2" });
+
+    assert.equal(bootA.nodeId, "vps-1");
+    assert.equal(bootB.nodeId, "vps-2");
+    assert.notEqual(bootA.chiefSession?.id, bootB.chiefSession?.id);
+    assert.equal(bootA.chiefSession?.hqAgentId, "chief:vps-1");
+    assert.equal(bootB.chiefSession?.hqAgentId, "chief:vps-2");
+    assert.deepEqual(bootA.projects.map((p) => p.id), [env.project.id]);
+    assert.deepEqual(bootB.projects.map((p) => p.id), [projectB.id]);
+
+    assert.deepEqual(env.orchestrator.listProjects("vps-1").map((p) => p.id), [env.project.id]);
+    const crossNode = env.orchestrator.dispatchProject({
+      chiefSessionId: bootA.chiefSession.id,
+      chiefTurnId: "turn-x",
+      chiefNodeId: "vps-1",
+      projectId: projectB.id,
+      instruction: "Try cross node",
+    });
+    assert.equal(crossNode.ok, false);
+    assert.match(crossNode.error, /vps-2/);
+
+    const app = new Hono();
+    registerHqRoutes(app, {
+      repo: env.repo,
+      hqRegistry: env.registry,
+      hqLockManager: env.lockManager,
+      hqDevOpsRunner: env.devopsRunner,
+      hqApprovalService: env.approvalService,
+      hqOrchestrator: env.orchestrator,
+      hqMcpServer: env.mcpServer,
+      subagentManager: {
+        listValidModels: async ({ excludeMuse }) => {
+          assert.equal(excludeMuse, true);
+          return [
+            {
+              adapterId: "agy-acp",
+              label: "Antigravity ACP",
+              available: true,
+              defaultModel: "gemini-3-flash",
+              accounts: [
+                {
+                  id: "acc-1",
+                  label: "Acc 1",
+                  isDefault: true,
+                  authenticated: true,
+                  models: [{ id: "gemini-3-flash", label: "Gemini 3 Flash", thinkingLevels: ["low", "high"] }],
+                },
+              ],
+              models: [{ id: "gemini-3-flash", label: "Gemini 3 Flash", thinkingLevels: ["low", "high"] }],
+            },
+            {
+              adapterId: "muse",
+              label: "Muse",
+              available: true,
+              models: [{ id: "muse-web", label: "Muse Web", thinkingLevels: [] }],
+            },
+          ];
+        },
+      },
+    });
+
+    const modelsRes = await app.request("/api/hq/models");
+    assert.equal(modelsRes.status, 200);
+    const modelsJson = await modelsRes.json();
+    assert.equal(modelsJson.providers.length, 1);
+    assert.equal(modelsJson.providers[0].adapterId, "agy-acp");
+    assert.equal(modelsJson.providers[0].accounts[0].models[0].id, "gemini-3-flash");
+
+    // Reject muse override on Chief message
+    const museMsgRes = await app.request("/api/hq/message", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ nodeId: "vps-1", prompt: "hi", adapterId: "muse" }),
+    });
+    assert.equal(museMsgRes.status, 400);
+
+    // Attachment-only message with model override works cleanly for files inside Chief's own upload dir
+    const attachDir = ensureAttachmentsDir(bootA.chiefSession.id);
+    const validAttachPath = path.join(attachDir, "test-a.png");
+    fs.writeFileSync(validAttachPath, Buffer.from([0x89, 0x50, 0x4e, 0x47]), { mode: 0o600 });
+    try {
+      const attMsgRes = await app.request("/api/hq/message", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          nodeId: "vps-1",
+          prompt: "",
+          attachedContext: [{ path: validAttachPath, kind: "upload", name: "a.png", mimeType: "image/png" }],
+          adapterId: "codex-openai",
+          model: "gpt-6.3-astra",
+        }),
+      });
+      assert.equal(attMsgRes.status, 200);
+      const attJson = await attMsgRes.json();
+      assert.equal(attJson.sessionId, bootA.chiefSession.id);
+      const lastCall = env.runTurnCalls[env.runTurnCalls.length - 1];
+      assert.equal(lastCall.params.attachedContext?.length, 1);
+      assert.equal(lastCall.params.attachedContext[0].path, fs.realpathSync(validAttachPath));
+      assert.match(lastCall.params.attachedContext[0].previewUrl, new RegExp(`/api/sessions/${bootA.chiefSession.id}/attachments/test-a\\.png`));
+      assert.equal(lastCall.params.model, "gpt-6.3-astra");
+    } finally {
+      fs.rmSync(attachDir, { recursive: true, force: true });
+    }
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("Security & Isolation regressions: attachment ownership, cross-node MCP/HTTP mutations, strict nodeContext/archive, SQL LIMIT nodeId, and PATCH profile model", async () => {
+  const env = makeTempEnv();
+  const createdAttachDirs = [];
+  try {
+    const projectB = env.repo.createProject({
+      name: "node-b-app",
+      path: "node-b-app",
+      nodeId: "vps-2",
+    });
+
+    const bootA = await env.orchestrator.getBootstrapState({ nodeId: "vps-1" });
+    const bootB = await env.orchestrator.getBootstrapState({ nodeId: "vps-2" });
+
+    // 1. Attachment ownership: reject /etc/passwd, kind:"workspace", traversal, and session B's upload
+    const dirA = ensureAttachmentsDir(bootA.chiefSession.id);
+    const dirB = ensureAttachmentsDir(bootB.chiefSession.id);
+    createdAttachDirs.push(dirA, dirB);
+    const fileB = path.join(dirB, "secret-b.txt");
+    fs.writeFileSync(fileB, "secret-b", { mode: 0o600 });
+
+    const app = new Hono();
+    registerHqRoutes(app, {
+      repo: env.repo,
+      hqRegistry: env.registry,
+      hqLockManager: env.lockManager,
+      hqDevOpsRunner: env.devopsRunner,
+      hqApprovalService: env.approvalService,
+      hqOrchestrator: env.orchestrator,
+      hqMcpServer: env.mcpServer,
+    });
+
+    for (const badAtt of [
+      { path: "/etc/passwd", kind: "upload", name: "passwd" },
+      { path: path.join(dirA, "ok.txt"), kind: "workspace", name: "ok.txt" },
+      { path: path.join(dirA, "..", "escape.txt"), kind: "upload", name: "escape.txt" },
+      { path: fileB, kind: "upload", name: "secret-b.txt" },
+    ]) {
+      const r = await app.request("/api/hq/message", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ nodeId: "vps-1", prompt: "read", attachedContext: [badAtt] }),
+      });
+      assert.equal(r.status, 400, `expected 400 for attachment ${JSON.stringify(badAtt)}, got ${r.status}`);
+    }
+
+    // 2. Seed task & approval on node B (with auto_web_only devops profile to prove cross-node deploy can't auto-approve!)
+    env.repo.upsertHqAgentProfile({
+      id: "devops:vps-2",
+      role: "devops",
+      projectId: null,
+      adapterId: "codex-openai",
+      model: "gpt-6.3-astra",
+      approvalPolicy: "auto_web_only",
+      compactTokenThreshold: 80_000,
+    });
+    const turnB = env.repo.createTurn({
+      id: "turn-b-1",
+      sessionId: bootB.chiefSession.id,
+      trigger: "user",
+      prompt: "task on B",
+      adapterId: "codex-openai",
+      model: "gpt-6.3-astra",
+      permissionMode: "plan",
+      status: "completed",
+      startedAt: Date.now(),
+    });
+    const taskB = env.repo.createHqTask({
+      id: "task-b-1",
+      chiefSessionId: bootB.chiefSession.id,
+      chiefTurnId: turnB.id,
+      widgetId: "hq-task:task-b-1",
+      projectId: projectB.id,
+      assignedRole: "lead",
+      rolePath: "Lead",
+      title: "Task on node B",
+      status: "ready_to_deploy",
+      filesChanged: ["apps/web/src/App.tsx"],
+    });
+    const approvalB = env.repo.createHqApproval({
+      id: "appr-b-1",
+      taskId: taskB.id,
+      chiefSessionId: bootB.chiefSession.id,
+      chiefTurnId: turnB.id,
+      widgetId: "hq-task:task-b-1",
+      projectId: projectB.id,
+      kind: "deploy",
+      summary: "Deploy B",
+      payload: { files: ["apps/web/src/App.tsx"], scope: "web_only", requiresRestart: false },
+    });
+    env.lockManager.acquire({
+      projectId: projectB.id,
+      ownerTaskId: taskB.id,
+      ownerSessionId: bootB.chiefSession.id,
+      ownerRole: "worker",
+      reason: "editing B",
+    });
+
+    // 3. Cross-node MCP calls from Chief A must all be rejected without mutating/aborting task B
+    const chiefCtxA = {
+      role: "chief",
+      sessionId: bootA.chiefSession.id,
+      turnId: "turn-a-mcp",
+      projectId: null,
+      nodeId: "vps-1",
+    };
+    const listCross = await env.mcpServer.invokeTool(chiefCtxA, "hq_list_active_tasks", { projectId: projectB.id });
+    assert.equal(listCross.isError, true);
+    const deployCross = await env.mcpServer.invokeTool(chiefCtxA, "hq_request_deploy", { taskId: taskB.id, files: ["apps/web/src/App.tsx"] });
+    assert.equal(deployCross.isError, true);
+    const cancelCross = await env.mcpServer.invokeTool(chiefCtxA, "hq_cancel_task", { taskId: taskB.id });
+    assert.equal(cancelCross.isError, true);
+    assert.equal(env.repo.getHqTask(taskB.id)?.status, "ready_to_deploy");
+
+    // 4. Cross-node HTTP mutations return 403 and locks GET filters by nodeId
+    assert.equal((await (await app.request("/api/hq/locks?nodeId=vps-1")).json()).locks.length, 0);
+    assert.equal((await (await app.request("/api/hq/locks?nodeId=vps-2")).json()).locks.length, 1);
+    assert.equal((await app.request(`/api/hq/locks/${projectB.id}?nodeId=vps-1`, { method: "DELETE" })).status, 403);
+    assert.equal(
+      (await app.request("/api/hq/devops/dispatch", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ projectId: projectB.id, nodeId: "vps-1", action: "check" }),
+      })).status,
+      403,
+    );
+    assert.equal(
+      (await app.request(`/api/hq/tasks/${taskB.id}/deploy`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ nodeId: "vps-1" }),
+      })).status,
+      403,
+    );
+    assert.equal(
+      (await app.request(`/api/hq/tasks/${taskB.id}/cancel`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ nodeId: "vps-1" }),
+      })).status,
+      403,
+    );
+    assert.equal(
+      (await app.request(`/api/hq/approvals/${approvalB.id}/decide`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ nodeId: "vps-1", decision: "approve" }),
+      })).status,
+      403,
+    );
+    assert.equal(env.repo.getHqTask(taskB.id)?.status, "ready_to_deploy");
+    assert.equal(env.repo.getHqApproval(approvalB.id)?.status, "pending");
+
+    // 5. Strict nodeContext & archive: mismatch nodeId vs projectId/replyRef -> 400; multi-node missing nodeId -> 400; no fallback to global "chief"
+    const mismatchProj = await app.request("/api/hq/message", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ nodeId: "vps-1", projectId: projectB.id, prompt: "hi" }),
+    });
+    assert.equal(mismatchProj.status, 400);
+    const mismatchReply = await app.request("/api/hq/message", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        nodeId: "vps-1",
+        prompt: "follow up",
+        replyRef: { taskId: taskB.id, projectId: projectB.id, label: "B" },
+      }),
+    });
+    assert.equal(mismatchReply.status, 400);
+    const missingNodeMsg = await app.request("/api/hq/message", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ prompt: "ambiguous" }),
+    });
+    assert.equal(missingNodeMsg.status, 400);
+    const missingNodeArch = await app.request("/api/hq/archive-old", { method: "POST" });
+    assert.equal(missingNodeArch.status, 400);
+
+    // Seed global "chief" session with turns; archiving node vps-2 (empty) must NOT fall back to global "chief"
+    const globalChief = env.repo.createSession({
+      kind: "conversation",
+      projectId: null,
+      workDir: env.dir,
+      isScratch: true,
+      title: "Global Chief",
+      adapterId: "codex-openai",
+      model: "gpt-6.3-astra",
+      permissionMode: "plan",
+      hqRole: "chief",
+      hqAgentId: "chief",
+    });
+    env.repo.createTurn({
+      id: "turn-global-1",
+      sessionId: globalChief.id,
+      trigger: "user",
+      prompt: "old global",
+      adapterId: "codex-openai",
+      model: "gpt-6.3-astra",
+      permissionMode: "plan",
+      status: "completed",
+      startedAt: Date.now(),
+    });
+    const archEmptyA = await app.request("/api/hq/archive-old", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ nodeId: "vps-1" }),
+    });
+    assert.equal(archEmptyA.status, 200);
+    assert.equal((await archEmptyA.json()).totalTurns, 0);
+
+    // 6. SQL LIMIT + nodeId: flood node A with >5 tasks/approvals, query node B with limit=1 must still return B's rows
+    const turnA = env.repo.createTurn({
+      id: "turn-a-flood",
+      sessionId: bootA.chiefSession.id,
+      trigger: "user",
+      prompt: "flood A",
+      adapterId: "codex-openai",
+      model: "gpt-6.3-astra",
+      permissionMode: "plan",
+      status: "completed",
+      startedAt: Date.now(),
+    });
+    for (let i = 0; i < 6; i++) {
+      const tid = `task-a-flood-${i}`;
+      env.repo.createHqTask({
+        id: tid,
+        chiefSessionId: bootA.chiefSession.id,
+        chiefTurnId: turnA.id,
+        widgetId: `hq-task:${tid}`,
+        projectId: env.project.id,
+        assignedRole: "lead",
+        rolePath: "Lead",
+        title: `Flood ${i}`,
+        status: "running",
+      });
+      env.repo.createHqApproval({
+        id: `appr-a-flood-${i}`,
+        taskId: tid,
+        chiefSessionId: bootA.chiefSession.id,
+        chiefTurnId: turnA.id,
+        widgetId: `hq-task:${tid}`,
+        projectId: env.project.id,
+        kind: "deploy",
+        summary: `Flood deploy ${i}`,
+        payload: { files: ["apps/web/src/App.tsx"], scope: "web_only", requiresRestart: false },
+      });
+    }
+    const tasksB = await (await app.request("/api/hq/tasks?nodeId=vps-2&limit=1")).json();
+    assert.deepEqual(tasksB.tasks.map((t) => t.id), [taskB.id]);
+    const approvalsB = await (await app.request("/api/hq/approvals?nodeId=vps-2&limit=1")).json();
+    assert.deepEqual(approvalsB.approvals.map((a) => a.id), [approvalB.id]);
+
+    // 7. PATCH /api/hq/profiles/:id/model preserves approvalPolicy & systemPromptOverride
+    env.repo.upsertHqAgentProfile({
+      id: "chief:vps-1",
+      role: "chief",
+      projectId: null,
+      adapterId: "codex-openai",
+      model: "gpt-6.3-astra",
+      thinkingLevel: "low",
+      systemPromptOverride: "CUSTOM_SYSTEM_PROMPT",
+      approvalPolicy: "auto_web_only",
+      compactTokenThreshold: 120_000,
+    });
+    const patchRes = await app.request("/api/hq/profiles/chief:vps-1/model", {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        role: "chief",
+        projectId: null,
+        adapterId: "agy-acp",
+        accountId: "acc-9",
+        model: "gemini-4-neon",
+        thinkingLevel: "high",
+      }),
+    });
+    assert.equal(patchRes.status, 200);
+    const patched = (await patchRes.json()).profile;
+    assert.equal(patched.adapterId, "agy-acp");
+    assert.equal(patched.accountId, "acc-9");
+    assert.equal(patched.model, "gemini-4-neon");
+    assert.equal(patched.thinkingLevel, "high");
+    assert.equal(patched.approvalPolicy, "auto_web_only");
+    assert.equal(patched.systemPromptOverride, "CUSTOM_SYSTEM_PROMPT");
+    assert.equal(patched.compactTokenThreshold, 120_000);
+  } finally {
+    for (const d of createdAttachDirs) fs.rmSync(d, { recursive: true, force: true });
     env.cleanup();
   }
 });

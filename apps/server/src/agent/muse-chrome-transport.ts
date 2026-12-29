@@ -1505,14 +1505,38 @@ export function computeStableDelta(
 ): { nextEmitted: string; delta: string } {
   if (!full || full === emitted) return { nextEmitted: emitted, delta: "" };
   if (!full.startsWith(emitted)) {
-    if (!isSettled) return { nextEmitted: emitted, delta: "" };
-    if (emitted.length === 0) return { nextEmitted: full, delta: full };
+    if (emitted.length === 0) {
+      return isSettled ? { nextEmitted: full, delta: full } : { nextEmitted: emitted, delta: "" };
+    }
     let lcp = 0;
     const minLen = Math.min(emitted.length, full.length);
     while (lcp < minLen && emitted.charCodeAt(lcp) === full.charCodeAt(lcp)) lcp += 1;
     const emittedOpen = scanFencedCodeBlocks(emitted).find((b) => !b.closed);
     const fullFences = scanFencedCodeBlocks(full);
     const enclosing = fullFences.find((b) => lcp > b.startOffset && lcp < b.endOffset);
+    // Recover cleanly when an earlier bubble/phrase expands mid-stream before an already-emitted tail
+    // (avoids duplicating the shared suffix or splitting words into a new paragraph on settle).
+    if (!emittedOpen && !enclosing) {
+      const emittedSuffix = emitted.slice(lcp);
+      const fullTail = full.slice(lcp);
+      if (emittedSuffix.trim().length >= 16) {
+        const overlapIdx = fullTail.indexOf(emittedSuffix);
+        if (overlapIdx > 0) {
+          const continuation = fullTail.slice(overlapIdx + emittedSuffix.length);
+          if (!continuation) {
+            return { nextEmitted: full, delta: "" };
+          }
+          const sub = computeStableDelta(emittedSuffix, emittedSuffix + continuation, isSettled);
+          return {
+            nextEmitted: sub.delta
+              ? full.slice(0, lcp + overlapIdx + emittedSuffix.length + sub.delta.length)
+              : full.slice(0, lcp + overlapIdx + emittedSuffix.length),
+            delta: sub.delta,
+          };
+        }
+      }
+    }
+    if (!isSettled) return { nextEmitted: emitted, delta: "" };
     const sliceStart = enclosing ? enclosing.startOffset : lcp;
     const tail = full.slice(sliceStart);
     if (emittedOpen) {
@@ -6203,7 +6227,18 @@ export class ChromeCdpMuseTransport implements MuseTransport {
         bgTaskSettled &&
         now - lastMutationAt >= this.settleQuietMs;
 
-      const deltaRes = computeStableDelta(emittedText, combined, readyToSettle);
+      const streamAssistants: typeof newAssistants = [];
+      for (const a of newAssistants) {
+        streamAssistants.push(a);
+        if (a.busy || a.streaming) break;
+      }
+      const streamCombined = readyToSettle
+        ? combined
+        : streamAssistants
+            .map((a) => a.markdown.trim())
+            .filter(Boolean)
+            .join("\n\n");
+      const deltaRes = computeStableDelta(emittedText, streamCombined, readyToSettle);
       if (deltaRes.delta) {
         emittedText = deltaRes.nextEmitted;
         cb.onDelta?.(deltaRes.delta);

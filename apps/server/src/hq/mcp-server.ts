@@ -21,6 +21,7 @@ export interface HqMcpTurnContext {
   sessionId: string;
   turnId: string;
   projectId: string | null;
+  nodeId?: string | null;
   turnGate?: TurnToolGate;
   closed: boolean;
 }
@@ -410,12 +411,23 @@ export class HqMcpServer {
 
     // ---- Chief tools ----
     if (toolName === "hq_list_projects") {
-      return mcpToolOk({ projects: this.deps.orchestrator.listProjects() });
+      return mcpToolOk({ projects: this.deps.orchestrator.listProjects(ctx.nodeId ?? null) });
     }
     if (toolName === "hq_list_active_tasks") {
       const parsed = ListActiveTasksArgsSchema.safeParse(rawArgs ?? {});
       if (!parsed.success) return mcpToolErr(parsed.error.issues[0]?.message ?? "Invalid arguments.");
-      return mcpToolOk({ tasks: this.deps.orchestrator.listActiveTasks(parsed.data.projectId) });
+      if (parsed.data.projectId && ctx.nodeId) {
+        const project = this.deps.repo.getProject(parsed.data.projectId);
+        if (!project) return mcpToolErr(`Project not found: ${parsed.data.projectId}`);
+        if (project.nodeId !== ctx.nodeId) {
+          return mcpToolErr(
+            `Project "${project.name}" belongs to node "${project.nodeId ?? "hub"}", not "${ctx.nodeId}".`,
+          );
+        }
+      }
+      return mcpToolOk({
+        tasks: this.deps.orchestrator.listActiveTasks(parsed.data.projectId, ctx.nodeId ?? null),
+      });
     }
     if (toolName === "hq_dispatch_project") {
       const parsed = DispatchProjectArgsSchema.safeParse(rawArgs);
@@ -423,6 +435,7 @@ export class HqMcpServer {
       const res = this.deps.orchestrator.dispatchProject({
         chiefSessionId: ctx.sessionId,
         chiefTurnId: ctx.turnId,
+        chiefNodeId: ctx.nodeId ?? null,
         ...parsed.data,
       });
       return res.ok ? mcpToolOk(res) : mcpToolErr(res.error);
@@ -430,7 +443,11 @@ export class HqMcpServer {
     if (toolName === "hq_request_deploy") {
       const parsed = RequestDeployArgsSchema.safeParse(rawArgs);
       if (!parsed.success) return mcpToolErr(parsed.error.issues[0]?.message ?? "Invalid arguments.");
-      const res = await this.deps.approvalService.requestDeployApproval(parsed.data);
+      const res = await this.deps.approvalService.requestDeployApproval({
+        ...parsed.data,
+        expectedNodeId: ctx.nodeId ?? null,
+        expectedChiefSessionId: ctx.sessionId,
+      });
       return res.ok ? mcpToolOk(res) : mcpToolErr(res.error);
     }
     if (toolName === "hq_dispatch_devops_readonly") {
@@ -439,6 +456,7 @@ export class HqMcpServer {
       const res = this.deps.orchestrator.dispatchDevOpsReadonly({
         chiefSessionId: ctx.sessionId,
         chiefTurnId: ctx.turnId,
+        chiefNodeId: ctx.nodeId ?? null,
         ...parsed.data,
       });
       return res.ok ? mcpToolOk(res) : mcpToolErr(res.error);
@@ -446,7 +464,10 @@ export class HqMcpServer {
     if (toolName === "hq_cancel_task") {
       const parsed = CancelTaskArgsSchema.safeParse(rawArgs);
       if (!parsed.success) return mcpToolErr(parsed.error.issues[0]?.message ?? "Invalid arguments.");
-      const res = this.deps.orchestrator.cancelTask(parsed.data.taskId);
+      const res = this.deps.orchestrator.cancelTask(parsed.data.taskId, {
+        expectedNodeId: ctx.nodeId ?? null,
+        expectedChiefSessionId: ctx.sessionId,
+      });
       return res.ok ? mcpToolOk({ ok: true, taskId: res.task.id, status: res.task.status }) : mcpToolErr(res.error);
     }
 

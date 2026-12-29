@@ -558,6 +558,7 @@ const hqOrchestrator = new HqOrchestrator({
     getRuntimeDefaultsSafe: () => sessionManager.getRuntimeDefaultsSafe(),
   },
   broadcast: (ev) => sessionManager.broadcastEvent(ev),
+  sfClient,
   loggerBus,
 });
 const hqMcpServer = new HqMcpServer({

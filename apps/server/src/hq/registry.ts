@@ -31,10 +31,10 @@ export function isTokenStudioProject(project: Pick<ProjectRecord, "name" | "path
   return nameLc === "token-studio" || pathLc === "token-studio" || pathLc.endsWith("/token-studio");
 }
 
-export function buildProfileId(role: HqPersistentRole, projectId?: string | null): string {
-  if (role === "chief") return "chief";
-  if (role === "devops") return "devops";
-  return projectId ? `lead:${projectId}` : "lead:default";
+export function buildProfileId(role: HqPersistentRole, scopeId?: string | null): string {
+  if (role === "chief") return scopeId ? `chief:${scopeId}` : "chief";
+  if (role === "devops") return scopeId ? `devops:${scopeId}` : "devops";
+  return scopeId ? `lead:${scopeId}` : "lead:default";
 }
 
 export interface HqSessionHost {
@@ -54,15 +54,18 @@ export class HqRegistryService {
 
   async getEffectiveProfile(
     role: HqPersistentRole,
-    projectId?: string | null,
+    scopeId?: string | null,
   ): Promise<HqAgentProfile | null> {
-    const exactId = buildProfileId(role, projectId);
+    const exactId = buildProfileId(role, scopeId);
     const exact = this.repo.getHqAgentProfile(exactId);
     if (exact && (exact.adapterId as string) !== "muse") return exact;
 
-    if (role === "lead" && projectId) {
-      const defLead = this.repo.getHqAgentProfile("lead:default");
-      if (defLead && (defLead.adapterId as string) !== "muse") return defLead;
+    if (scopeId) {
+      const globalFallbackId = buildProfileId(role, null);
+      const globalFallback = this.repo.getHqAgentProfile(globalFallbackId);
+      if (globalFallback && (globalFallback.adapterId as string) !== "muse") {
+        return globalFallback;
+      }
     }
 
     // Fallback to the first configured trusted provider/model (never muse).
@@ -82,7 +85,7 @@ export class HqRegistryService {
         return {
           id: exactId,
           role,
-          projectId: role === "lead" ? (projectId ?? null) : null,
+          projectId: role === "lead" ? (scopeId ?? null) : null,
           adapterId: cat.adapterId,
           accountId: cat.pinnedModel?.accountId ?? cat.accounts?.find((a) => a.isDefault)?.id ?? null,
           model: chosenModelId,
@@ -145,8 +148,11 @@ export class HqRegistryService {
     role: HqPersistentRole,
     project: ProjectRecord | null,
     profileOverride?: HqAgentProfile | null,
+    opts?: { nodeId?: string | null; nodeName?: string | null },
   ): Promise<{ session: SessionSummary; profile: HqAgentProfile; created: boolean }> {
-    const profile = profileOverride ?? (await this.getEffectiveProfile(role, project?.id ?? null));
+    const scopeId =
+      role === "chief" ? (opts?.nodeId ?? null) : (project?.id ?? opts?.nodeId ?? null);
+    const profile = profileOverride ?? (await this.getEffectiveProfile(role, scopeId));
     if (!profile) {
       throw new Error(
         `No configured trusted adapter/model available for HQ role "${role}". Configure a non-Muse provider in Settings first.`,
@@ -159,8 +165,11 @@ export class HqRegistryService {
       role === "devops"
         ? project
           ? `devops:${project.id}`
-          : "devops"
-        : buildProfileId(role, project?.id ?? null);
+          : scopeId
+            ? `devops:${scopeId}`
+            : "devops"
+        : buildProfileId(role, scopeId);
+    const targetNodeId = role === "chief" ? (opts?.nodeId ?? null) : (project?.nodeId ?? null);
 
     const existing = this.repo.findHqSession({
       hqRole: role,
@@ -191,9 +200,13 @@ export class HqRegistryService {
       : ensureScratchDir(`hq-${hqAgentId.replace(/[^a-zA-Z0-9_-]/g, "-")}`);
     const title =
       role === "devops"
-        ? `@devops · ${project?.name ?? "global"}`
+        ? `@devops · ${project?.name ?? opts?.nodeName ?? "global"}`
         : role === "chief"
-          ? "Chief HQ"
+          ? opts?.nodeName
+            ? `Chief HQ · ${opts.nodeName}`
+            : targetNodeId
+              ? `Chief HQ · ${targetNodeId}`
+              : "Chief HQ"
           : `Lead · ${project?.name ?? "default"}`;
 
     const created = this.repo.createSession({
@@ -201,7 +214,7 @@ export class HqRegistryService {
       projectId: project?.id ?? null,
       workDir,
       isScratch: !project,
-      nodeId: project?.nodeId ?? null,
+      nodeId: targetNodeId,
       title,
       adapterId: profile.adapterId,
       accountId: profile.accountId ?? null,
@@ -212,37 +225,5 @@ export class HqRegistryService {
       hqAgentId,
     });
     return { session: created, profile, created: true };
-  }
-
-  async maybeAutoCompactSession(sessionId: string, thresholdTokens: number): Promise<boolean> {
-    if (!this.opts.sessionHost?.compactSession) return false;
-    const detail = this.repo.getSessionWithTurns(sessionId, { turnLimit: 1 });
-    const latestTurn = detail?.turns?.[detail.turns.length - 1];
-    const used = latestTurn?.usage?.contextUsedTokens ?? 0;
-    if (used <= thresholdTokens) return false;
-    // Adapters with native compaction reject Studio summary handover cleanly.
-    if (detail?.adapterId === "agy-acp" || detail?.adapterId === "codex-openai") return false;
-    try {
-      const defaults = this.opts.sessionHost.getRuntimeDefaultsSafe?.();
-      await this.opts.sessionHost.compactSession({
-        sessionId,
-        apiKey: defaults?.apiKey ?? "",
-      });
-      this.opts.loggerBus?.info(
-        "agent",
-        "hq.auto_compact",
-        `Auto-compacted HQ session ${sessionId} (used=${used}, threshold=${thresholdTokens})`,
-        { sessionId },
-      );
-      return true;
-    } catch (err) {
-      this.opts.loggerBus?.warn(
-        "agent",
-        "hq.auto_compact_skipped",
-        `Auto-compact skipped for HQ session ${sessionId}: ${err instanceof Error ? err.message : String(err)}`,
-        { sessionId },
-      );
-      return false;
-    }
   }
 }

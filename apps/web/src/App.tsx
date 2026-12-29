@@ -474,6 +474,7 @@ export function App() {
     <Routes>
       <Route path="/" element={<HubIndexRoute />} />
       <Route path="/hq" element={<ChiefHqRoute />} />
+      <Route path="/node/:nodeId/hq" element={<ChiefHqRoute />} />
       <Route path="/node/:nodeId" element={<NodeWorkspaceRoute />} />
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>
@@ -482,7 +483,16 @@ export function App() {
 
 function ChiefHqRoute() {
   useVisualViewport();
+  const { nodeId } = useParams<{ nodeId?: string }>();
   const { toasts, showToast, dismissToast } = useToastQueue();
+  const fallbackNodeId = (() => {
+    try {
+      return window.localStorage.getItem(LAST_NODE_STORAGE_KEY);
+    } catch {
+      return null;
+    }
+  })();
+  const effectiveRouteNodeId = nodeId ?? fallbackNodeId;
   return (
     <>
       <Suspense
@@ -492,7 +502,11 @@ function ChiefHqRoute() {
           </div>
         }
       >
-        <ChiefHqPage onToast={showToast} />
+        <ChiefHqPage
+          key={effectiveRouteNodeId ?? "__default__"}
+          routeNodeId={effectiveRouteNodeId}
+          onToast={showToast}
+        />
       </Suspense>
       <ToastViewport toasts={toasts} onDismiss={dismissToast} />
     </>
@@ -2198,7 +2212,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
         hqPendingApprovalsCount={studio.hqPendingApprovalsCount}
         onOpenChiefHq={() => {
           setMobileSidebarOpen(false);
-          navigate("/hq");
+          navigate(`/node/${encodeURIComponent(workspaceNodeId)}/hq`);
         }}
         onRemoveProject={async (projectId) => {
           try {

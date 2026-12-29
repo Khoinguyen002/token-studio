@@ -16,6 +16,7 @@ import type { LoggerBus } from "../logging/bus.js";
 import type { DevOpsRunner } from "./devops-runner.js";
 import type { ProjectWriteLockManager } from "./lock-manager.js";
 import type { HqRegistryService } from "./registry.js";
+import { assertApprovalOwnership, assertProjectInNode, assertTaskOwnership } from "./scope.js";
 
 const STATUS_BADGE_META: Record<
   HqTaskRecord["status"],
@@ -215,22 +216,31 @@ export class HqApprovalService {
     commitMessage?: string;
     notes?: string;
     awaitExecution?: boolean;
+    expectedNodeId?: string | null;
+    expectedChiefSessionId?: string | null;
   }): Promise<
     | { ok: true; autoApproved: boolean; approval: HqApprovalItem; task: HqTaskRecord }
     | { ok: false; status: number; error: string }
   > {
     const task = this.repo.getHqTask(input.taskId);
     if (!task) return { ok: false, status: 404, error: "HQ task not found." };
+    const taskScope = assertTaskOwnership(this.repo, task, {
+      expectedNodeId: input.expectedNodeId,
+      expectedChiefSessionId: input.expectedChiefSessionId,
+    });
+    if (!taskScope.ok) return taskScope;
     if (!task.projectId) {
       return { ok: false, status: 400, error: "Task is not linked to a project." };
     }
     const project = this.repo.getProject(task.projectId);
     if (!project) return { ok: false, status: 404, error: "Project not found." };
+    const projectScope = assertProjectInNode(project, input.expectedNodeId);
+    if (!projectScope.ok) return projectScope;
 
     const files = (input.files && input.files.length > 0 ? input.files : task.filesChanged) ?? [];
     const runbook = this.registry.getEffectiveRunbook(project);
     const scopeEval = evaluateDeployScope(files, runbook);
-    const profile = await this.registry.getEffectiveProfile("devops", project.id);
+    const profile = await this.registry.getEffectiveProfile("devops", project.nodeId);
     const approvalPolicy = profile?.approvalPolicy ?? "always_ask";
     const activeTurnsCount = this.opts.sessionHost.countActiveTurns?.() ?? 0;
 
@@ -310,11 +320,20 @@ export class HqApprovalService {
     approvalId: string,
     decision: "approve" | "reject",
     note?: string,
-    opts: { awaitExecution?: boolean } = {},
+    opts: { awaitExecution?: boolean; expectedNodeId?: string | null; expectedChiefSessionId?: string | null } = {},
   ): Promise<
     | { ok: true; approval: HqApprovalItem; task: HqTaskRecord | null }
     | { ok: false; status: number; error: string }
   > {
+    if (opts.expectedNodeId || opts.expectedChiefSessionId) {
+      const existing = this.repo.getHqApproval(approvalId);
+      if (!existing) return { ok: false, status: 404, error: "Approval not found." };
+      const scope = assertApprovalOwnership(this.repo, existing, {
+        expectedNodeId: opts.expectedNodeId,
+        expectedChiefSessionId: opts.expectedChiefSessionId,
+      });
+      if (!scope.ok) return scope;
+    }
     const targetStatus = decision === "approve" ? "approved" : "rejected";
     const resolved = this.repo.resolveHqApproval(approvalId, {
       status: targetStatus,
@@ -428,9 +447,14 @@ export class HqApprovalService {
     }
   }
 
-  cancelTask(taskId: string): { ok: true; task: HqTaskRecord } | { ok: false; status: number; error: string } {
+  cancelTask(
+    taskId: string,
+    opts?: { expectedNodeId?: string | null; expectedChiefSessionId?: string | null },
+  ): { ok: true; task: HqTaskRecord } | { ok: false; status: number; error: string } {
     const task = this.repo.getHqTask(taskId);
     if (!task) return { ok: false, status: 404, error: "HQ task not found." };
+    const scope = assertTaskOwnership(this.repo, task, opts);
+    if (!scope.ok) return scope;
     if (task.projectId) {
       const lock = this.lockManager.getLock(task.projectId);
       if (lock && lock.ownerTaskId === task.id) {

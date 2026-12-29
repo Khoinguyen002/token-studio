@@ -1,7 +1,10 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import {
   toHqTaskReceipt,
   type AdapterId,
+  type AttachedContext,
   type HqArchiveResponse,
   type HqBootstrapResponse,
   type HqDeployScope,
@@ -11,17 +14,23 @@ import {
   type HqTaskReceipt,
   type HqTaskRecord,
   type HqTaskStatus,
+  type HqTrustedAdapterId,
   type ProjectRecord,
+  type RemoteNodeSummary,
   type StudioEvent,
   type TurnWidget,
 } from "@studio/protocol";
 import type { AgentSessionManager } from "../agent/sessions.js";
 import type { StudioRepository } from "../db/repository.js";
 import type { LoggerBus } from "../logging/bus.js";
+import type { SfClient } from "../nodes/sf-client.js";
+import { PathSecurityError } from "../workspace/fs.js";
+import { resolveAttachmentPath } from "../workspace/security.js";
 import { buildHqTaskCardWidget, type HqApprovalService } from "./approval-service.js";
 import type { DevOpsRunner } from "./devops-runner.js";
 import type { ProjectWriteLockManager } from "./lock-manager.js";
-import type { HqRegistryService } from "./registry.js";
+import { buildProfileId, type HqRegistryService } from "./registry.js";
+import { assertProjectInNode, assertTaskOwnership, resolveTaskNodeId } from "./scope.js";
 
 export type HqWorkerRole = "planner" | "coder" | "reviewer";
 
@@ -54,6 +63,7 @@ export interface HqOrchestratorDeps {
   approvalService: HqApprovalService;
   sessionHost: HqOrchestratorSessionHost;
   broadcast: (event: StudioEvent) => void;
+  sfClient?: Pick<SfClient, "listNodes">;
   loggerBus?: LoggerBus;
 }
 
@@ -151,38 +161,167 @@ export class HqOrchestrator {
     });
   }
 
-  async getBootstrapState(opts?: { turnLimit?: number }): Promise<HqBootstrapResponse> {
+  private validateChiefAttachments(
+    chiefSessionId: string,
+    rawAttachments?: AttachedContext[],
+  ): AttachedContext[] | undefined {
+    if (!rawAttachments || rawAttachments.length === 0) return undefined;
+    const out: AttachedContext[] = [];
+    for (const item of rawAttachments) {
+      if (item.kind && item.kind !== "upload") {
+        throw new HqOrchestratorError(
+          "Chief HQ only accepts uploaded attachments.",
+          "HQ_INVALID_ATTACHMENT",
+          400,
+        );
+      }
+      const fileName = path.basename(item.path);
+      if (!fileName || fileName === "." || fileName === "..") {
+        throw new HqOrchestratorError(
+          "Invalid attachment filename.",
+          "HQ_INVALID_ATTACHMENT",
+          400,
+        );
+      }
+      let resolved: string;
+      let actual: string;
+      try {
+        resolved = resolveAttachmentPath(chiefSessionId, fileName);
+        actual = fs.realpathSync(item.path);
+      } catch (err) {
+        const msg =
+          err instanceof PathSecurityError
+            ? err.message
+            : "Attachment must belong to the active Chief session upload directory.";
+        throw new HqOrchestratorError(msg, "HQ_INVALID_ATTACHMENT", 400);
+      }
+      if (actual !== resolved) {
+        throw new HqOrchestratorError(
+          "Attachment must belong to the active Chief session upload directory.",
+          "HQ_INVALID_ATTACHMENT",
+          400,
+        );
+      }
+      out.push({
+        ...item,
+        path: resolved,
+        kind: "upload",
+        previewUrl: `/api/sessions/${encodeURIComponent(chiefSessionId)}/attachments/${encodeURIComponent(fileName)}`,
+      });
+    }
+    return out;
+  }
+
+  private async resolveNodeContext(opts?: {
+    nodeId?: string | null;
+    fallbackNodeId?: string | null;
+    requireExplicitWhenMultiNode?: boolean;
+  }): Promise<{
+    nodes: RemoteNodeSummary[];
+    activeNodeId: string | null;
+    activeNodeName: string | null;
+  }> {
+    const nodes = (await this.deps.sfClient?.listNodes().catch(() => null))?.nodes ?? [];
+    const explicitNodeId = opts?.nodeId?.trim() || null;
+    const fallbackNodeId = opts?.fallbackNodeId?.trim() || null;
+    const allProjects = this.deps.repo.listProjects();
+    if (explicitNodeId) {
+      const knownInSf = nodes.some((n) => n.id === explicitNodeId);
+      const knownInProjects = allProjects.some((p) => p.nodeId === explicitNodeId);
+      const knownInSessions = Boolean(
+        this.deps.repo.findHqSession({
+          hqRole: "chief",
+          hqAgentId: buildProfileId("chief", explicitNodeId),
+          projectId: null,
+        }),
+      );
+      if (nodes.length > 0 && !knownInSf && !knownInProjects && !knownInSessions) {
+        throw new HqOrchestratorError(
+          `Unknown node "${explicitNodeId}".`,
+          "HQ_UNKNOWN_NODE",
+          400,
+        );
+      }
+    }
+    let activeNodeId = explicitNodeId || fallbackNodeId || null;
+    if (!activeNodeId) {
+      const distinctNodeIds = new Set<string>();
+      for (const n of nodes) distinctNodeIds.add(n.id);
+      for (const p of allProjects) {
+        if (p.nodeId) distinctNodeIds.add(p.nodeId);
+      }
+      if (opts?.requireExplicitWhenMultiNode && distinctNodeIds.size > 1) {
+        throw new HqOrchestratorError(
+          "nodeId is required when multiple nodes exist.",
+          "HQ_NODE_REQUIRED",
+          400,
+        );
+      }
+      activeNodeId =
+        nodes.find((n) => n.online)?.id ||
+        nodes[0]?.id ||
+        allProjects.find((p) => p.nodeId)?.nodeId ||
+        null;
+    }
+    const activeNodeName = activeNodeId
+      ? (nodes.find((n) => n.id === activeNodeId)?.name ?? null)
+      : null;
+    return { nodes, activeNodeId, activeNodeName };
+  }
+
+  async getBootstrapState(opts?: {
+    nodeId?: string | null;
+    turnLimit?: number;
+  }): Promise<HqBootstrapResponse> {
     const turnLimit = Math.min(Math.max(Math.floor(opts?.turnLimit ?? 30), 1), 100);
+    const { nodes, activeNodeId, activeNodeName } = await this.resolveNodeContext({
+      nodeId: opts?.nodeId,
+    });
+    const allProjects = this.deps.repo.listProjects();
+    const projects = activeNodeId
+      ? allProjects.filter((p) => p.nodeId === activeNodeId)
+      : allProjects;
+    const nodeProjectIds = new Set(projects.map((p) => p.id));
+
+    const [chiefProfile, leadDefaultProfile, devopsProfile] = await Promise.all([
+      this.deps.registry.getEffectiveProfile("chief", activeNodeId),
+      this.deps.registry.getEffectiveProfile("lead", null),
+      this.deps.registry.getEffectiveProfile("devops", activeNodeId),
+    ]);
+
     const activeTasks = this.deps.repo.listHqTasks({
+      nodeId: activeNodeId ?? undefined,
       statuses: ACTIVE_TASK_STATUSES,
       limit: 50,
     });
     const recentTasks = this.deps.repo.listHqTasks({
+      nodeId: activeNodeId ?? undefined,
       statuses: RECENT_TASK_STATUSES,
       limit: 20,
     });
     const pendingApprovals = this.deps.repo.listHqApprovals({
       status: "pending",
+      nodeId: activeNodeId ?? undefined,
       limit: 50,
     });
-    const locks = this.deps.lockManager.listLocks();
-    const projects = this.deps.repo.listProjects();
-    const [chiefProfile, leadDefaultProfile, devopsProfile] = await Promise.all([
-      this.deps.registry.getEffectiveProfile("chief", null),
-      this.deps.registry.getEffectiveProfile("lead", null),
-      this.deps.registry.getEffectiveProfile("devops", null),
-    ]);
+    const allLocks = this.deps.lockManager.listLocks();
+    const locks = activeNodeId
+      ? allLocks.filter((l) => nodeProjectIds.has(l.projectId))
+      : allLocks;
 
     try {
       const { session: chiefSession } = await this.deps.registry.getOrCreateWarmSession(
         "chief",
         null,
         chiefProfile,
+        { nodeId: activeNodeId, nodeName: activeNodeName },
       );
       const detail = this.deps.repo.getSessionWithTurns(chiefSession.id, { turnLimit });
       const turns = detail?.turns ?? [];
       const hasMoreTurns = Boolean(detail && (detail.totalTurns ?? turns.length) > turns.length);
       return {
+        nodeId: activeNodeId,
+        nodes,
         chiefSession,
         turns,
         hasMoreTurns,
@@ -199,6 +338,8 @@ export class HqOrchestrator {
       };
     } catch (err) {
       return {
+        nodeId: activeNodeId,
+        nodes,
         chiefSession: null,
         setupRequired: true,
         setupMessage:
@@ -223,14 +364,73 @@ export class HqOrchestrator {
 
   async sendOwnerMessage(input: {
     prompt: string;
+    nodeId?: string;
     projectId?: string;
     replyRef?: HqReplyRef | null;
+    attachedContext?: AttachedContext[];
+    adapterId?: HqTrustedAdapterId;
+    accountId?: string | null;
+    model?: string;
+    thinkingLevel?: string | null;
     clientTurnId?: string;
   }): Promise<HqSendMessageResponse> {
+    if (input.adapterId && (input.adapterId as string) === "muse") {
+      throw new HqOrchestratorError(
+        "Chief HQ (L1) cannot use the muse adapter.",
+        "HQ_MUSE_FORBIDDEN",
+        400,
+      );
+    }
+    const targetProject = input.projectId ? this.deps.repo.getProject(input.projectId) : null;
+    if (input.projectId && !targetProject) {
+      throw new HqOrchestratorError(
+        `Project not found: ${input.projectId}`,
+        "HQ_PROJECT_NOT_FOUND",
+        404,
+      );
+    }
+    if (input.nodeId?.trim() && targetProject) {
+      const scope = assertProjectInNode(targetProject, input.nodeId);
+      if (!scope.ok) {
+        throw new HqOrchestratorError(scope.error, "HQ_NODE_MISMATCH", 400);
+      }
+    }
+    const { activeNodeId, activeNodeName } = await this.resolveNodeContext({
+      nodeId: input.nodeId,
+      fallbackNodeId: targetProject?.nodeId,
+      requireExplicitWhenMultiNode: true,
+    });
+    if (input.replyRef && activeNodeId) {
+      const refTask = this.deps.repo.getHqTask(input.replyRef.taskId);
+      if (refTask) {
+        const refTaskNodeId = resolveTaskNodeId(this.deps.repo, refTask);
+        if (refTaskNodeId !== activeNodeId) {
+          throw new HqOrchestratorError(
+            `Reply target task "${refTask.id}" belongs to node "${refTaskNodeId ?? "hub"}", not "${activeNodeId}".`,
+            "HQ_NODE_MISMATCH",
+            400,
+          );
+        }
+      } else if (input.replyRef.projectId) {
+        const refProject = this.deps.repo.getProject(input.replyRef.projectId);
+        if (refProject) {
+          const refScope = assertProjectInNode(refProject, activeNodeId);
+          if (!refScope.ok) {
+            throw new HqOrchestratorError(refScope.error, "HQ_NODE_MISMATCH", 400);
+          }
+        }
+      }
+    }
+
     let chiefSession;
     let profile;
     try {
-      const res = await this.deps.registry.getOrCreateWarmSession("chief", null);
+      const res = await this.deps.registry.getOrCreateWarmSession(
+        "chief",
+        null,
+        undefined,
+        { nodeId: activeNodeId, nodeName: activeNodeName },
+      );
       chiefSession = res.session;
       profile = res.profile;
     } catch (err) {
@@ -241,10 +441,17 @@ export class HqOrchestrator {
       );
     }
 
-    await this.deps.registry.maybeAutoCompactSession(
+    const validatedAttachments = this.validateChiefAttachments(
       chiefSession.id,
-      profile.compactTokenThreshold,
+      input.attachedContext,
     );
+
+    const effectiveAdapterId = input.adapterId ?? profile.adapterId;
+    const effectiveAccountId =
+      input.accountId !== undefined ? input.accountId : (profile.accountId ?? null);
+    const effectiveModel = input.model ?? profile.model;
+    const effectiveThinkingLevel =
+      input.thinkingLevel !== undefined ? input.thinkingLevel : (profile.thinkingLevel ?? null);
 
     const headerLines: string[] = [];
     if (input.replyRef) {
@@ -253,16 +460,18 @@ export class HqOrchestrator {
         "(Forward these IDs directly to `hq_dispatch_project`; NEVER ask for or load old raw transcript.)",
       );
     }
-    if (input.projectId) {
-      const project = this.deps.repo.getProject(input.projectId);
-      if (project) {
-        headerLines.push(
-          `[HQ_TARGET_PROJECT] projectId=${project.id} name=${JSON.stringify(project.name)}`,
-        );
-      }
+    if (targetProject) {
+      headerLines.push(
+        `[HQ_TARGET_PROJECT] projectId=${targetProject.id} name=${JSON.stringify(targetProject.name)}`,
+      );
     }
+    const basePrompt =
+      input.prompt.trim() ||
+      ((validatedAttachments?.length ?? 0) > 0
+        ? "Xem tệp đính kèm và xử lý giúp tao."
+        : "");
     const promptForChief =
-      headerLines.length > 0 ? `${headerLines.join("\n")}\n\n${input.prompt}` : input.prompt;
+      headerLines.length > 0 ? `${headerLines.join("\n")}\n\n${basePrompt}` : basePrompt;
 
     const defaults = this.deps.sessionHost.getRuntimeDefaultsSafe?.();
     return new Promise<HqSendMessageResponse>((resolve, reject) => {
@@ -273,10 +482,11 @@ export class HqOrchestrator {
           clientTurnId: input.clientTurnId,
           trigger: "user",
           prompt: promptForChief,
-          adapterId: profile.adapterId,
-          accountId: profile.accountId ?? null,
-          model: profile.model,
-          thinkingLevel: profile.thinkingLevel ?? null,
+          attachedContext: validatedAttachments,
+          adapterId: effectiveAdapterId,
+          accountId: effectiveAccountId,
+          model: effectiveModel,
+          thinkingLevel: effectiveThinkingLevel,
           permissionMode: "plan",
           apiKey: defaults?.apiKey ?? "",
           globalSystemPrompt: profile.systemPromptOverride ?? defaults?.globalSystemPrompt,
@@ -315,7 +525,7 @@ export class HqOrchestrator {
     });
   }
 
-  listProjects(): Array<{
+  listProjects(nodeId?: string | null): Array<{
     id: string;
     name: string;
     path: string;
@@ -325,7 +535,8 @@ export class HqOrchestrator {
     locked: boolean;
     lockHolder: HqProjectLock | null;
   }> {
-    const projects = this.deps.repo.listProjects();
+    const allProjects = this.deps.repo.listProjects();
+    const projects = nodeId ? allProjects.filter((p) => p.nodeId === nodeId) : allProjects;
     return projects.map((project) => {
       const rb = this.deps.registry.getEffectiveRunbook(project);
       const lock = this.deps.lockManager.getLock(project.id);
@@ -342,9 +553,14 @@ export class HqOrchestrator {
     });
   }
 
-  listActiveTasks(projectId?: string): HqTaskReceipt[] {
+  listActiveTasks(projectId?: string, nodeId?: string | null): HqTaskReceipt[] {
+    if (projectId && nodeId) {
+      const project = this.deps.repo.getProject(projectId);
+      if (!project || project.nodeId !== nodeId) return [];
+    }
     const tasks = this.deps.repo.listHqTasks({
       projectId,
+      nodeId: !projectId ? (nodeId ?? undefined) : undefined,
       statuses: ACTIVE_TASK_STATUSES,
       limit: 50,
     });
@@ -404,6 +620,7 @@ export class HqOrchestrator {
   dispatchProject(input: {
     chiefSessionId: string;
     chiefTurnId: string;
+    chiefNodeId?: string | null;
     projectId: string;
     instruction: string;
     refTaskId?: string;
@@ -425,6 +642,12 @@ export class HqOrchestrator {
     }
     if (!project.nodeId) {
       return { ok: false, error: `Project "${project.name}" has no remote node attached.` };
+    }
+    if (input.chiefNodeId && project.nodeId !== input.chiefNodeId) {
+      return {
+        ok: false,
+        error: `Project "${project.name}" thuộc node "${project.nodeId}", không thuộc node hiện tại "${input.chiefNodeId}".`,
+      };
     }
 
     const taskId = crypto.randomUUID();
@@ -487,10 +710,6 @@ export class HqOrchestrator {
       leadSessionId = leadSession.id;
       entry.activeSessionId = leadSession.id;
       this.activeLeadTaskBySession.set(leadSession.id, opts.taskId);
-      await this.deps.registry.maybeAutoCompactSession(
-        leadSession.id,
-        leadProfile.compactTokenThreshold,
-      );
 
       const updatedRouting = this.deps.repo.updateHqTask(opts.taskId, {
         leadSessionId: leadSession.id,
@@ -853,6 +1072,7 @@ export class HqOrchestrator {
   dispatchDevOpsReadonly(input: {
     chiefSessionId: string;
     chiefTurnId: string;
+    chiefNodeId?: string | null;
     projectId: string;
     action: "check" | "verify";
     notes?: string;
@@ -861,6 +1081,12 @@ export class HqOrchestrator {
     | { ok: false; error: string } {
     const project = this.deps.repo.getProject(input.projectId);
     if (!project) return { ok: false, error: `Project not found: ${input.projectId}` };
+    if (input.chiefNodeId && project.nodeId && project.nodeId !== input.chiefNodeId) {
+      return {
+        ok: false,
+        error: `Project "${project.name}" thuộc node "${project.nodeId}", không thuộc node hiện tại "${input.chiefNodeId}".`,
+      };
+    }
 
     const taskId = crypto.randomUUID();
     const task = this.deps.repo.createHqTask({
@@ -917,7 +1143,14 @@ export class HqOrchestrator {
     return { ok: true, taskId, status: "running", cardAttached: true };
   }
 
-  cancelTask(taskId: string): { ok: true; task: HqTaskRecord } | { ok: false; status: number; error: string } {
+  cancelTask(
+    taskId: string,
+    opts?: { expectedNodeId?: string | null; expectedChiefSessionId?: string | null },
+  ): { ok: true; task: HqTaskRecord } | { ok: false; status: number; error: string } {
+    const task = this.deps.repo.getHqTask(taskId);
+    if (!task) return { ok: false, status: 404, error: "HQ task not found." };
+    const scope = assertTaskOwnership(this.deps.repo, task, opts);
+    if (!scope.ok) return scope;
     const entry = this.inFlightTasks.get(taskId);
     if (entry) {
       entry.abortController.abort();
@@ -926,13 +1159,17 @@ export class HqOrchestrator {
       }
       this.inFlightTasks.delete(taskId);
     }
-    return this.deps.approvalService.cancelTask(taskId);
+    return this.deps.approvalService.cancelTask(taskId, opts);
   }
 
-  async archiveOldChiefHistory(): Promise<HqArchiveResponse> {
+  async archiveOldChiefHistory(opts?: { nodeId?: string | null }): Promise<HqArchiveResponse> {
+    const { activeNodeId } = await this.resolveNodeContext({
+      nodeId: opts?.nodeId,
+      requireExplicitWhenMultiNode: true,
+    });
     const chief = this.deps.repo.findHqSession({
       hqRole: "chief",
-      hqAgentId: "chief",
+      hqAgentId: buildProfileId("chief", activeNodeId),
       projectId: null,
     });
     if (!chief) {

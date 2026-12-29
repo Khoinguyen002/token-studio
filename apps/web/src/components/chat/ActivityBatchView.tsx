@@ -7,6 +7,8 @@ import {
   X,
 } from "lucide-react";
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { ThinkingOrb, type OrbState } from "thinking-orbs";
+import { useDelayedFlag } from "../../hooks/useAmbientEffects";
 import { useSmoothStream } from "../../hooks/useSmoothStream";
 import { cn } from "../../lib/cn";
 import { MarkdownView } from "../MarkdownView";
@@ -25,6 +27,30 @@ import {
   type OpenFileOptions,
   type ToolEditDiffInfo,
 } from "./formatters";
+
+/** Map a running tool to the orb state that names what it is doing. */
+function orbStateForTool(toolName: string | undefined): OrbState {
+  const name = (toolName ?? "").toLowerCase();
+  if (/search|grep|glob|browse|fetch|lookup/.test(name)) return "searching";
+  if (/exec|bash|shell|test|build|typecheck|compile/.test(name)) return "solving";
+  if (/edit|write|patch|create|delete|mkdir/.test(name)) return "composing";
+  if (/mcp|connect|node_/.test(name)) return "connecting";
+  if (/subagent|spawn|plan|todo/.test(name)) return "weaving";
+  return "working";
+}
+
+/** Inline 20px orb; the adjacent shimmer text already says what is happening. */
+function ActivityOrb({ state }: { state: OrbState }) {
+  return (
+    <ThinkingOrb
+      state={state}
+      size={20}
+      theme="dark"
+      aria-hidden="true"
+      className="shrink-0"
+    />
+  );
+}
 
 export const SmoothTextBlock = memo(function SmoothTextBlock({
   blockKey,
@@ -168,6 +194,7 @@ const ThinkingBlockView = memo(function ThinkingBlockView({
   isActiveThinking,
   autoExpand,
   parentClosing = false,
+  showOrb = false,
   onStreamProgress,
 }: {
   blockKey: string;
@@ -175,6 +202,7 @@ const ThinkingBlockView = memo(function ThinkingBlockView({
   elapsedLabel?: string | null;
   isActiveThinking: boolean;
   autoExpand: boolean;
+  showOrb?: boolean;
   parentClosing?: boolean;
   onStreamProgress?: () => void;
 }) {
@@ -203,7 +231,7 @@ const ThinkingBlockView = memo(function ThinkingBlockView({
       ? `Thought for ${elapsedLabel}`
       : "Thought";
 
-  if (!text.trim()) return null;
+  if (!text.trim() && !showOrb) return null;
 
   return (
     <div>
@@ -213,6 +241,7 @@ const ThinkingBlockView = memo(function ThinkingBlockView({
         onClick={() => setUserOpen(!isOpen)}
         className="group/think inline-flex items-center gap-1.5 min-h-10 sm:min-h-0 py-1.5 sm:py-0.5 text-[13px] sm:text-[12.5px] text-zinc-400 hover:text-zinc-200 transition-colors text-left"
       >
+        {showOrb && <ActivityOrb state="breathing" />}
         <span className={isActiveThinking ? "agy-shimmer-text font-medium" : ""}>
           {title}
         </span>
@@ -223,7 +252,7 @@ const ThinkingBlockView = memo(function ThinkingBlockView({
         )}
       </button>
 
-      <SmoothCollapse open={isOpen} lambda={13}>
+      <SmoothCollapse open={isOpen && Boolean(text.trim())} lambda={13}>
         <ThinkingBlockBody
           blockKey={blockKey}
           text={text}
@@ -404,6 +433,7 @@ const EditToolRow = memo(function EditToolRow({
   elapsed,
   open,
   compact = false,
+  showOrb = false,
   onToggle,
   onOpenFile,
 }: {
@@ -414,6 +444,7 @@ const EditToolRow = memo(function EditToolRow({
   elapsed?: string | null;
   open: boolean;
   compact?: boolean;
+  showOrb?: boolean;
   onToggle: () => void;
   onOpenFile: (relPath: string, opts?: OpenFileOptions) => void;
 }) {
@@ -433,6 +464,7 @@ const EditToolRow = memo(function EditToolRow({
         compact ? "min-h-8 sm:min-h-0 py-0.5 text-[12.5px]" : "min-h-9 sm:min-h-0 py-1 sm:py-0.5 text-[13px]",
       )}
     >
+      {showOrb && <ActivityOrb state="composing" />}
       <button
         type="button"
         aria-expanded={open}
@@ -552,6 +584,10 @@ export const ActivityBatchView = memo(function ActivityBatchView({
   const hasRunningTool = batch.tools.some((t) => t.output === undefined);
   const isThinking = isActiveBatch && batch.tools.length === 0 && batch.thinking?.finishedAt === undefined;
   const isRunning = isThinking || (isActiveBatch && hasRunningTool);
+  // Orb only for waits of 2s+; a flash of it on short tools reads as a glitch.
+  const showOrb = useDelayedFlag(isRunning, 2000);
+  const runningTool = batch.tools.find((t) => t.output === undefined);
+  const orbState: OrbState = isThinking ? "breathing" : orbStateForTool(runningTool?.name);
 
   useEffect(() => {
     if (!isRunning) return;
@@ -606,6 +642,7 @@ export const ActivityBatchView = memo(function ActivityBatchView({
             isInterruptedTool={isInterruptedTool}
             elapsed={toolElapsed}
             open={open}
+            showOrb={showOrb && isRunningTool}
             onToggle={() => toggleItem(tool.id)}
             onOpenFile={onOpenFile}
           />
@@ -634,6 +671,7 @@ export const ActivityBatchView = memo(function ActivityBatchView({
             onClick={() => toggleItem(tool.id)}
             className="group/row inline-flex items-center gap-1.5 max-w-full min-h-9 sm:min-h-0 py-1 sm:py-0.5 text-[13px] text-zinc-400 hover:text-zinc-200 transition-colors text-left"
           >
+            {showOrb && isRunningTool && <ActivityOrb state={orbState} />}
             <span
               className={`truncate ${
                 isRunningTool
@@ -717,6 +755,7 @@ export const ActivityBatchView = memo(function ActivityBatchView({
             isInterruptedTool={hasAnyInterrupted}
             elapsed={batchElapsed}
             open={singleEditOpen}
+            showOrb={showOrb && isRunning}
             onToggle={() => {
               toggleItem(singleEditTool.id);
               setUserToggled(!singleEditOpen);
@@ -735,6 +774,7 @@ export const ActivityBatchView = memo(function ActivityBatchView({
                   onClick={() => setUserToggled(!isExpanded)}
                   className="group/batch inline-flex items-center gap-1.5 min-w-0 max-w-full min-h-9 sm:min-h-0 py-1 sm:py-0.5 text-[13px] text-zinc-400 hover:text-zinc-100 transition-colors text-left"
                 >
+                  {showOrb && isRunning && <ActivityOrb state={orbState} />}
                   <span
                     className={`truncate ${
                       isRunning
@@ -792,6 +832,7 @@ export const ActivityBatchView = memo(function ActivityBatchView({
               elapsedLabel={thinkingElapsed}
               isActiveThinking={isThinking}
               autoExpand={isActiveBatch}
+              showOrb={showOrb && isThinking && batch.tools.length === 0}
               parentClosing={showParentHeader && !showBody}
               onStreamProgress={onStreamProgress}
             />

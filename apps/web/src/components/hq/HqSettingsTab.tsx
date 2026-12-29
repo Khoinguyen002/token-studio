@@ -1,26 +1,21 @@
 import type {
   HqAgentProfile,
   HqApprovalPolicy,
+  HqModelOption,
   HqProjectLock,
+  HqProviderCatalog,
   HqTrustedAdapterId,
   ProjectRecord,
   ProjectRunbook,
+  RemoteNodeSummary,
 } from "@studio/protocol";
 import { Lock, RefreshCw, RotateCcw, Save, ShieldCheck, Unlock } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../../lib/api";
-import type { ProviderModelsCatalog, UnifiedModelOption } from "../../lib/defaultModel";
 import type { NotifyFn } from "../ToastViewport";
 import { Button } from "../ui/Button";
 
 type TrustedAdapterId = Exclude<HqTrustedAdapterId, "muse">;
-
-const TRUSTED_ADAPTER_OPTIONS: Array<{ id: TrustedAdapterId; label: string }> = [
-  { id: "codex-openai", label: "Codex Official (ChatGPT)" },
-  { id: "agy-acp", label: "Antigravity ACP" },
-  { id: "claude-code", label: "Anthropic Compat" },
-  { id: "codex", label: "OpenAI Compat / Token Plan" },
-];
 
 const APPROVAL_POLICY_OPTIONS: Array<{ value: HqApprovalPolicy; label: string; hint: string }> = [
   {
@@ -40,23 +35,22 @@ const APPROVAL_POLICY_OPTIONS: Array<{ value: HqApprovalPolicy; label: string; h
   },
 ];
 
-function getModelsForAdapter(
-  catalog: ProviderModelsCatalog,
-  adapterId: TrustedAdapterId,
-): UnifiedModelOption[] {
-  if (adapterId === "codex-openai") return catalog.codexOpenAi;
-  if (adapterId === "agy-acp") return catalog.agy;
-  if (adapterId === "claude-code") return catalog.claudeCode;
-  return catalog.tokenPlan;
-}
+const DEFAULT_ADAPTER_OPTIONS: Array<{ id: TrustedAdapterId; label: string }> = [
+  { id: "codex-openai", label: "Codex (ChatGPT / OpenAI)" },
+  { id: "agy-acp", label: "Antigravity ACP" },
+  { id: "claude-code", label: "Anthropic Compat" },
+  { id: "codex", label: "OpenAI Compat" },
+];
 
 export function HqSettingsTab({
   projects,
-  providerModelsCatalog,
+  nodes = [],
+  activeNodeId = null,
   onToast,
 }: {
   projects: ProjectRecord[];
-  providerModelsCatalog: ProviderModelsCatalog;
+  nodes?: RemoteNodeSummary[];
+  activeNodeId?: string | null;
   onToast: NotifyFn;
 }) {
   const [loading, setLoading] = useState(true);
@@ -64,19 +58,25 @@ export function HqSettingsTab({
   const [savingRunbook, setSavingRunbook] = useState(false);
   const [unlockingId, setUnlockingId] = useState<string | null>(null);
 
-  const [activeRole, setActiveRole] = useState<"chief" | "lead" | "devops">("devops");
+  const [providers, setProviders] = useState<HqProviderCatalog[]>([]);
+  const [activeRole, setActiveRole] = useState<"chief" | "lead" | "devops">("chief");
+  const [chiefScopeNodeId, setChiefScopeNodeId] = useState<string>(
+    activeNodeId ?? nodes[0]?.id ?? "",
+  );
   const [leadScopeProjectId, setLeadScopeProjectId] = useState<string>("");
   const [allProfiles, setAllProfiles] = useState<HqAgentProfile[]>([]);
+  const profilesSeqRef = useRef(0);
+  const [effectiveChiefByScope, setEffectiveChiefByScope] = useState<Record<string, HqAgentProfile | null>>({});
   const [effectiveProfiles, setEffectiveProfiles] = useState<{
-    chief: HqAgentProfile | null;
     leadDefault: HqAgentProfile | null;
     devops: HqAgentProfile | null;
-  }>({ chief: null, leadDefault: null, devops: null });
+  }>({ leadDefault: null, devops: null });
+
   const [adapterId, setAdapterId] = useState<TrustedAdapterId>("codex-openai");
-  const [model, setModel] = useState("");
-  const [thinkingLevel, setThinkingLevel] = useState("");
+  const [accountId, setAccountId] = useState<string>("");
+  const [model, setModel] = useState<string>("");
+  const [thinkingLevel, setThinkingLevel] = useState<string>("");
   const [approvalPolicy, setApprovalPolicy] = useState<HqApprovalPolicy>("always_ask");
-  const [compactThreshold, setCompactThreshold] = useState(80_000);
 
   const [runbooksByProject, setRunbooksByProject] = useState<Record<string, ProjectRunbook>>({});
   const [selectedProjectId, setSelectedProjectId] = useState<string>(projects[0]?.id ?? "");
@@ -85,9 +85,23 @@ export function HqSettingsTab({
 
   const [locks, setLocks] = useState<HqProjectLock[]>([]);
 
+  const nodeNameById = useMemo(() => {
+    const m = new Map<string, string>();
+    for (const n of nodes) m.set(n.id, n.name);
+    return m;
+  }, [nodes]);
+
+  const projectNameById = useMemo(() => {
+    const m = new Map<string, string>();
+    for (const p of projects) m.set(p.id, p.name);
+    return m;
+  }, [projects]);
+
   const activeProfileId =
     activeRole === "chief"
-      ? "chief"
+      ? chiefScopeNodeId
+        ? `chief:${chiefScopeNodeId}`
+        : "chief"
       : activeRole === "devops"
         ? "devops"
         : leadScopeProjectId
@@ -101,77 +115,166 @@ export function HqSettingsTab({
 
   const effectiveActiveProfile = useMemo(() => {
     if (savedActiveProfile) return savedActiveProfile;
-    if (activeRole === "chief") return effectiveProfiles.chief;
+    if (activeRole === "chief") {
+      if (chiefScopeNodeId) {
+        const globalChief = allProfiles.find((p) => p.id === "chief");
+        if (globalChief) return globalChief;
+      }
+      return effectiveChiefByScope[chiefScopeNodeId] ?? null;
+    }
     if (activeRole === "devops") return effectiveProfiles.devops;
     if (leadScopeProjectId) {
       return allProfiles.find((p) => p.id === "lead:default") ?? effectiveProfiles.leadDefault;
     }
     return effectiveProfiles.leadDefault;
-  }, [activeRole, allProfiles, effectiveProfiles, leadScopeProjectId, savedActiveProfile]);
+  }, [activeRole, allProfiles, chiefScopeNodeId, effectiveChiefByScope, effectiveProfiles, leadScopeProjectId, savedActiveProfile]);
+
+  const sortedProviders = useMemo(() => {
+    if (providers.length === 0) return [];
+    return [...providers].sort((a, b) => Number(b.available) - Number(a.available));
+  }, [providers]);
+
+  const activeProvider = useMemo(
+    () => sortedProviders.find((p) => p.adapterId === adapterId) ?? null,
+    [adapterId, sortedProviders],
+  );
+
+  const activeAccounts = useMemo(() => activeProvider?.accounts ?? [], [activeProvider]);
+
+  const activeModelOptions = useMemo((): HqModelOption[] => {
+    if (!activeProvider) return [];
+    if (activeAccounts.length > 0 && accountId) {
+      const acc = activeAccounts.find((a) => a.id === accountId);
+      if (acc && acc.models.length > 0) return acc.models;
+    }
+    return activeProvider.models;
+  }, [accountId, activeAccounts, activeProvider]);
+
+  const activeModelMeta = useMemo(
+    () => activeModelOptions.find((m) => m.id === model) ?? null,
+    [activeModelOptions, model],
+  );
 
   const applyProfileToForm = useCallback((profile: HqAgentProfile | null) => {
-    if (!profile) return;
-    const nextAdapter: TrustedAdapterId =
-      profile.adapterId === "codex-openai" ||
-      profile.adapterId === "agy-acp" ||
-      profile.adapterId === "claude-code" ||
-      profile.adapterId === "codex"
-        ? profile.adapterId
-        : "codex-openai";
+    if (!profile) {
+      setAccountId("");
+      setModel("");
+      setThinkingLevel("");
+      setApprovalPolicy("always_ask");
+      return;
+    }
+    const nextAdapter = profile.adapterId as TrustedAdapterId;
     setAdapterId(nextAdapter);
+    setAccountId(profile.accountId ?? "");
     setModel(profile.model);
     setThinkingLevel(profile.thinkingLevel ?? "");
     setApprovalPolicy(profile.approvalPolicy);
-    setCompactThreshold(profile.compactTokenThreshold);
   }, []);
 
-  const loadAll = useCallback(async () => {
-    setLoading(true);
+  const loadProfilesForScope = useCallback(async (scopeNodeId: string) => {
+    const seq = ++profilesSeqRef.current;
     try {
-      const [profilesRes, runbooksRes, locksRes] = await Promise.all([
-        api.hqProfiles(),
-        api.hqRunbooks(),
-        api.hqLocks(),
-      ]);
+      const profilesRes = await api.hqProfiles(scopeNodeId || null);
+      if (seq !== profilesSeqRef.current) return;
       setAllProfiles(profilesRes.profiles);
+      setEffectiveChiefByScope((prev) => ({
+        ...prev,
+        [scopeNodeId]: profilesRes.effectiveChief,
+      }));
       setEffectiveProfiles({
-        chief: profilesRes.effectiveChief,
         leadDefault: profilesRes.effectiveLeadDefault,
         devops: profilesRes.effectiveDevops,
       });
-
-      const rbMap: Record<string, ProjectRunbook> = {};
-      for (const item of runbooksRes.runbooks) {
-        rbMap[item.projectId] = item.runbook;
-      }
-      setRunbooksByProject(rbMap);
-      setLocks(locksRes.locks);
-
-      const targetProjId =
-        selectedProjectId && runbooksRes.runbooks.some((r) => r.projectId === selectedProjectId)
-          ? selectedProjectId
-          : runbooksRes.runbooks[0]?.projectId ?? projects[0]?.id ?? "";
-      setSelectedProjectId(targetProjId);
-      if (targetProjId && rbMap[targetProjId]) {
-        setDeployScript(rbMap[targetProjId]!.deployScript ?? "");
-        setRunbookMarkdown(rbMap[targetProjId]!.runbookMarkdown ?? "");
-      }
     } catch (err) {
-      onToast(err instanceof Error ? err.message : "Không tải được cấu hình HQ", "error");
-    } finally {
-      setLoading(false);
+      if (seq !== profilesSeqRef.current) return;
+      onToast(err instanceof Error ? err.message : "Không tải được profile HQ", "error");
     }
-  }, [onToast, projects, selectedProjectId]);
+  }, [onToast]);
+
+  const loadAll = useCallback(
+    async (refreshModels = false) => {
+      setLoading(true);
+      const scopeKey = chiefScopeNodeId;
+      const seq = ++profilesSeqRef.current;
+      try {
+        const [modelsRes, profilesRes, runbooksRes, locksRes] = await Promise.all([
+          api.hqModels(refreshModels),
+          api.hqProfiles(scopeKey || null),
+          api.hqRunbooks(),
+          api.hqLocks(activeNodeId),
+        ]);
+        const nonMuseProviders = (modelsRes.providers ?? []).filter(
+          (p) => (p.adapterId as string) !== "muse",
+        );
+        setProviders(nonMuseProviders);
+        if (seq === profilesSeqRef.current) {
+          setAllProfiles(profilesRes.profiles);
+          setEffectiveChiefByScope((prev) => ({
+            ...prev,
+            [scopeKey]: profilesRes.effectiveChief,
+          }));
+          setEffectiveProfiles({
+            leadDefault: profilesRes.effectiveLeadDefault,
+            devops: profilesRes.effectiveDevops,
+          });
+        }
+
+        const rbMap: Record<string, ProjectRunbook> = {};
+        for (const item of runbooksRes.runbooks) {
+          rbMap[item.projectId] = item.runbook;
+        }
+        setRunbooksByProject(rbMap);
+        setLocks(locksRes.locks);
+
+        const targetProjId =
+          selectedProjectId && runbooksRes.runbooks.some((r) => r.projectId === selectedProjectId)
+            ? selectedProjectId
+            : (runbooksRes.runbooks[0]?.projectId ?? projects[0]?.id ?? "");
+        setSelectedProjectId(targetProjId);
+        if (targetProjId && rbMap[targetProjId]) {
+          setDeployScript(rbMap[targetProjId]!.deployScript ?? "");
+          setRunbookMarkdown(rbMap[targetProjId]!.runbookMarkdown ?? "");
+        }
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : "Không tải được cấu hình HQ", "error");
+      } finally {
+        setLoading(false);
+      }
+    },
+    [activeNodeId, chiefScopeNodeId, onToast, projects, selectedProjectId],
+  );
 
   useEffect(() => {
-    void loadAll();
-    // Load once on mount; manual refresh button updates live state.
+    void loadAll(false);
+    // Initial fetch on mount; user can click Làm mới to force refresh live models.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
+    if (activeRole !== "chief") return;
+    if (Object.prototype.hasOwnProperty.call(effectiveChiefByScope, chiefScopeNodeId)) return;
+    void loadProfilesForScope(chiefScopeNodeId);
+  }, [activeRole, chiefScopeNodeId, effectiveChiefByScope, loadProfilesForScope]);
+
+  useEffect(() => {
     applyProfileToForm(effectiveActiveProfile);
   }, [activeProfileId, applyProfileToForm, effectiveActiveProfile]);
+
+  useEffect(() => {
+    if (!activeProvider) return;
+    if (accountId && activeAccounts.length > 0 && !activeAccounts.some((a) => a.id === accountId)) {
+      setAccountId("");
+      return;
+    }
+    if (activeModelMeta) {
+      const levels = activeModelMeta.thinkingLevels ?? [];
+      if (levels.length === 0 && thinkingLevel) {
+        setThinkingLevel("");
+      } else if (levels.length > 0 && thinkingLevel && !levels.includes(thinkingLevel)) {
+        setThinkingLevel(activeModelMeta.defaultThinkingLevel ?? "");
+      }
+    }
+  }, [accountId, activeAccounts, activeModelMeta, activeProvider, thinkingLevel]);
 
   useEffect(() => {
     if (!selectedProjectId) return;
@@ -180,37 +283,67 @@ export function HqSettingsTab({
     setRunbookMarkdown(rb?.runbookMarkdown ?? "");
   }, [runbooksByProject, selectedProjectId]);
 
-  const modelOptions = useMemo(
-    () => getModelsForAdapter(providerModelsCatalog, adapterId),
-    [adapterId, providerModelsCatalog],
-  );
+  const handleAdapterChange = (nextAdapter: TrustedAdapterId) => {
+    setAdapterId(nextAdapter);
+    const prov = sortedProviders.find((p) => p.adapterId === nextAdapter);
+    const defAcc =
+      prov?.accounts?.find((a) => a.isDefault && a.authenticated) ??
+      prov?.accounts?.find((a) => a.authenticated) ??
+      prov?.accounts?.[0];
+    setAccountId(defAcc?.id ?? "");
+    const nextModels = defAcc?.models?.length ? defAcc.models : (prov?.models ?? []);
+    const chosen =
+      nextModels.find((m) => m.id === (defAcc?.defaultModel ?? prov?.defaultModel)) ??
+      nextModels[0];
+    setModel(chosen?.id ?? "");
+    setThinkingLevel(chosen?.defaultThinkingLevel ?? "");
+  };
 
-  const activeModelMeta = useMemo(
-    () => modelOptions.find((m) => m.id === model) ?? null,
-    [model, modelOptions],
-  );
-
-  const projectNameById = useMemo(() => {
-    const m = new Map<string, string>();
-    for (const p of projects) m.set(p.id, p.name);
-    return m;
-  }, [projects]);
+  const handleAccountChange = (nextAccountId: string) => {
+    setAccountId(nextAccountId);
+    const acc = activeAccounts.find((a) => a.id === nextAccountId);
+    const nextModels = acc?.models?.length ? acc.models : (activeProvider?.models ?? []);
+    if (nextModels.length > 0 && !nextModels.some((m) => m.id === model)) {
+      const chosen =
+        nextModels.find((m) => m.id === acc?.defaultModel) ?? nextModels[0]!;
+      setModel(chosen.id);
+      setThinkingLevel(chosen.defaultThinkingLevel ?? "");
+      return;
+    }
+    const matched = nextModels.find((m) => m.id === model);
+    if (matched) {
+      const levels = matched.thinkingLevels ?? [];
+      if (levels.length === 0) {
+        setThinkingLevel("");
+      } else if (thinkingLevel && !levels.includes(thinkingLevel)) {
+        setThinkingLevel(matched.defaultThinkingLevel ?? "");
+      }
+    }
+  };
 
   const handleSaveProfile = async () => {
     const trimmedModel = model.trim();
     const roleLabel =
       activeRole === "chief"
-        ? "Chief (L1)"
+        ? chiefScopeNodeId
+          ? `Chief · ${nodeNameById.get(chiefScopeNodeId) ?? chiefScopeNodeId}`
+          : "Chief (mặc định toàn Hub)"
         : activeRole === "devops"
           ? "@devops (L2-Ops)"
           : leadScopeProjectId
             ? `Lead · ${projectNameById.get(leadScopeProjectId) ?? leadScopeProjectId}`
             : "Project Lead (mặc định)";
     if (!trimmedModel) {
-      onToast(`Vui lòng chọn hoặc nhập model cho ${roleLabel}.`, "error");
+      onToast(`Vui lòng chọn model khả dụng cho ${roleLabel}.`, "error");
       return;
     }
-    const clampedThreshold = Math.min(200_000, Math.max(20_000, Math.round(compactThreshold || 80_000)));
+    const supportedThinking = activeModelMeta?.thinkingLevels ?? [];
+    const safeThinking =
+      activeModelMeta
+        ? supportedThinking.length > 0 && supportedThinking.includes(thinkingLevel)
+          ? thinkingLevel
+          : null
+        : thinkingLevel.trim() || null;
     setSavingProfile(true);
     try {
       const res = await api.hqUpsertProfile(activeProfileId, {
@@ -218,21 +351,26 @@ export function HqSettingsTab({
         role: activeRole,
         projectId: activeRole === "lead" ? (leadScopeProjectId || null) : null,
         adapterId,
+        accountId: accountId.trim() || null,
         model: trimmedModel,
-        thinkingLevel: thinkingLevel.trim() || null,
+        thinkingLevel: safeThinking,
         approvalPolicy,
-        compactTokenThreshold: clampedThreshold,
+        compactTokenThreshold: 80_000,
       });
       setAllProfiles((prev) => {
         const rest = prev.filter((p) => p.id !== res.profile.id);
         return [...rest, res.profile];
       });
+      if (activeRole === "chief") {
+        setEffectiveChiefByScope((prev) => ({
+          ...prev,
+          [chiefScopeNodeId]: res.profile,
+        }));
+      }
       setEffectiveProfiles((prev) => ({
-        chief: activeProfileId === "chief" ? res.profile : prev.chief,
         leadDefault: activeProfileId === "lead:default" ? res.profile : prev.leadDefault,
         devops: activeProfileId === "devops" ? res.profile : prev.devops,
       }));
-      setCompactThreshold(clampedThreshold);
       onToast(`Đã lưu cấu hình ${roleLabel}.`, "success");
     } catch (err) {
       onToast(err instanceof Error ? err.message : `Lưu profile ${roleLabel} thất bại`, "error");
@@ -244,12 +382,18 @@ export function HqSettingsTab({
   const handleResetProfile = async () => {
     if (!savedActiveProfile) return;
     setSavingProfile(true);
+    const scopeKey = chiefScopeNodeId;
+    const seq = ++profilesSeqRef.current;
     try {
       await api.hqDeleteProfile(activeProfileId);
-      const refreshed = await api.hqProfiles();
+      const refreshed = await api.hqProfiles(scopeKey || null);
+      if (seq !== profilesSeqRef.current) return;
       setAllProfiles(refreshed.profiles);
+      setEffectiveChiefByScope((prev) => ({
+        ...prev,
+        [scopeKey]: refreshed.effectiveChief,
+      }));
       setEffectiveProfiles({
-        chief: refreshed.effectiveChief,
         leadDefault: refreshed.effectiveLeadDefault,
         devops: refreshed.effectiveDevops,
       });
@@ -285,7 +429,7 @@ export function HqSettingsTab({
   const handleUnlock = async (projectId: string) => {
     setUnlockingId(projectId);
     try {
-      await api.hqReleaseLock(projectId);
+      await api.hqReleaseLock(projectId, activeNodeId);
       setLocks((prev) => prev.filter((l) => l.projectId !== projectId));
       onToast("Đã gỡ khoá ghi cho project.", "success");
     } catch (err) {
@@ -295,13 +439,25 @@ export function HqSettingsTab({
     }
   };
 
+  const thinkingOptions = activeModelMeta?.thinkingLevels ?? [];
+  const hasSavedModelOutsideLiveList = Boolean(
+    model && !activeModelOptions.some((m) => m.id === model),
+  );
+
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between gap-2">
         <p className="text-xs text-zinc-400">
-          Cấu hình nhân sự HQ đáng tin (không cho phép dùng <code className="agy-code-chip px-1 rounded">muse</code>) và runbook deploy riêng từng project.
+          Provider &amp; model được load động từ server (loại trừ{" "}
+          <code className="agy-code-chip px-1 rounded">muse</code>). Chief (L1) cấu hình riêng theo từng node.
         </p>
-        <Button size="sm" variant="secondary" disabled={loading} onClick={() => void loadAll()} className="gap-1.5 shrink-0">
+        <Button
+          size="sm"
+          variant="secondary"
+          disabled={loading}
+          onClick={() => void loadAll(true)}
+          className="gap-1.5 shrink-0"
+        >
           <RefreshCw aria-hidden="true" className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
           <span>Làm mới</span>
         </Button>
@@ -343,7 +499,7 @@ export function HqSettingsTab({
               </span>
             )}
             {effectiveActiveProfile && (
-              <span className="text-[11px] font-mono text-zinc-400 truncate max-w-[200px]">
+              <span className="text-[11px] font-mono text-zinc-400 truncate max-w-[210px]">
                 {effectiveActiveProfile.adapterId} / {effectiveActiveProfile.model}
               </span>
             )}
@@ -364,6 +520,22 @@ export function HqSettingsTab({
               {activeRole === "chief" ? "L1" : activeRole === "devops" ? "L2-Ops" : "L2"}
             </span>
           </div>
+
+          {activeRole === "chief" && (
+            <select
+              value={chiefScopeNodeId}
+              onChange={(e) => setChiefScopeNodeId(e.target.value)}
+              className="rounded-xl border border-white/[0.1] bg-agy-canvas px-2.5 py-1.5 text-xs text-zinc-100 focus:outline-none focus:ring-1 focus:ring-agy-accent/40"
+            >
+              <option value="">Mặc định toàn Hub (chief)</option>
+              {nodes.map((n) => (
+                <option key={n.id} value={n.id}>
+                  Node: {n.name}
+                </option>
+              ))}
+            </select>
+          )}
+
           {activeRole === "lead" && (
             <select
               value={leadScopeProjectId}
@@ -371,34 +543,57 @@ export function HqSettingsTab({
               className="rounded-xl border border-white/[0.1] bg-agy-canvas px-2.5 py-1.5 text-xs text-zinc-100 focus:outline-none focus:ring-1 focus:ring-agy-accent/40"
             >
               <option value="">Mặc định (mọi project)</option>
-              {projects.map((p) => (
-                <option key={p.id} value={p.id}>
-                  Riêng: {p.name}
-                </option>
-              ))}
+              {projects.map((p) => {
+                const nodeLabel = p.nodeId ? nodeNameById.get(p.nodeId) : undefined;
+                return (
+                  <option key={p.id} value={p.id}>
+                    Riêng: {p.name}
+                    {nodeLabel ? ` (${nodeLabel})` : ""}
+                  </option>
+                );
+              })}
             </select>
           )}
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <label className="space-y-1 text-xs text-zinc-400">
-            <span>Adapter đáng tin (loại trừ Muse)</span>
+            <span>Provider (loại trừ Muse)</span>
             <select
               value={adapterId}
-              onChange={(e) => {
-                const next = e.target.value as TrustedAdapterId;
-                setAdapterId(next);
-                const opts = getModelsForAdapter(providerModelsCatalog, next);
-                if (opts.length > 0 && !opts.some((m) => m.id === model)) {
-                  setModel(opts[0]!.id);
-                  setThinkingLevel(opts[0]!.defaultThinkingLevel ?? "");
-                }
-              }}
+              onChange={(e) => handleAdapterChange(e.target.value as TrustedAdapterId)}
               className="w-full rounded-xl border border-white/[0.1] bg-agy-canvas px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:ring-1 focus:ring-agy-accent/40"
             >
-              {TRUSTED_ADAPTER_OPTIONS.map((opt) => (
-                <option key={opt.id} value={opt.id}>
-                  {opt.label}
+              {sortedProviders.length > 0
+                ? sortedProviders.map((prov) => (
+                    <option key={prov.adapterId} value={prov.adapterId}>
+                      {prov.label}
+                      {prov.available ? "" : " (Chưa cấu hình)"}
+                    </option>
+                  ))
+                : DEFAULT_ADAPTER_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+            </select>
+          </label>
+
+          <label className="space-y-1 text-xs text-zinc-400">
+            <span>Tài khoản / Profile</span>
+            <select
+              value={accountId}
+              disabled={activeAccounts.length === 0}
+              onChange={(e) => handleAccountChange(e.target.value)}
+              className="w-full rounded-xl border border-white/[0.1] bg-agy-canvas px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:ring-1 focus:ring-agy-accent/40 disabled:opacity-50"
+            >
+              <option value="">
+                {activeAccounts.length === 0 ? "Mặc định của provider" : "Mặc định (tự động)"}
+              </option>
+              {activeAccounts.map((acc) => (
+                <option key={acc.id} value={acc.id}>
+                  {acc.label || acc.email || acc.id}
+                  {acc.authenticated ? "" : " (Chưa đăng nhập)"}
                 </option>
               ))}
             </select>
@@ -406,64 +601,50 @@ export function HqSettingsTab({
 
           <label className="space-y-1 text-xs text-zinc-400">
             <span>Model</span>
-            {modelOptions.length > 0 ? (
-              <select
-                value={modelOptions.some((m) => m.id === model) ? model : ""}
-                onChange={(e) => {
-                  const nextId = e.target.value;
-                  setModel(nextId);
-                  const found = modelOptions.find((m) => m.id === nextId);
-                  setThinkingLevel(found?.defaultThinkingLevel ?? "");
-                }}
-                className="w-full rounded-xl border border-white/[0.1] bg-agy-canvas px-3 py-2 text-xs text-zinc-100 font-mono focus:outline-none focus:ring-1 focus:ring-agy-accent/40"
-              >
-                {!modelOptions.some((m) => m.id === model) && (
-                  <option value="">{model || "-- Chọn model --"}</option>
-                )}
-                {modelOptions.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.label} ({m.id})
-                  </option>
-                ))}
-              </select>
-            ) : (
-              <input
-                type="text"
-                value={model}
-                onChange={(e) => setModel(e.target.value)}
-                placeholder="Nhập model ID..."
-                className="w-full rounded-xl border border-white/[0.1] bg-agy-canvas px-3 py-2 text-xs font-mono text-zinc-100 focus:outline-none focus:ring-1 focus:ring-agy-accent/40"
-              />
-            )}
-          </label>
-
-          <label className="space-y-1 text-xs text-zinc-400">
-            <span>Thinking level</span>
             <select
-              value={thinkingLevel}
-              onChange={(e) => setThinkingLevel(e.target.value)}
-              className="w-full rounded-xl border border-white/[0.1] bg-agy-canvas px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:ring-1 focus:ring-agy-accent/40"
+              value={model}
+              disabled={activeModelOptions.length === 0 && !hasSavedModelOutsideLiveList}
+              onChange={(e) => {
+                const nextId = e.target.value;
+                setModel(nextId);
+                const found = activeModelOptions.find((m) => m.id === nextId);
+                setThinkingLevel(found?.defaultThinkingLevel ?? "");
+              }}
+              className="w-full rounded-xl border border-white/[0.1] bg-agy-canvas px-3 py-2 text-xs text-zinc-100 font-mono focus:outline-none focus:ring-1 focus:ring-agy-accent/40 disabled:opacity-50"
             >
-              <option value="">Mặc định của model</option>
-              {(activeModelMeta?.thinkingLevels ?? [{ value: "low", name: "Low" }, { value: "medium", name: "Medium" }, { value: "high", name: "High" }]).map((lvl) => (
-                <option key={lvl.value} value={lvl.value}>
-                  {lvl.name ?? lvl.value}
+              {activeModelOptions.length === 0 && !hasSavedModelOutsideLiveList && (
+                <option value="">Chưa có model khả dụng — bấm Làm mới</option>
+              )}
+              {hasSavedModelOutsideLiveList && (
+                <option value={model}>{model} (Đã lưu)</option>
+              )}
+              {activeModelOptions.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.label} ({m.id})
                 </option>
               ))}
             </select>
           </label>
 
           <label className="space-y-1 text-xs text-zinc-400">
-            <span>Ngưỡng auto-compact (tokens)</span>
-            <input
-              type="number"
-              min={20000}
-              max={200000}
-              step={5000}
-              value={compactThreshold}
-              onChange={(e) => setCompactThreshold(Number(e.target.value))}
-              className="w-full rounded-xl border border-white/[0.1] bg-agy-canvas px-3 py-2 text-xs font-mono text-zinc-100 focus:outline-none focus:ring-1 focus:ring-agy-accent/40"
-            />
+            <span>Thinking level</span>
+            <select
+              value={thinkingLevel}
+              disabled={thinkingOptions.length === 0}
+              onChange={(e) => setThinkingLevel(e.target.value)}
+              className="w-full rounded-xl border border-white/[0.1] bg-agy-canvas px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:ring-1 focus:ring-agy-accent/40 disabled:opacity-50"
+            >
+              <option value="">
+                {thinkingOptions.length === 0
+                  ? "Model này không hỗ trợ thinking level"
+                  : "Mặc định của model"}
+              </option>
+              {thinkingOptions.map((lvl) => (
+                <option key={lvl} value={lvl}>
+                  {lvl}
+                </option>
+              ))}
+            </select>
           </label>
         </div>
 
@@ -484,12 +665,24 @@ export function HqSettingsTab({
 
         <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
           {savedActiveProfile && (
-            <Button size="sm" variant="secondary" disabled={savingProfile} onClick={() => void handleResetProfile()} className="gap-1.5">
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={savingProfile}
+              onClick={() => void handleResetProfile()}
+              className="gap-1.5"
+            >
               <RotateCcw aria-hidden="true" className="w-3.5 h-3.5" />
               <span>Reset mặc định</span>
             </Button>
           )}
-          <Button size="sm" variant="primary" disabled={savingProfile} onClick={() => void handleSaveProfile()} className="gap-1.5 font-semibold">
+          <Button
+            size="sm"
+            variant="primary"
+            disabled={savingProfile || !model.trim()}
+            onClick={() => void handleSaveProfile()}
+            className="gap-1.5 font-semibold"
+          >
             <Save aria-hidden="true" className="w-3.5 h-3.5" />
             <span>
               {savingProfile
@@ -517,45 +710,53 @@ export function HqSettingsTab({
           <p className="text-xs text-zinc-500">Chưa có project nào được đăng ký.</p>
         ) : (
           <>
-            <label className="block space-y-1 text-xs text-zinc-400">
-              <span>Chọn project</span>
-              <select
-                value={selectedProjectId}
-                onChange={(e) => setSelectedProjectId(e.target.value)}
-                className="w-full rounded-xl border border-white/[0.1] bg-agy-canvas px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:ring-1 focus:ring-agy-accent/40"
-              >
-                {projects.map((proj) => (
-                  <option key={proj.id} value={proj.id}>
-                    {proj.name} ({proj.path || "/"})
-                  </option>
-                ))}
-              </select>
-            </label>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <label className="space-y-1 text-xs text-zinc-400">
+                <span>Project</span>
+                <select
+                  value={selectedProjectId}
+                  onChange={(e) => setSelectedProjectId(e.target.value)}
+                  className="w-full rounded-xl border border-white/[0.1] bg-agy-canvas px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:ring-1 focus:ring-agy-accent/40"
+                >
+                  {projects.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="space-y-1 text-xs text-zinc-400">
+                <span>Deploy script</span>
+                <input
+                  type="text"
+                  value={deployScript}
+                  onChange={(e) => setDeployScript(e.target.value)}
+                  placeholder="vd: node scripts/deploy.mjs"
+                  className="w-full rounded-xl border border-white/[0.1] bg-agy-canvas px-3 py-2 text-xs font-mono text-zinc-100 focus:outline-none focus:ring-1 focus:ring-agy-accent/40"
+                />
+              </label>
+            </div>
 
             <label className="block space-y-1 text-xs text-zinc-400">
-              <span>Deploy script (tuỳ chọn — @devops chạy thẳng 1 lệnh)</span>
-              <input
-                type="text"
-                value={deployScript}
-                onChange={(e) => setDeployScript(e.target.value)}
-                placeholder="node scripts/deploy.mjs"
-                className="w-full rounded-xl border border-white/[0.1] bg-agy-code px-3 py-2 text-xs font-mono text-zinc-100 focus:outline-none focus:ring-1 focus:ring-agy-accent/40"
-              />
-            </label>
-
-            <label className="block space-y-1 text-xs text-zinc-400">
-              <span>Runbook ngắn gọn (10–25 dòng, @devops đọc thay cho cả AGENTS.md)</span>
+              <span>Runbook Markdown (nguồn sự thật duy nhất cho @devops)</span>
               <textarea
                 rows={7}
                 value={runbookMarkdown}
                 onChange={(e) => setRunbookMarkdown(e.target.value)}
-                placeholder="- Build / restart / verify steps..."
-                className="w-full rounded-xl border border-white/[0.1] bg-agy-code px-3 py-2 text-xs font-mono text-zinc-100 leading-relaxed focus:outline-none focus:ring-1 focus:ring-agy-accent/40"
+                placeholder="Ghi ngắn gọn lệnh build, scope restart và checklist verify…"
+                className="w-full rounded-xl border border-white/[0.1] bg-agy-canvas px-3 py-2 text-xs font-mono text-zinc-100 leading-relaxed focus:outline-none focus:ring-1 focus:ring-agy-accent/40"
               />
             </label>
 
             <div className="flex justify-end">
-              <Button size="sm" variant="primary" disabled={savingRunbook || !selectedProjectId} onClick={() => void handleSaveRunbook()} className="gap-1.5 font-semibold">
+              <Button
+                size="sm"
+                variant="primary"
+                disabled={savingRunbook || !selectedProjectId}
+                onClick={() => void handleSaveRunbook()}
+                className="gap-1.5 font-semibold"
+              >
                 <Save aria-hidden="true" className="w-3.5 h-3.5" />
                 <span>{savingRunbook ? "Đang lưu…" : "Lưu Runbook"}</span>
               </Button>
@@ -566,17 +767,17 @@ export function HqSettingsTab({
 
       {/* Section 3: Active Project Write Locks */}
       <section className="rounded-2xl border border-white/[0.08] bg-agy-surface p-4 space-y-3">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <Lock aria-hidden="true" className="w-4 h-4 text-agy-secondary shrink-0" />
-            <h3 className="text-sm font-semibold text-zinc-100">Project Write Locks đang giữ</h3>
+            <Lock aria-hidden="true" className="w-4 h-4 text-agy-accent" />
+            <h3 className="text-sm font-semibold text-zinc-100">Project Write Locks</h3>
           </div>
           <span
             className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
               locks.length > 0 ? "bg-amber-400 text-zinc-950" : "bg-zinc-700 text-zinc-100"
             }`}
           >
-            {locks.length}
+            {locks.length} đang khoá
           </span>
         </div>
 
@@ -587,35 +788,28 @@ export function HqSettingsTab({
             {locks.map((lock) => (
               <div
                 key={lock.projectId}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.06] bg-agy-canvas px-3 py-2.5"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-agy-canvas px-3 py-2.5"
               >
-                <div className="min-w-0 flex-1 space-y-0.5">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="text-xs font-medium text-zinc-100">
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-semibold text-zinc-100 truncate">
                       {projectNameById.get(lock.projectId) ?? lock.projectId}
                     </span>
-                    <span
-                      className={`rounded-full px-1.5 py-px text-[10px] font-semibold ${
-                        lock.ownerRole === "devops"
-                          ? "bg-amber-400 text-zinc-950"
-                          : "bg-coastal-500 text-white"
-                      }`}
-                    >
+                    <span className="rounded-full bg-coastal-500 px-2 py-0.5 text-[10px] font-semibold text-white">
                       {lock.ownerRole}
                     </span>
-                    <span className="text-[10px] font-mono text-zinc-500">{lock.ownerTaskId}</span>
                   </div>
                   <p className="text-[11px] text-zinc-400 truncate">{lock.reason}</p>
                 </div>
                 <Button
                   size="sm"
-                  variant="danger"
+                  variant="secondary"
                   disabled={unlockingId === lock.projectId}
                   onClick={() => void handleUnlock(lock.projectId)}
-                  className="gap-1 shrink-0"
+                  className="gap-1.5 shrink-0"
                 >
-                  <Unlock aria-hidden="true" className="w-3 h-3" />
-                  <span>Gỡ khoá</span>
+                  <Unlock aria-hidden="true" className="w-3.5 h-3.5" />
+                  <span>{unlockingId === lock.projectId ? "Đang gỡ…" : "Force Unlock"}</span>
                 </Button>
               </div>
             ))}

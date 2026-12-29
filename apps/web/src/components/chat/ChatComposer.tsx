@@ -72,7 +72,8 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { BorderBeam } from "border-beam";
+import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { DRAFT_SESSION_ID, type PendingUploadFile } from "../../hooks/useStudioSessions";
 import {
   formatClaudeContextShort,
@@ -124,6 +125,7 @@ import {
 } from "../../lib/agy-orchestrator";
 import { isAndroidApp } from "../../lib/notifications";
 import { useAccountOrder } from "../../hooks/useAccountOrder";
+import { useDelayedFlag, usePrefersReducedMotion } from "../../hooks/useAmbientEffects";
 import { usePinnedModels } from "../../hooks/usePinnedModels";
 import { useProviderOrder } from "../../hooks/useProviderOrder";
 import { sortItemsByAccountOrder } from "../../lib/accountOrder";
@@ -230,6 +232,10 @@ export interface ChatComposerProps {
   onSlashPaletteOpen?: () => void;
   onPreviewImages: (images: PreviewImageItem[], index: number) => void;
   onNotify: NotifyFn;
+  excludeMuse?: boolean;
+  hidePermissionPicker?: boolean;
+  topSlot?: ReactNode;
+  placeholderOverride?: string;
 }
 
 function normalizeComposerAdapter(id: AdapterId): AdapterId {
@@ -531,6 +537,10 @@ export const ChatComposer = memo(function ChatComposer({
   onSlashPaletteOpen,
   onPreviewImages,
   onNotify,
+  excludeMuse = false,
+  hidePermissionPicker = false,
+  topSlot,
+  placeholderOverride,
 }: ChatComposerProps) {
   const [adapterId, setAdapterId] = useState<AdapterId>(
     normalizeComposerAdapter(session.adapterId),
@@ -548,6 +558,10 @@ export const ChatComposer = memo(function ChatComposer({
   const providerOrder = useProviderOrder();
   const { accountOrderByProvider } = useAccountOrder();
   const { pinnedModels } = usePinnedModels();
+  // Ambient halo only once a turn has run 3s+; pulse-outside (not the
+  // travelling beam) so composer dropdowns/popovers are never clipped.
+  const prefersReducedMotion = usePrefersReducedMotion();
+  const composerBeamActive = useDelayedFlag(isRunning, 3000) && !prefersReducedMotion;
 
   const [subagentTarget, setSubagentTarget] = useState<SubagentModelTarget | null>(null);
   const subagentReturnCaretRef = useRef<number | null>(null);
@@ -2726,6 +2740,12 @@ export const ChatComposer = memo(function ChatComposer({
         )}
 
         {/* AGY Studio Floating Composer — outer shell with project picker + inner composer card */}
+        <BorderBeam
+          size="pulse-outside"
+          colorVariant="ocean"
+          strength={0.55}
+          active={composerBeamActive}
+        >
         <div
           className={`p-0.5 sm:p-1 rounded-[20px] sm:rounded-[24px] border transition-[border-color,background-color,box-shadow] duration-150 ${
             dragActive
@@ -3172,6 +3192,7 @@ export const ChatComposer = memo(function ChatComposer({
             </div>
           )}
 
+          {topSlot}
           <SlashTokenInput
             ref={editorRef}
             comboboxId={slashListboxId}
@@ -3264,9 +3285,11 @@ export const ChatComposer = memo(function ChatComposer({
             placeholder={
               dragActive
                 ? "Thả tệp hoặc ảnh vào đây để đính kèm…"
-                : session.kind === "project"
-                  ? `Ask anything in ${session.projectName ?? "project"}…`
-                  : "Ask anything…"
+                : placeholderOverride
+                  ? placeholderOverride
+                  : session.kind === "project"
+                    ? `Ask anything in ${session.projectName ?? "project"}…`
+                    : "Ask anything…"
             }
             scrollClassName="max-h-[120px] md:max-h-[200px]"
             className="block w-full px-3 pt-3.5 pb-3 sm:px-4 sm:pt-3.5 sm:pb-1.5 text-[14px] md:text-[15px] leading-snug sm:leading-relaxed min-h-[34px] sm:min-h-[44px]"
@@ -3494,7 +3517,7 @@ export const ChatComposer = memo(function ChatComposer({
                             ["agy-acp", "Antigravity", antigravityLogo, ""],
                             ["claude-code", "Anthropic Compat", claudeLogo, ""],
                             ["codex", "OpenAI Compat", chatGptLogo, "text-emerald-300"],
-                            ...(!isSubagentPicker || Boolean(session.projectId)
+                            ...(!excludeMuse && (!isSubagentPicker || Boolean(session.projectId))
                               ? ([["muse", "Muse", museLogo, ""]] as const)
                               : []),
                           ] as ReadonlyArray<readonly [ProviderOrderId, string, string, string]>,
@@ -5872,7 +5895,7 @@ export const ChatComposer = memo(function ChatComposer({
               </div>
 
               {/* Custom Sandbox / Permission Mode Popover */}
-              {!isMuseSubagentSession && (
+              {!isMuseSubagentSession && !hidePermissionPicker && (
               <div ref={modeMenuRef} className="sm:relative shrink-0">
                 <Button
                   ref={modeTriggerRef}
@@ -5995,6 +6018,7 @@ export const ChatComposer = memo(function ChatComposer({
           </div>
         </div>
         </div>
+        </BorderBeam>
       </div>
     </div>
   );

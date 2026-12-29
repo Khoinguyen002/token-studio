@@ -1,6 +1,8 @@
 import type { HqReplyRef, TurnCardWidget } from "@studio/protocol";
+import { BorderBeam } from "border-beam";
 import { CornerUpLeft, ShieldAlert } from "lucide-react";
 import { useState } from "react";
+import { usePrefersReducedMotion } from "../../hooks/useAmbientEffects";
 import { Button } from "../ui/Button";
 
 function getBadgeClass(tone: TurnCardWidget["statusTone"]): string {
@@ -35,6 +37,7 @@ export function HqApprovalCard({
   onReplyCard?: (ref: HqReplyRef) => void;
 }) {
   const [busy, setBusy] = useState<"approve" | "reject" | null>(null);
+  const prefersReducedMotion = usePrefersReducedMotion();
   const isPending = widget.statusTone === "warning" && Boolean(widget.hqApprovalId);
   const meta = widget.deployMeta;
   const filesPreview = meta?.files ?? [];
@@ -50,6 +53,12 @@ export function HqApprovalCard({
   };
 
   return (
+    <BorderBeam
+      size="md"
+      colorVariant="sunset"
+      strength={0.65}
+      active={isPending && !prefersReducedMotion}
+    >
     <article className="rounded-2xl border border-amber-400/25 bg-agy-surface p-3.5 space-y-2.5 text-sm">
       <div className="flex items-center justify-between gap-2 min-w-0">
         <div className="flex items-center gap-2 min-w-0 flex-wrap">
@@ -146,5 +155,6 @@ export function HqApprovalCard({
         )}
       </div>
     </article>
+    </BorderBeam>
   );
 }

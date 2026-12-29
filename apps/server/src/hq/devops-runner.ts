@@ -183,8 +183,6 @@ export class DevOpsRunner {
     }
 
     try {
-      await this.registry.maybeAutoCompactSession(session.id, profile.compactTokenThreshold);
-
       const rawPrompt = buildDevOpsPrompt({ project, runbook, input });
       let effectivePrompt = rawPrompt;
       if (input.fromMuse && input.callerSessionId && input.callerTurnId) {
