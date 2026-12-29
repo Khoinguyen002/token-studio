@@ -26,11 +26,12 @@ import {
   type SubagentSummary,
   type TokenPlanModel,
 } from "@studio/protocol";
-import { Laptop, RefreshCw, Server } from "lucide-react";
+import { Laptop, Loader2, RefreshCw, Server } from "lucide-react";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Navigate, Route, Routes, useNavigate, useParams } from "react-router-dom";
 import type { DrawerTab } from "./components/AuxiliaryDrawer";
 import { ChatCanvas } from "./components/ChatCanvas";
+import { ModalShell } from "./components/ModalShell";
 import type { OpenFileOptions } from "./components/chat/formatters";
 import type { LogInspectorTarget } from "./components/LogInspectorModal";
 import { ResizeHandle } from "./components/ResizeHandle";
@@ -84,8 +85,9 @@ const LogInspectorModal = lazyWithRetry(() =>
 const NodesModal = lazyWithRetry(() =>
   import("./components/NodesModal").then((m) => ({ default: m.NodesModal })),
 );
+const loadSettingsModal = () => import("./components/SettingsModal");
 const SettingsModal = lazyWithRetry(() =>
-  import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal })),
+  loadSettingsModal().then((m) => ({ default: m.SettingsModal })),
 );
 const TasksDrawer = lazyWithRetry(() =>
   import("./components/TasksDrawer").then((m) => ({ default: m.TasksDrawer })),
@@ -704,6 +706,23 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
   const addProjectMounted = useOpenedOnce(addProjectOpen);
   const nodesMounted = useOpenedOnce(nodesOpen);
   const settingsMounted = useOpenedOnce(settingsOpen);
+  // SettingsModal is a ~350KB lazy chunk; without prefetch the first click
+  // sits on a null Suspense fallback until it downloads/parses. Warm it on
+  // idle so opening Settings is instant.
+  useEffect(() => {
+    let idleId: number | null = null;
+    const timer = window.setTimeout(() => {
+      if ("requestIdleCallback" in window) {
+        idleId = window.requestIdleCallback(() => void loadSettingsModal(), { timeout: 3000 });
+      } else {
+        void loadSettingsModal();
+      }
+    }, 1500);
+    return () => {
+      window.clearTimeout(timer);
+      if (idleId !== null && "cancelIdleCallback" in window) window.cancelIdleCallback(idleId);
+    };
+  }, []);
   const logsMounted = useOpenedOnce(logsOpen);
   const tasksMounted = useOpenedOnce(tasksOpen);
   const [logsTarget, setLogsTarget] = useState<LogInspectorTarget | null>(null);
@@ -2787,7 +2806,28 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
       )}
 
       {settingsMounted && (
-        <Suspense fallback={null}>
+        <Suspense
+          fallback={
+            <ModalShell
+              open={settingsOpen}
+              onClose={() => setSettingsOpen(false)}
+              ariaLabel="K Studio Settings"
+              mobileSize="full"
+              panelClassName="sm:max-w-4xl sm:h-[min(660px,86vh)] bg-agy-canvas border border-white/[0.09] shadow-[0_24px_64px_rgba(0,0,0,0.55)] flex flex-col overflow-hidden"
+            >
+              <div className="px-4 sm:px-5 pt-3.5 pb-3 border-b border-white/[0.06] flex items-center gap-2 text-sm font-semibold text-zinc-100">
+                <Loader2 aria-hidden="true" className="w-4 h-4 animate-spin text-amber-400" />
+                <span>Settings</span>
+              </div>
+              <div aria-hidden="true" className="flex-1 p-4 sm:p-5 space-y-3">
+                <div className="h-9 rounded-full bg-white/[0.04] animate-pulse" />
+                <div className="h-4 w-1/3 rounded bg-white/[0.04] animate-pulse" />
+                <div className="h-24 rounded-xl bg-white/[0.03] animate-pulse" />
+                <div className="h-24 rounded-xl bg-white/[0.03] animate-pulse" />
+              </div>
+            </ModalShell>
+          }
+        >
           <SettingsModal
             open={settingsOpen}
             initialTab={settingsInitialTab}
