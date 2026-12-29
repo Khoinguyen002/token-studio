@@ -713,9 +713,9 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
     let idleId: number | null = null;
     const timer = window.setTimeout(() => {
       if ("requestIdleCallback" in window) {
-        idleId = window.requestIdleCallback(() => void loadSettingsModal(), { timeout: 3000 });
+        idleId = window.requestIdleCallback(() => void loadSettingsModal().catch(() => {}), { timeout: 3000 });
       } else {
-        void loadSettingsModal();
+        void loadSettingsModal().catch(() => {});
       }
     }, 1500);
     return () => {
