@@ -71,6 +71,8 @@ import {
   X,
 } from "lucide-react";
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -133,6 +135,9 @@ import {
   syncDetachedDistanceOnResize,
 } from "./chat/chat-scroll";
 import { TurnItem } from "./chat/TurnItem";
+
+// Shader backdrop only for the empty state; keep it out of the main bundle.
+const NewConvBackdrop = lazy(() => import("./chat/NewConvBackdrop"));
 import { TurnNavDots } from "./chat/TurnNavDots";
 import { resolveLiveEnterTurnIds, type TurnEnterTrackerState } from "./chat/turn-enter";
 import { ModalShell } from "./ModalShell";
@@ -2679,6 +2684,11 @@ export function ChatCanvas({
 
       {/* Turns Stream */}
       <div className="relative flex-1 min-h-0 flex flex-col">
+        {!showChatSkeleton && !loading && session.turns.length === 0 && (
+          <Suspense fallback={null}>
+            <NewConvBackdrop />
+          </Suspense>
+        )}
         {!showChatSkeleton && !loading && session.turns.length >= 2 && (
           <TurnNavDots
             turns={session.turns}
