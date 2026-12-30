@@ -11797,4 +11797,500 @@ test("H4 + C3 pre-turn reconcile via loadPersistedAnchor, museTurnId partitionin
   }
 });
 
+test("hasBrowserBanner ignores empty wrapper shell and exiting motion banners while holding real active banners", async () => {
+  // Capture real bridge script emitted by ChromeCdpMuseTransport
+  let bridgeScript = "";
+  const capSrv = await createFakeCdpServer({
+    getUrl: () => "https://muse.ai/thread/new",
+    onCommand: (method, params) => {
+      if (method === "Runtime.evaluate") {
+        const expr = params.expression || "";
+        if (
+          expr.includes("__kstudio_muse_bridge_cleanup") &&
+          !expr.includes("if (typeof window.__kstudio_muse_bridge_cleanup === 'function')")
+        ) {
+          bridgeScript = expr;
+          return { result: { value: null } };
+        }
+        if (expr.includes("shellReady") && expr.includes("hasComposeBtn")) {
+          return {
+            result: {
+              value: {
+                url: "https://muse.ai/thread/new",
+                path: "/thread/new",
+                hasLogin: false,
+                shellReady: true,
+                hasTextarea: true,
+                hasComposeBtn: false,
+                routeKey: "draft",
+                msgCount: 0,
+                hasStop: false,
+              },
+            },
+          };
+        }
+      }
+      return { result: { value: true } };
+    },
+  });
+  const capTransport = new ChromeCdpMuseTransport({
+    cdpUrl: capSrv.cdpUrl,
+    accountId: "acc-banner-cap",
+    postDispatchAckTimeoutMs: 500,
+  });
+  try {
+    await capTransport
+      .runTurn({ threadId: null, prompt: "hi", signal: AbortSignal.timeout(400) }, {})
+      .catch(() => {});
+  } finally {
+    await capTransport.close();
+    await capSrv.close();
+  }
+  assert.ok(bridgeScript.includes("hasActiveBrowserBanner"));
+  assert.ok(bridgeScript.includes("hatch-browser-task-banner-motion"));
+  assert.ok(bridgeScript.includes('"aria-hidden"'));
+  assert.ok(bridgeScript.includes('"inert"'));
+  assert.ok(bridgeScript.includes('"hidden"'));
+
+  const matchesSimpleSelector = (el, sel) => {
+    const parts = sel.split(",").map((s) => s.trim()).filter(Boolean);
+    for (const s of parts) {
+      if (s === "button" && el.tagName === "BUTTON") return true;
+      if (s === "a[href]" && el.tagName === "A" && el.hasAttribute("href")) return true;
+      if (s === "[inert]" && (el.hasAttribute("inert") || el.inert === true)) return true;
+      if (s === "[hidden]" && (el.hasAttribute("hidden") || el.hidden === true)) return true;
+      if (s === "[data-copy-exclude]" && el.hasAttribute("data-copy-exclude")) return true;
+      const attrEq = s.match(/^\[([a-zA-Z0-9-]+)="([^"]*)"\]$/);
+      if (attrEq && el.getAttribute(attrEq[1]) === attrEq[2]) return true;
+    }
+    return false;
+  };
+
+  const txt = (s) => ({ nodeType: 3, nodeValue: s, textContent: s });
+  const mkEl = (tag, attrs = {}, children = [], textVal = "") => {
+    const node = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      attrs: { ...attrs },
+      childNodes: children,
+      children: children.filter((c) => c.nodeType === 1),
+      parentElement: null,
+      hasAttribute(k) {
+        return k in this.attrs;
+      },
+      getAttribute(k) {
+        return k in this.attrs ? this.attrs[k] : null;
+      },
+      setAttribute(k, v) {
+        this.attrs[k] = String(v);
+      },
+      get textContent() {
+        return textVal || this.childNodes.map((c) => c.textContent ?? c.nodeValue ?? "").join("");
+      },
+      remove() {
+        if (!this.parentElement) return;
+        this.parentElement.childNodes = this.parentElement.childNodes.filter((ch) => ch !== this);
+        this.parentElement.children = this.parentElement.childNodes.filter((ch) => ch.nodeType === 1);
+      },
+      cloneNode() {
+        return mkEl(
+          tag,
+          { ...this.attrs },
+          this.childNodes.map((c) =>
+            c.nodeType === 3 ? txt(c.nodeValue) : c.cloneNode(),
+          ),
+          textVal,
+        );
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (n) => {
+          for (const c of n.children || []) {
+            if (matchesSimpleSelector(c, sel)) out.push(c);
+            walk(c);
+          }
+        };
+        walk(this);
+        return out;
+      },
+      querySelector(sel) {
+        if (sel === '[data-hatch-assistant-message-body="true"]') {
+          return this.querySelectorAll('[data-hatch-assistant-message-body="true"]')[0] ?? null;
+        }
+        if (sel === 'role="alert"' || sel.includes('role="alert"')) {
+          return this.querySelectorAll('[role="alert"]')[0] ?? null;
+        }
+        return this.querySelectorAll(sel)[0] ?? null;
+      },
+    };
+    for (let i = 0; i < node.children.length; i++) {
+      node.children[i].parentElement = node;
+      node.children[i].previousElementSibling = node.children[i - 1] ?? null;
+      node.children[i].nextElementSibling = node.children[i + 1] ?? null;
+    }
+    return node;
+  };
+
+  const makeEmptyProdWrapper = (innerChildren = [], hostAttrs = {}) =>
+    mkEl(
+      "div",
+      {
+        "data-testid": "hatch-browser-task-banner-host",
+        "data-hatch-browser-task-banner-nav-avatar": "hidden",
+        ...hostAttrs,
+      },
+      [
+        mkEl("div", { class: "-translate-x-1/2" }, [
+          mkEl("div", { "data-hatch-browser-task-banner-offset": "0" }, [
+            mkEl("div", { class: "flex flex-col items-center gap-2" }, innerChildren),
+          ]),
+        ]),
+      ],
+    );
+
+  const evalBannerSnap = (bannerHost) => {
+    const win = { __kstudio_dom_event: () => {} };
+    const doc = {
+      body: bannerHost ? mkEl("body", {}, [bannerHost]) : mkEl("body", {}, []),
+      querySelector: (sel) =>
+        sel === MUSE_DOM_SELECTORS.browserTaskBannerHost ? bannerHost : null,
+      querySelectorAll: () => [],
+    };
+    return vm.runInNewContext(bridgeScript, {
+      window: win,
+      document: doc,
+      location: { href: "https://muse.ai/thread/new", origin: "https://muse.ai", pathname: "/thread/new" },
+      MutationObserver: class {
+        observe() {}
+        disconnect() {}
+      },
+      setTimeout,
+      clearTimeout,
+      URL,
+    });
+  };
+
+  // Part A: VM DOM bridge extraction across all banner shapes
+  assert.equal(evalBannerSnap(null).hasBrowserBanner, false, "no bannerHost");
+  assert.equal(
+    evalBannerSnap(mkEl("div", { "data-testid": "hatch-browser-task-banner-host" }, [])).hasBrowserBanner,
+    false,
+    "empty bannerHost",
+  );
+  assert.equal(
+    evalBannerSnap(makeEmptyProdWrapper()).hasBrowserBanner,
+    false,
+    "exact prod 3-level empty wrapper",
+  );
+  assert.equal(
+    evalBannerSnap(
+      makeEmptyProdWrapper([
+        mkEl("div", { "data-testid": "hatch-browser-task-banner-motion" }, [
+          mkEl("span", {}, [], "Browsing example.com"),
+          mkEl("button", { "aria-label": "Stop task" }, [], "Stop"),
+        ]),
+      ]),
+    ).hasBrowserBanner,
+    true,
+    "active motion banner",
+  );
+  assert.equal(
+    evalBannerSnap(
+      makeEmptyProdWrapper([
+        mkEl(
+          "div",
+          { "data-testid": "hatch-browser-task-banner-motion", "aria-hidden": "true", inert: "" },
+          [mkEl("span", {}, [], "Browsing example.com"), mkEl("button", {}, [], "Stop")],
+        ),
+      ]),
+    ).hasBrowserBanner,
+    false,
+    "exiting aria-hidden + inert motion banner",
+  );
+  assert.equal(
+    evalBannerSnap(
+      makeEmptyProdWrapper([
+        mkEl(
+          "div",
+          { "data-testid": "hatch-browser-task-banner-motion", "aria-hidden": "true", inert: "" },
+          [mkEl("span", {}, [], "Old exiting banner")],
+        ),
+        mkEl("div", { "data-testid": "hatch-browser-task-banner-motion" }, [
+          mkEl("span", {}, [], "Active banner"),
+        ]),
+      ]),
+    ).hasBrowserBanner,
+    true,
+    "exiting + active motion banners together",
+  );
+  assert.equal(
+    evalBannerSnap(
+      makeEmptyProdWrapper([mkEl("button", {}, [], "Stop task")]),
+    ).hasBrowserBanner,
+    true,
+    "fallback visible button without motion wrapper",
+  );
+  assert.equal(
+    evalBannerSnap(
+      makeEmptyProdWrapper([mkEl("span", {}, [], "Running browser task")]),
+    ).hasBrowserBanner,
+    true,
+    "fallback visible text without motion wrapper",
+  );
+  assert.equal(
+    evalBannerSnap(
+      makeEmptyProdWrapper([mkEl("span", { "aria-hidden": "true" }, [], "Hidden text")]),
+    ).hasBrowserBanner,
+    false,
+    "fallback aria-hidden-only text without motion wrapper",
+  );
+  assert.equal(
+    evalBannerSnap(
+      makeEmptyProdWrapper(
+        [
+          mkEl("div", { "data-testid": "hatch-browser-task-banner-motion" }, [
+            mkEl("span", {}, [], "Should be ignored"),
+          ]),
+        ],
+        { "aria-hidden": "true" },
+      ),
+    ).hasBrowserBanner,
+    false,
+    "host with aria-hidden=true",
+  );
+  assert.equal(
+    evalBannerSnap(
+      makeEmptyProdWrapper(
+        [
+          mkEl("div", { "data-testid": "hatch-browser-task-banner-motion" }, [
+            mkEl("span", {}, [], "Should be ignored"),
+          ]),
+        ],
+        { inert: "" },
+      ),
+    ).hasBrowserBanner,
+    false,
+    "host with inert",
+  );
+
+  // Part B: End-to-end ChromeCdpMuseTransport.runTurn replay using real bridgeScript
+  const runBannerTurn = async (mode) => {
+    const tid =
+      mode === "empty_wrapper"
+        ? "11111111-2222-4333-8444-555555555511"
+        : "11111111-2222-4333-8444-555555555512";
+    const curUrl = `https://muse.ai/thread/${tid}`;
+    let bannerHost = null;
+    let msgs = [];
+    let emitFn = null;
+    let mousePressed = false;
+    let settled = false;
+    let dismissedAt = 0;
+    const win = {};
+    const doc = {
+      body: mkEl("body", {}, []),
+      querySelector: (sel) =>
+        sel === MUSE_DOM_SELECTORS.browserTaskBannerHost ? bannerHost : null,
+      querySelectorAll: (sel) => (sel === '[data-message-item="true"]' ? msgs : []),
+    };
+    const makeAssistant = (id, text) =>
+      mkEl(
+        "div",
+        {
+          "data-message-item": "true",
+          "data-message-role": "assistant",
+          "data-message-id": id,
+          "data-message-turn-id": "mt-banner",
+        },
+        [mkEl("div", { "data-hatch-assistant-message-body": "true" }, [mkEl("p", {}, [txt(text)])])],
+      );
+    const makeUser = (id, text) =>
+      mkEl(
+        "div",
+        {
+          "data-message-item": "true",
+          "data-message-role": "user",
+          "data-message-id": id,
+        },
+        [mkEl("span", {}, [], text)],
+      );
+    const pushSnap = () => {
+      const snap = win.__kstudio_muse_snapshot?.();
+      if (snap && emitFn) {
+        emitFn("Runtime.bindingCalled", {
+          name: "__kstudio_dom_event",
+          payload: JSON.stringify(snap),
+        });
+      }
+      return snap;
+    };
+
+    const srv = await createFakeCdpServer({
+      getUrl: () => curUrl,
+      onCommand: (method, params, { emit }) => {
+        emitFn = emit;
+        if (method === "Runtime.evaluate") {
+          const expr = params.expression || "";
+          if (expr.includes("shellReady") && expr.includes("hasComposeBtn")) {
+            return {
+              result: {
+                value: {
+                  url: curUrl,
+                  path: `/thread/${tid}`,
+                  hasLogin: false,
+                  shellReady: true,
+                  hasTextarea: true,
+                  hasComposeBtn: false,
+                  routeKey: "thread",
+                  msgCount: 0,
+                  hasStop: false,
+                  connStatus: "",
+                },
+              },
+            };
+          }
+          if (
+            expr.includes("__kstudio_muse_bridge_cleanup") &&
+            !expr.includes("if (typeof window.__kstudio_muse_bridge_cleanup === 'function')")
+          ) {
+            const init = vm.runInNewContext(expr, {
+              window: win,
+              document: doc,
+              location: { href: curUrl, origin: "https://muse.ai", pathname: `/thread/${tid}` },
+              MutationObserver: class {
+                observe() {}
+                disconnect() {}
+              },
+              setTimeout,
+              clearTimeout,
+              URL,
+            });
+            return { result: { value: init } };
+          }
+          if (expr.includes("HTMLTextAreaElement.prototype")) {
+            return { result: { value: { ok: true, msgCount: 0, msgIds: [] } } };
+          }
+          if (expr.includes("__kstudio_wait_send_ready")) return { result: { value: true } };
+          if (expr.includes("__kstudio_check_send_accepted")) {
+            if (!mousePressed) {
+              return {
+                result: {
+                  value: {
+                    status: "pending",
+                    taMissing: false,
+                    msgCount: 0,
+                    msgIds: [],
+                    msgCountIncreased: false,
+                    slotOpen: true,
+                    sendEnabled: true,
+                    draftMatches: true,
+                    hasRect: true,
+                    x: 100,
+                    y: 100,
+                  },
+                },
+              };
+            }
+            return {
+              result: {
+                value: {
+                  status: "accepted",
+                  taMissing: false,
+                  msgCount: 1,
+                  msgIds: ["u-banner"],
+                  msgCountIncreased: true,
+                  slotOpen: false,
+                  sendEnabled: false,
+                  draftMatches: false,
+                  hasRect: false,
+                  x: 0,
+                  y: 0,
+                },
+              },
+            };
+          }
+          if (expr.includes("__kstudio_muse_snapshot")) {
+            return { result: { value: win.__kstudio_muse_snapshot?.() ?? null } };
+          }
+          return { result: { value: false } };
+        }
+        if (method === "Input.dispatchMouseEvent" && params.type === "mousePressed") {
+          mousePressed = true;
+          setTimeout(() => {
+            if (mode === "empty_wrapper") {
+              bannerHost = makeEmptyProdWrapper();
+              msgs = [makeUser("u-banner", "hello"), makeAssistant("a-banner", "Done promptly")];
+              pushSnap();
+            } else {
+              const motion = mkEl("div", { "data-testid": "hatch-browser-task-banner-motion" }, [
+                mkEl("span", {}, [], "Browsing"),
+                mkEl("button", {}, [], "Stop task"),
+              ]);
+              bannerHost = makeEmptyProdWrapper([motion]);
+              msgs = [makeUser("u-banner", "hello"), makeAssistant("a-banner-1", "Working on it")];
+              pushSnap();
+              setTimeout(() => {
+                assert.equal(settled, false, "turn must stay held while active motion banner is mounted");
+                dismissedAt = Date.now();
+                motion.setAttribute("aria-hidden", "true");
+                motion.setAttribute("inert", "");
+                pushSnap();
+                setTimeout(() => {
+                  msgs = [
+                    makeUser("u-banner", "hello"),
+                    makeAssistant("a-banner-1", "Working on it"),
+                    makeAssistant("a-banner-2", "Final answer"),
+                  ];
+                  pushSnap();
+                }, 40);
+              }, 200);
+            }
+          }, 20);
+          return {};
+        }
+        return {};
+      },
+    });
+
+    const t = new ChromeCdpMuseTransport({
+      cdpUrl: srv.cdpUrl,
+      accountId: `acc-banner-${mode}`,
+      settleQuietMs: 40,
+      bgTaskPostCooldownMs: 120,
+      bgTaskDiscoveryGraceMs: 0,
+      existingThreadHydrateMs: 0,
+      goalActivityMaxWaitMs: 3_000,
+    });
+    const startedAt = Date.now();
+    try {
+      const res = await t.runTurn(
+        { threadId: tid, prompt: "hello", signal: AbortSignal.timeout(4_500) },
+        {},
+      );
+      settled = true;
+      return { res, elapsedMs: Date.now() - startedAt, dismissedAt, settledAt: Date.now() };
+    } finally {
+      await t.close();
+      await srv.close();
+    }
+  };
+
+  // B1: Late-mounted empty 3-level wrapper does NOT stall turn
+  const rEmpty = await runBannerTurn("empty_wrapper");
+  assert.ok(rEmpty.elapsedMs < 1_500, `expected prompt settle, got ${rEmpty.elapsedMs}ms`);
+  assert.equal(rEmpty.res.text, "Done promptly");
+  assert.equal(rEmpty.res.unfinishedBgWork, false);
+
+  // B2: Active motion banner DOES hold turn until marked aria-hidden + inert
+  const rActive = await runBannerTurn("active_banner");
+  assert.ok(rActive.dismissedAt > 0, "expected dismissal callback to fire");
+  assert.ok(
+    rActive.settledAt - rActive.dismissedAt < 1_500,
+    `expected prompt settle after dismissal, got ${rActive.settledAt - rActive.dismissedAt}ms`,
+  );
+  assert.ok(rActive.res.text.includes("Final answer"));
+  assert.equal(rActive.res.unfinishedBgWork, false);
+});
+
+
 

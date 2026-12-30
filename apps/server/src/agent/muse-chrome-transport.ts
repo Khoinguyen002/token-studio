@@ -91,6 +91,7 @@ export const MUSE_DOM_SELECTORS = {
   attachmentImg: '[data-testid="hatch-chat-attachment-presentation-image"] img',
   statusPanel: '[data-testid="hatch-status-panel-sliding-surface"]',
   browserTaskBannerHost: '[data-testid="hatch-browser-task-banner-host"]',
+  browserTaskBannerMotion: '[data-testid="hatch-browser-task-banner-motion"]',
 } as const;
 
 export class MuseChromeCheckpointError extends Error {
@@ -994,14 +995,65 @@ function buildDomSharedHelpersJs(): string {
 
     const isItemStreaming = (el) => el.querySelectorAll('[data-hatch-markdown-streaming="true"]').length > 0;
 
+    const isSelfHiddenOrInert = (el) =>
+      Boolean(
+        el &&
+          (el.getAttribute?.("aria-hidden") === "true" ||
+            el.hasAttribute?.("inert") ||
+            el.inert === true ||
+            el.hidden === true ||
+            el.hasAttribute?.("hidden")),
+      );
+
+    const isDescendantHiddenOrInert = (el, host) => {
+      let cur = el;
+      while (cur && cur !== host) {
+        if (isSelfHiddenOrInert(cur)) return true;
+        cur = cur.parentElement;
+      }
+      return false;
+    };
+
+    const hasActiveBrowserBanner = (host) => {
+      if (!host || isSelfHiddenOrInert(host)) return false;
+      try {
+        if (typeof host.querySelectorAll === "function") {
+          const motionEls = Array.from(host.querySelectorAll(SEL.browserTaskBannerMotion));
+          if (motionEls.length > 0) {
+            return motionEls.some((el) => !isDescendantHiddenOrInert(el, host));
+          }
+          const activeEls = Array.from(
+            host.querySelectorAll(
+              'button, a[href], [role="status"], [role="alert"], [role="progressbar"], [aria-busy="true"]',
+            ),
+          );
+          if (activeEls.some((el) => !isDescendantHiddenOrInert(el, host))) {
+            return true;
+          }
+        }
+      } catch {}
+      const rawTxt = String(host.textContent || "").trim();
+      if (!rawTxt) return false;
+      try {
+        if (
+          typeof host.querySelectorAll === "function" &&
+          typeof host.cloneNode === "function" &&
+          host.querySelectorAll('[aria-hidden="true"], [inert], [hidden]').length > 0
+        ) {
+          const clone = host.cloneNode(true);
+          if (clone && typeof clone.querySelectorAll === "function") {
+            clone.querySelectorAll('[aria-hidden="true"], [inert], [hidden]').forEach((n) => n.remove());
+            return String(clone.textContent || "").trim().length > 0;
+          }
+        }
+      } catch {}
+      return true;
+    };
+
     const collectActiveGoals = () => {
       const panel = document.querySelector(SEL.statusPanel);
       const bannerHost = document.querySelector(SEL.browserTaskBannerHost);
-      const hasBrowserBanner = Boolean(
-        bannerHost &&
-          ((bannerHost.children && bannerHost.children.length > 0) ||
-            String(bannerHost.textContent || "").trim().length > 0),
-      );
+      const hasBrowserBanner = hasActiveBrowserBanner(bannerHost);
       if (!panel) {
         return {
           statusPanelOpen: false,
@@ -1292,6 +1344,9 @@ function buildBridgeInstallScript(bindingName: string, bridgeToken: string): str
       attributes: true,
       attributeFilter: [
         "aria-busy",
+        "aria-hidden",
+        "inert",
+        "hidden",
         "data-hatch-markdown-streaming",
         "data-hatch-composer-action-slot",
         "data-message-id",
