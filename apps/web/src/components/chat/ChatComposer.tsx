@@ -2750,13 +2750,15 @@ export const ChatComposer = memo(function ChatComposer({
             ring) so border, glow and the gold halo read as one surface;
             focus raises beam strength in step with the rim. staticColors is
             load-bearing: pulse types cycle hue a full circle, which turned
-            the gold halo multi-coloured; frozen + desaturated it stays a
-            single champagne-gold. */}
+            the gold halo multi-coloured; frozen it stays a single gold,
+            saturation/brightness raised so it actually reads gold rather
+            than pale champagne. */}
         <BorderBeam
           size="pulse-outside"
           colorVariant="gold"
           staticColors
-          saturation={0.85}
+          saturation={1.35}
+          brightness={1.4}
           strength={composerFocused ? 0.9 : 0.7}
         >
         <div
@@ -2769,7 +2771,7 @@ export const ChatComposer = memo(function ChatComposer({
           className={`p-0.5 sm:p-1 rounded-[20px] sm:rounded-[24px] border-2 transition-[border-color,background-color,box-shadow] duration-300 ${
             dragActive
               ? "border-amber-300/70 bg-amber-300/[0.05] ring-2 ring-amber-300/20 focus-within:ring-agy-accent/40 focus-within:border-amber-200"
-              : "border-[rgba(182,148,95,0.35)] bg-[rgba(202,188,165,0.03)] shadow-[0_0_22px_rgba(182,148,95,0.12)] focus-within:border-[rgba(202,188,165,0.75)] focus-within:bg-[rgba(202,188,165,0.05)] focus-within:shadow-[0_0_34px_rgba(182,148,95,0.30)]"
+              : "border-[rgba(182,148,95,0.55)] bg-[rgba(202,188,165,0.03)] shadow-[0_0_22px_rgba(182,148,95,0.18)] focus-within:border-[rgba(212,175,95,0.85)] focus-within:bg-[rgba(202,188,165,0.05)] focus-within:shadow-[0_0_34px_rgba(212,175,95,0.35)]"
           }`}
         >
           {canSwitchProject && (
