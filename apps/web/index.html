@@ -9,6 +9,35 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <title>K Studio — AI Agent Workspace</title>
+    <!-- Critical palette, inline so the very first paint (boot splash,
+         body) already uses the exact theme colors before the bundled
+         stylesheet arrives. Keep in sync with @theme in src/index.css. -->
+    <style>
+      :root {
+        --color-agy-canvas: #09090b;
+        --color-agy-accent: #cabca5;
+        --color-agy-bronze: #b6945f;
+        color-scheme: dark;
+      }
+      html,
+      body {
+        background: #09090b;
+      }
+    </style>
+    <script>
+      // Restore the saved inline-code chip palette before first paint.
+      // The real setting arrives async with /health; without this the
+      // chips flash the darker default bronze, then jump to the user's
+      // accent/custom color. App.tsx refreshes this cache on load.
+      try {
+        var chip = JSON.parse(localStorage.getItem("agy-code-chip") || "null");
+        if (chip && chip.mode) {
+          document.documentElement.dataset.codeChip = chip.mode;
+          if (chip.fg) document.documentElement.style.setProperty("--code-chip-fg", chip.fg);
+          if (chip.bg) document.documentElement.style.setProperty("--code-chip-bg", chip.bg);
+        }
+      } catch (e) {}
+    </script>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=9020028" />
     <link rel="icon" type="image/svg+xml" href="/favicon-dark.svg?v=9020028" media="(prefers-color-scheme: dark)" />
     <link rel="icon" type="image/svg+xml" href="/favicon-light.svg?v=9020028" media="(prefers-color-scheme: light)" />
@@ -32,7 +61,7 @@
         <div style="width:96px;height:3px;border-radius:9999px;background:rgba(255,255,255,0.08);overflow:hidden;">
           <div
             class="agy-boot-bar"
-            style="width:42%;height:100%;border-radius:9999px;background:linear-gradient(90deg,#98866b,#e0d7c7);animation:agyBootSlide 1.1s ease-in-out infinite alternate;"
+            style="width:42%;height:100%;border-radius:9999px;background:linear-gradient(90deg,#b3a286,#cabca5);animation:agyBootSlide 1.1s ease-in-out infinite alternate;"
           ></div>
         </div>
         <style>

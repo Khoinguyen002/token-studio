@@ -2014,7 +2014,11 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
   );
 
   useEffect(() => {
-    const mode = health?.inlineCodeColor ?? "amber";
+    // Before /health lands, keep whatever index.html restored from the
+    // localStorage cache — applying the amber default here would flash
+    // the darker bronze until the fetch resolves.
+    if (!health) return;
+    const mode = health.inlineCodeColor ?? "amber";
     const root = document.documentElement;
     root.dataset.codeChip = mode;
     if (mode === "custom") {
@@ -2035,7 +2039,25 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
       root.style.removeProperty("--code-chip-bg");
       root.style.removeProperty("--code-chip-fg");
     }
-  }, [health?.inlineCodeColor, health?.inlineCodeCustomColor]);
+    // Cache the resolved palette so index.html can restore it before
+    // first paint on the next load (no bronze → accent flash while
+    // /health is still in flight). Only once health actually arrived,
+    // so the pre-load default never overwrites the saved choice.
+    if (health) {
+      try {
+        localStorage.setItem(
+          "agy-code-chip",
+          JSON.stringify({
+            mode,
+            fg: root.style.getPropertyValue("--code-chip-fg") || null,
+            bg: root.style.getPropertyValue("--code-chip-bg") || null,
+          }),
+        );
+      } catch {
+        // Private mode / storage full: flash returns, nothing breaks.
+      }
+    }
+  }, [health, health?.inlineCodeColor, health?.inlineCodeCustomColor]);
 
   const completedTurnKey = activeSession
     ? `${activeSession.id}:${activeSession.turns.map((t) => `${t.id}:${t.status}`).join(",")}`
