@@ -95,6 +95,8 @@ export class NotificationService {
   private readonly ipTouched = new Map<string, number>();
   private readonly lastSecurityPushByAccount = new Map<string, number>();
   private readonly securityPushCooldownMs: number;
+  private readonly lastTurnUpdatePushAt = new Map<string, number>();
+  private readonly turnUpdateCooldownMs: number;
   private readonly knownIps = new Set<string>();
   private nodeState = new Map<string, { online: boolean; name: string; pending?: boolean }>();
   private nodeTimer: NodeJS.Timeout | null = null;
@@ -109,11 +111,14 @@ export class NotificationService {
       sfClient: SfClient;
       loggerBus: LoggerBus;
       hasQueuedMessages: (sessionId: string) => boolean;
+      hasActiveTurn?: (sessionId: string) => boolean;
       securityPushCooldownMs?: number;
+      turnUpdateCooldownMs?: number;
     },
   ) {
     this.db = db;
     this.securityPushCooldownMs = Math.max(0, deps.securityPushCooldownMs ?? 60_000);
+    this.turnUpdateCooldownMs = Math.max(0, deps.turnUpdateCooldownMs ?? 15_000);
     ensureTables(db);
     this.fcm = new FcmClient(path.join(deps.configDir, "fcm-service-account.json"));
     const vapid = this.loadOrCreateVapid();
@@ -337,6 +342,40 @@ export class NotificationService {
         url: "/",
         tag: `muse-quarantine-${event.accountId}`,
         force: true,
+      });
+      return;
+    }
+    if (event.type === "turn_updated") {
+      if (this.deps.hasQueuedMessages(event.sessionId)) return;
+      if (this.deps.hasActiveTurn?.(event.sessionId)) return;
+      const session = this.deps.repo.getSession(event.sessionId);
+      if (session?.sessionType === "sub") return;
+      const now = Date.now();
+      const lastAt = this.lastTurnUpdatePushAt.get(event.turnId) ?? 0;
+      if (this.turnUpdateCooldownMs > 0 && now - lastAt < this.turnUpdateCooldownMs) {
+        return;
+      }
+      if (this.lastTurnUpdatePushAt.size >= 200) {
+        for (const [k, ts] of this.lastTurnUpdatePushAt) {
+          if (now - ts > 600_000) this.lastTurnUpdatePushAt.delete(k);
+        }
+        while (this.lastTurnUpdatePushAt.size >= 200) {
+          const oldest = this.lastTurnUpdatePushAt.keys().next().value;
+          if (oldest === undefined) break;
+          this.lastTurnUpdatePushAt.delete(oldest);
+        }
+      }
+      this.lastTurnUpdatePushAt.set(event.turnId, now);
+      const title = clip(session?.title?.trim() || "Session", 60);
+      const preview = collapseForNotification(event.text, 140);
+      this.fire({
+        kind: "turn",
+        title,
+        body: preview || "Đã cập nhật câu trả lời mới.",
+        url: session?.nodeId
+          ? `/node/${encodeURIComponent(session.nodeId)}?session=${encodeURIComponent(event.sessionId)}`
+          : "/",
+        tag: `turn-${event.sessionId}-${event.turnId}`,
       });
       return;
     }

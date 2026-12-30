@@ -3,7 +3,40 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-const CURRENT_SCHEMA_VERSION = 26;
+const CURRENT_SCHEMA_VERSION = 27;
+
+function ensureMuseTurnAnchorsTable(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS muse_turn_anchors (
+      studio_turn_id TEXT PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE,
+      account_id TEXT NOT NULL,
+      studio_session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+      thread_id TEXT NOT NULL,
+      sent_user_msg_id TEXT,
+      muse_turn_id TEXT,
+      synced_assistant_ids_json TEXT NOT NULL DEFAULT '[]',
+      assistant_fingerprints_json TEXT NOT NULL DEFAULT '{}',
+      synced_media_keys_json TEXT NOT NULL DEFAULT '[]',
+      synced_media_bytes INTEGER NOT NULL DEFAULT 0,
+      revision INTEGER NOT NULL DEFAULT 0,
+      active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0, 1)),
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_muse_turn_anchors_session_active
+      ON muse_turn_anchors(studio_session_id, active, updated_at DESC);
+
+    CREATE INDEX IF NOT EXISTS idx_muse_turn_anchors_account_thread
+      ON muse_turn_anchors(account_id, thread_id, active, updated_at DESC);
+  `);
+
+  const turnCols = db.prepare("PRAGMA table_info(turns)").all() as Array<{ name?: string }>;
+  const turnColNames = new Set(turnCols.map((c) => String(c.name ?? "")));
+  if (!turnColNames.has("revision")) {
+    db.exec("ALTER TABLE turns ADD COLUMN revision INTEGER NOT NULL DEFAULT 0;");
+  }
+}
 
 function ensureHqTaskAndApprovalTables(db: DatabaseSync): void {
   db.exec(`
@@ -995,6 +1028,10 @@ export function openStudioDatabase(dbPath: string): DatabaseSync {
         ensureHqTaskAndApprovalTables(db);
       }
 
+      if (currentVersion < 27) {
+        ensureMuseTurnAnchorsTable(db);
+      }
+
       db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
     });
   }
@@ -1027,6 +1064,7 @@ export function openStudioDatabase(dbPath: string): DatabaseSync {
   ensureMuseAuditTables(db);
   ensureHqCoreTables(db);
   ensureHqTaskAndApprovalTables(db);
+  ensureMuseTurnAnchorsTable(db);
   repairLocalProjectScratchWorkDirs(db);
 
   const projCols = db.prepare("PRAGMA table_info(projects)").all() as Array<{ name?: string }>;

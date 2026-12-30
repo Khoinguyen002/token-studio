@@ -259,6 +259,17 @@ export function applyEventToTurn(turn: StoredTurn, event: StudioEvent): StoredTu
         liveEventSeq: nextSeq,
       };
     }
+    case "turn_updated": {
+      if ((turn.revision ?? 0) >= event.revision) {
+        return turn;
+      }
+      return {
+        ...turn,
+        text: event.text,
+        blocks: event.blocks,
+        revision: event.revision,
+      };
+    }
     default:
       return turn;
   }
@@ -315,6 +326,7 @@ export function useStudioSessions(
   const hqApprovalsSeqRef = useRef(0);
   const [hqPendingApprovalsCount, setHqPendingApprovalsCount] = useState(0);
   const sessionCacheRef = useRef<Map<string, SessionDetail>>(new Map());
+  const sessionCacheVersionRef = useRef<Map<string, number>>(new Map());
   const prefetchInFlightRef = useRef<Set<string>>(new Set());
   const putSessionCache = useCallback((detail: SessionDetail) => {
     const cache = sessionCacheRef.current;
@@ -735,6 +747,7 @@ export function useStudioSessions(
         return;
       }
       prefetchInFlightRef.current.add(sessionId);
+      const startVersion = sessionCacheVersionRef.current.get(sessionId) ?? 0;
       void api
         .getSession(sessionId, undefined, {
           turnLimit: INITIAL_TURN_LIMIT,
@@ -742,6 +755,8 @@ export function useStudioSessions(
           includeMeta: true,
         })
         .then((res) => {
+          const curVersion = sessionCacheVersionRef.current.get(sessionId) ?? 0;
+          if (curVersion !== startVersion) return;
           putSessionCache(res.session);
         })
         .catch(() => {})
@@ -1467,6 +1482,56 @@ export function useStudioSessions(
             // Hydrate any pending switch/revert handover summary persisted by server
             void loadSessionDetail(sid);
           }
+        } else if (event.type === "turn_updated") {
+          sessionCacheVersionRef.current.set(
+            sid,
+            (sessionCacheVersionRef.current.get(sid) ?? 0) + 1,
+          );
+          if (
+            pendingDeltaRef.current &&
+            pendingDeltaRef.current.sessionId === sid &&
+            pendingDeltaRef.current.turnId === event.turnId
+          ) {
+            pendingDeltaRef.current = null;
+          }
+          const cached = sessionCacheRef.current.get(sid);
+          if (cached) {
+            putSessionCache({
+              ...cached,
+              lastMessageAt: Math.max(cached.lastMessageAt, event.updatedAt),
+              updatedAt: Math.max(cached.updatedAt, event.updatedAt),
+              turns: cached.turns.map((t) =>
+                t.id === event.turnId ? applyEventToTurn(t, event) : t,
+              ),
+            });
+          }
+          setAllSessions((prev) =>
+            prev.map((s) =>
+              s.id === sid
+                ? {
+                    ...s,
+                    lastMessageAt: Math.max(s.lastMessageAt, event.updatedAt),
+                    updatedAt: Math.max(s.updatedAt, event.updatedAt),
+                  }
+                : s,
+            ),
+          );
+          if (activeSessionIdRef.current === sid) {
+            setActiveSession((prev) => {
+              if (!prev || prev.id !== sid) return prev;
+              return {
+                ...prev,
+                lastMessageAt: Math.max(prev.lastMessageAt, event.updatedAt),
+                updatedAt: Math.max(prev.updatedAt, event.updatedAt),
+                turns: prev.turns.map((t) =>
+                  t.id === event.turnId ? applyEventToTurn(t, event) : t,
+                ),
+              };
+            });
+          } else if (allSessionsRef.current.some((s) => s.id === sid)) {
+            setUnreadMap((prev) => ({ ...prev, [sid]: "completed" }));
+          }
+          return;
         }
 
         // Performance: ignore high-frequency deltas for background sessions (will hydrate from server on click)

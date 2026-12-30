@@ -1966,7 +1966,7 @@ test("Đợt 2 security hardening: H1/H2/H3/M4/M5/M6/M8/L1", async () => {
   assert.equal(sfExt.lazyBuiltinMcps.some((s) => s.name === "studio_sf"), false);
   assert.doesNotMatch(sfExt.systemPromptAddition, /SSH-FLEET \(studio_sf MCP\)/);
 
-  // H2 runtime tools + H3 conversations project scoping + M5 image MIME guard + L1 reqId staging + M4 async revoke
+  // H2 runtime tools + H3 conversations cross-project reads + M5 image MIME guard + L1 reqId staging + M4 async revoke
   const h = await createFullHarness();
   const stageDir = mkdtempSync(path.join(tmpdir(), "muse-l1-stage-"));
   try {
@@ -2047,7 +2047,7 @@ test("Đợt 2 security hardening: H1/H2/H3/M4/M5/M6/M8/L1", async () => {
       ).json();
       assert.equal(readRule.result.isError, false);
 
-      // H3: search/get/read_conversation_turn scoped strictly to projA
+      // H3: search/get/read_conversation_turn can read cross-project (projA lease, projB conv)
       const searchAll = await (
         await h.mcpCall({
           jsonrpc: "2.0",
@@ -2057,7 +2057,7 @@ test("Đợt 2 security hardening: H1/H2/H3/M4/M5/M6/M8/L1", async () => {
         })
       ).json();
       assert.equal(searchAll.result.isError, false);
-      assert.doesNotMatch(searchAll.result.content[0].text, /Beta Confidential/);
+      assert.match(searchAll.result.content[0].text, /Beta Confidential/);
       assert.match(searchAll.result.content[0].text, /Alpha Session/);
 
       const searchCrossProj = await (
@@ -2068,7 +2068,9 @@ test("Đợt 2 security hardening: H1/H2/H3/M4/M5/M6/M8/L1", async () => {
           params: { name: "search_conversations", arguments: { leaseToken, projectId: projB.id } },
         })
       ).json();
-      assert.equal(searchCrossProj.result.isError, true);
+      assert.equal(searchCrossProj.result.isError, false);
+      assert.match(searchCrossProj.result.content[0].text, /Beta Confidential/);
+      assert.doesNotMatch(searchCrossProj.result.content[0].text, /Alpha Session/);
 
       const getCross = await (
         await h.mcpCall({
@@ -2078,7 +2080,8 @@ test("Đợt 2 security hardening: H1/H2/H3/M4/M5/M6/M8/L1", async () => {
           params: { name: "get_conversation", arguments: { leaseToken, sessionId: sessB.id } },
         })
       ).json();
-      assert.equal(getCross.result.isError, true);
+      assert.equal(getCross.result.isError, false);
+      assert.match(getCross.result.content[0].text, /Beta Confidential/);
 
       const readCrossPrefix = await (
         await h.mcpCall({
@@ -2091,8 +2094,9 @@ test("Đợt 2 security hardening: H1/H2/H3/M4/M5/M6/M8/L1", async () => {
           },
         })
       ).json();
-      assert.equal(readCrossPrefix.result.isError, true);
-      assert.doesNotMatch(readCrossPrefix.result.content[0].text, /Beta Confidential/);
+      assert.equal(readCrossPrefix.result.isError, false);
+      assert.match(readCrossPrefix.result.content[0].text, /Beta Confidential/);
+      assert.match(readCrossPrefix.result.content[0].text, /secret roadmap/);
 
       // Via mcp_call_tool meta wrapper too
       const metaCross = await (
@@ -2111,7 +2115,8 @@ test("Đợt 2 security hardening: H1/H2/H3/M4/M5/M6/M8/L1", async () => {
           },
         })
       ).json();
-      assert.equal(metaCross.result.isError, true);
+      assert.equal(metaCross.result.isError, false);
+      assert.match(metaCross.result.content[0].text, /Beta Confidential/);
 
       return { threadId: tid, text: "ok" };
     };
@@ -2311,3 +2316,393 @@ test("Đợt 2 security hardening: H1/H2/H3/M4/M5/M6/M8/L1", async () => {
     await h.cleanup();
   }
 });
+
+test("C1 unfinishedBgWork cross-thread block, H6 closed-turn secret redaction & title strip, and H8/M2 DB anchors + applyLateMuseTurnOutput", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "muse-bg-anchors-"));
+  const dbPath = path.join(dir, "studio.db");
+  const db = openStudioDatabase(dbPath);
+  const repo = new StudioRepository(db);
+  const events = [];
+  const proj = repo.createProject({ path: dir, name: "AnchorProj", nodeId: "node-1" });
+  const sess = repo.createSession({
+    kind: "project",
+    projectId: proj.id,
+    workDir: dir,
+    isScratch: true,
+    nodeId: "node-1",
+    title: "Anchor Session",
+    adapterId: "muse",
+    accountId: "acc-anchor",
+    model: "muse-web",
+    permissionMode: "acceptEdits",
+  });
+  const turn = repo.createTurn({
+    id: "turn-anchor-1",
+    sessionId: sess.id,
+    prompt: "analyze pdf deeply",
+    adapterId: "muse",
+    accountId: "acc-anchor",
+    model: "muse-web",
+    permissionMode: "acceptEdits",
+    status: "running",
+    startedAt: Date.now(),
+  });
+
+  try {
+    // --- H8 + M2: DB anchor lifecycle & appendLateMuseTurnContent ---
+    // Rejects non-completed turn
+    assert.equal(
+      repo.upsertMuseTurnAnchor({
+        studioTurnId: turn.id,
+        accountId: "acc-anchor",
+        studioSessionId: sess.id,
+        threadId: "tid-1",
+        sentUserMsgId: "u-1",
+        museTurnId: "mt-1",
+      }),
+      null,
+    );
+
+    // Complete turn with empty blocks_json to test initial block seeding from turns.text
+    repo.finishTurn(turn.id, {
+      thinking: "",
+      text: "Bubble 1 interim",
+      tools: [{ id: "tool-1", name: "studio_get_context", input: {}, output: "ok" }],
+      blocks: [],
+      permissions: [],
+      status: "completed",
+      finishedAt: Date.now(),
+      durationMs: 1200,
+    });
+    repo.updateSession(sess.id, {
+      externalSessionId: "tid-1",
+      externalSessionAdapterId: "muse",
+      externalSessionAccountId: "acc-anchor",
+    });
+
+    // Rejects mismatched thread
+    assert.equal(
+      repo.upsertMuseTurnAnchor({
+        studioTurnId: turn.id,
+        accountId: "acc-anchor",
+        studioSessionId: sess.id,
+        threadId: "tid-wrong",
+      }),
+      null,
+    );
+
+    const anchor = repo.upsertMuseTurnAnchor({
+      studioTurnId: turn.id,
+      accountId: "acc-anchor",
+      studioSessionId: sess.id,
+      threadId: "tid-1",
+      sentUserMsgId: "u-1",
+      museTurnId: "mt-1",
+      syncedAssistantIds: ["a-1"],
+      assistantFingerprints: { "a-1": "fp-a1" },
+    });
+    assert.ok(anchor);
+    assert.equal(anchor.active, true);
+
+    // Append late Bubble 3 -> seeds turn.id block, joins with "\n\n", bumps revision, updates FTS5
+    const r1 = repo.appendLateMuseTurnContent({
+      accountId: "acc-anchor",
+      studioSessionId: sess.id,
+      studioTurnId: turn.id,
+      threadId: "tid-1",
+      museTurnId: "mt-1",
+      assistants: [{ id: "a-3", text: "Bubble 3 uniqueKeywordOmega", fingerprint: "fp-a3-v1" }],
+      mediaItems: [{ key: "https://muse.ai/img1.png", bytes: 100, markdown: "![img1](/api/sessions/s/attachments/1.png)" }],
+    });
+    assert.equal(r1.changed, true);
+    assert.equal(r1.revision, 1);
+    assert.equal(r1.turn.blocks.length, 3);
+    assert.match(r1.turn.text, /Bubble 1 interim\n\nBubble 3 uniqueKeywordOmega/);
+    assert.deepEqual(r1.acceptedMediaKeys, ["https://muse.ai/img1.png"]);
+
+    const ftsHits = repo.searchTurnsFts({ query: "uniqueKeywordOmega", sessionId: sess.id });
+    assert.equal(ftsHits.length, 1);
+
+    // Idempotent duplicate
+    const rDup = repo.appendLateMuseTurnContent({
+      accountId: "acc-anchor",
+      studioSessionId: sess.id,
+      studioTurnId: turn.id,
+      threadId: "tid-1",
+      assistants: [{ id: "a-3", text: "Bubble 3 uniqueKeywordOmega", fingerprint: "fp-a3-v1" }],
+      mediaItems: [{ key: "https://muse.ai/img1.png", bytes: 100, markdown: "![img1](/api/sessions/s/attachments/1.png)" }],
+    });
+    assert.equal(rDup.changed, false);
+    assert.equal(rDup.revision, 1);
+    assert.deepEqual(rDup.rejectedMediaKeys, ["https://muse.ai/img1.png"]);
+
+    // Same-ID expansion updates existing muse:a-3 block in place
+    const rExp = repo.appendLateMuseTurnContent({
+      accountId: "acc-anchor",
+      studioSessionId: sess.id,
+      studioTurnId: turn.id,
+      threadId: "tid-1",
+      assistants: [{ id: "a-3", text: "Bubble 3 expanded final text", fingerprint: "fp-a3-v2" }],
+    });
+    assert.equal(rExp.changed, true);
+    assert.equal(rExp.revision, 2);
+    assert.equal(rExp.turn.blocks.filter((b) => b.id === "muse:a-3").length, 1);
+    assert.match(rExp.turn.text, /Bubble 3 expanded final text/);
+
+    // Media count budget (8 total) rejects 9th item
+    const manyMedia = Array.from({ length: 8 }, (_, i) => ({
+      key: `https://muse.ai/m-${i}.png`,
+      bytes: 10,
+      markdown: `![m${i}](/api/sessions/s/attachments/m-${i}.png)`,
+    }));
+    const rBudget = repo.appendLateMuseTurnContent({
+      accountId: "acc-anchor",
+      studioSessionId: sess.id,
+      studioTurnId: turn.id,
+      threadId: "tid-1",
+      assistants: [],
+      mediaItems: manyMedia,
+    });
+    assert.equal(rBudget.acceptedMediaKeys.length, 7);
+    assert.deepEqual(rBudget.rejectedMediaKeys, ["https://muse.ai/m-7.png"]);
+
+    // AgentSessionManager.applyLateMuseTurnOutput broadcasts turn_updated + session_updated
+    const dummyReg = {
+      semaphore: { setOnChange: () => {}, acquire: async () => () => {}, snapshot: () => ({ active: 0, queued: 0, max: 2 }), getStats: () => ({ active: 0, queued: 0, max: 2 }) },
+      get: () => ({ id: "muse", label: "Muse", description: "", protocol: "fake", supportsResume: true, checkAvailability: async () => ({ available: true }) }),
+      list: () => [],
+      has: () => true,
+    };
+    const mgr = new AgentSessionManager(dummyReg, repo, undefined, undefined, () => ({ apiKey: "", globalSystemPrompt: "" }));
+    mgr.subscribe((ev) => events.push(ev));
+    const mgrRes = mgr.applyLateMuseTurnOutput({
+      accountId: "acc-anchor",
+      studioSessionId: sess.id,
+      studioTurnId: turn.id,
+      threadId: "tid-1",
+      assistants: [{ id: "a-4", text: "Bubble 4 via manager", fingerprint: "fp-a4" }],
+      mediaItems: [],
+    });
+    assert.equal(mgrRes.ok, true);
+    assert.equal(mgrRes.changed, true);
+    assert.ok(events.some((e) => e.type === "turn_updated" && e.turnId === turn.id && e.revision === 4));
+    assert.ok(events.some((e) => e.type === "session_updated" && e.sessionId === sess.id));
+
+    // Ownership mismatch rejected without mutating legitimate owner's turn or DB anchor
+    const badRes = mgr.applyLateMuseTurnOutput({
+      accountId: "acc-other",
+      studioSessionId: sess.id,
+      studioTurnId: turn.id,
+      threadId: "tid-1",
+      assistants: [{ id: "a-5", text: "Spoof", fingerprint: "fp-a5" }],
+      mediaItems: [],
+    });
+    assert.equal(badRes.ok, false);
+    assert.ok(!repo.getSessionWithTurns(sess.id).turns[0].text.includes("Spoof"));
+    assert.ok(repo.getActiveMuseTurnAnchor(turn.id));
+
+    // Compaction deactivation
+    assert.ok(repo.upsertMuseTurnAnchor({
+      studioTurnId: turn.id,
+      accountId: "acc-anchor",
+      studioSessionId: sess.id,
+      threadId: "tid-1",
+    }));
+    repo.setSessionCompaction(sess.id, { summary: "compacted", handoverKind: "compact", compactedUpToSeq: 1 });
+    assert.equal(repo.getActiveMuseTurnAnchor(turn.id), null);
+
+    // Account invalidation deactivation
+    repo.updateSession(sess.id, {
+      externalSessionId: "tid-1",
+      externalSessionAdapterId: "muse",
+      externalSessionAccountId: "acc-anchor",
+    });
+    assert.ok(repo.upsertMuseTurnAnchor({
+      studioTurnId: turn.id,
+      accountId: "acc-anchor",
+      studioSessionId: sess.id,
+      threadId: "tid-1",
+    }));
+    repo.invalidateExternalSessionsForAccount("muse", "acc-anchor");
+    assert.equal(repo.getActiveMuseTurnAnchor(turn.id), null);
+
+    // Revert (deleteTurnsFromSeq) deletes anchor
+    repo.updateSession(sess.id, {
+      externalSessionId: "tid-1",
+      externalSessionAdapterId: "muse",
+      externalSessionAccountId: "acc-anchor",
+    });
+    assert.ok(repo.upsertMuseTurnAnchor({
+      studioTurnId: turn.id,
+      accountId: "acc-anchor",
+      studioSessionId: sess.id,
+      threadId: "tid-1",
+    }));
+    repo.deleteTurnsFromSeq(sess.id, turn.seq);
+    assert.equal(repo.getActiveMuseTurnAnchor(turn.id), null);
+
+    // --- C1 unfinishedBgWork cross-thread block + H6 closed non-clean secret redaction ---
+    const configDir = path.join(dir, "cfg");
+    mkdirSync(configDir, { recursive: true });
+    let lastCapturedPrompt = "";
+    let nextUnfinishedBg = true;
+    const lateSaved = [];
+    let titleCallbackFired = 0;
+    const statuses = [];
+    let cleanMcpDuringCrossThread = null;
+    let svcRef = null;
+    let cleanAcc = null;
+    let nonCleanAcc = null;
+    const fakeTransport = {
+      isConnected: () => true,
+      getStageDir: () => null,
+      reload: async () => {},
+      test: async () => ({ ok: true }),
+      close: async () => {},
+      runTurn: async (req, cb) => {
+        lastCapturedPrompt = req.prompt;
+        cb.onThread?.(req.threadId || "tid-A", "chrome-cdp");
+        cb.onSendStarted?.({ threadId: req.threadId || "tid-A", vmId: "chrome-cdp" });
+        cb.onUserMessageAck?.({ threadId: req.threadId || "tid-A", messageId: "u-ack", vmId: "chrome-cdp", confirmed: true });
+        if (req.threadId === "tid-B" && svcRef && cleanAcc) {
+          // Probe clean-mode MCP admission while Turn B runs on a different thread during unfinishedBgWork
+          const app = new Hono();
+          app.all("/muse-mcp", (c) => svcRef.handleMcpRequest(c));
+          const accTok = svcRef.store.getOrCreateAccountMcpToken(cleanAcc.id);
+          const r = await app.request(`http://127.0.0.1/muse-mcp?account=${encodeURIComponent(cleanAcc.id)}&clean=1`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              host: "127.0.0.1",
+              authorization: `Bearer ${accTok}`,
+            },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "tools/call",
+              params: { name: "studio_get_context", arguments: {} },
+            }),
+          });
+          cleanMcpDuringCrossThread = await r.json();
+        }
+        return { threadId: req.threadId || "tid-A", text: "ok", unfinishedBgWork: nextUnfinishedBg };
+      },
+    };
+    const svc = new MuseService({
+      configDir,
+      sf: { fsRequest: async () => ({ ok: true }) },
+      getStoredConfig: () => makeBaseStored({ museAccounts: [] }),
+      lifecycleHooks: {
+        onLateAssistantTurnContent: (inp) => {
+          lateSaved.push(inp);
+          return { ok: true, changed: true, acceptedMediaKeys: [] };
+        },
+      },
+      transportFactory: () => fakeTransport,
+    });
+    svcRef = svc;
+    cleanAcc = svc.store.createAccount({
+      label: "CleanAcc",
+      transport: "chrome-cdp",
+      cleanMessageMode: true,
+      cdpUrl: "http://127.0.0.1:9222",
+    });
+    nonCleanAcc = svc.store.createAccount({
+      label: "NonCleanAcc",
+      transport: "python-worker",
+      cleanMessageMode: false,
+      cookie: "sessionid=mock_cookie_123456",
+    });
+
+    // C1: Turn A sets unfinishedBgWork on tid-A
+    const resA = await svc.runTurn({
+      accountId: cleanAcc.id,
+      sessionId: "s-a",
+      turnId: "t-a",
+      turnSeq: 1,
+      node: "node-1",
+      base: "anchor-proj",
+      workDir: dir,
+      signal: new AbortController().signal,
+      externalSessionId: "tid-A",
+      prompt: "turn A",
+      writable: true,
+      emit: () => {},
+    });
+    assert.equal(resA.unfinishedBgWork, true);
+
+    // Turn B on different thread tid-B must block clean-mode MCP lease & emit warning
+    nextUnfinishedBg = false;
+    await svc.runTurn({
+      accountId: cleanAcc.id,
+      sessionId: "s-b",
+      turnId: "t-b",
+      turnSeq: 1,
+      node: "node-1",
+      base: "anchor-proj",
+      workDir: dir,
+      signal: new AbortController().signal,
+      externalSessionId: "tid-B",
+      prompt: "turn B",
+      writable: true,
+      emit: (ev) => { if (ev.type === "status") statuses.push(ev.message); },
+    });
+    assert.ok(statuses.some((m) => /tạm khóa MCP/i.test(m)));
+    assert.match(JSON.stringify(cleanMcpDuringCrossThread), /No active K Studio Muse turn\/lease/i);
+
+    // H6: Non-clean turn token stays redacted in late bubble output & stray [[STUDIO_TITLE]] is stripped
+    await svc.runTurn({
+      accountId: nonCleanAcc.id,
+      sessionId: "s-nc",
+      turnId: "t-nc",
+      turnSeq: 1,
+      node: "node-1",
+      base: "anchor-proj",
+      workDir: dir,
+      signal: new AbortController().signal,
+      externalSessionId: "tid-nc",
+      prompt: "turn nc",
+      requestSessionTitle: true,
+      onSessionTitle: () => { titleCallbackFired += 1; return true; },
+      emit: () => {},
+    });
+    const mToken = lastCapturedPrompt.match(/leaseToken:\s*([A-Za-z0-9_-]+)/);
+    assert.ok(mToken && mToken[1].length >= 6);
+    const closedToken = mToken[1];
+    titleCallbackFired = 0;
+    const lateRes = await svc.handleLateAssistantBubbles(nonCleanAcc.id, {
+      accountId: nonCleanAcc.id,
+      studioSessionId: "s-nc",
+      studioTurnId: "t-nc",
+      threadId: "tid-nc",
+      sentUserMsgId: "u-nc",
+      museTurnId: "mt-nc",
+      assistants: [
+        {
+          id: "a-late-nc",
+          text: `[[STUDIO_TITLE: Sneaky Title]]\nLeaked token: ${closedToken}`,
+          fingerprint: "fp-late-nc",
+        },
+      ],
+      media: [],
+      turnReqId: "late-nc",
+      signal: new AbortController().signal,
+      isStillValid: () => true,
+    });
+    assert.equal(lateRes.ok, true);
+    assert.equal(titleCallbackFired, 0);
+    assert.equal(lateSaved.length, 1);
+    assert.ok(!lateSaved[0].assistants[0].text.includes(closedToken));
+    assert.match(lateSaved[0].assistants[0].text, /\[REDACTED_MUSE_LEASE\]/);
+    assert.ok(!lateSaved[0].assistants[0].text.includes("STUDIO_TITLE"));
+
+    // rotateToken clears recentTurnSecrets
+    svc.rotateToken();
+    assert.ok(!svc.getActiveEphemeralSecrets().some((e) => e.value === closedToken));
+    await svc.closeAll();
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+

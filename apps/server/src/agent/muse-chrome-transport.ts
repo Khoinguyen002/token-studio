@@ -29,6 +29,13 @@ const DEFAULT_SETTLE_QUIET_MS = 900;
 const DEFAULT_MCP_COOLDOWN_MS = 2_000;
 const DEFAULT_BG_TASK_COOLDOWN_MS = 5_000;
 const DEFAULT_BG_TASK_MAX_WAIT_MS = 180_000;
+const DEFAULT_BG_DISCOVERY_GRACE_MS = 7_500;
+const DEFAULT_GOAL_ACTIVITY_MAX_WAIT_MS = 300_000;
+const DEFAULT_GOAL_ACTIVITY_HARD_CAP_MS = 600_000;
+const MAX_SETTLED_ANCHORS = 20;
+const MAX_IDLE_SYNC_RETRIES = 5;
+const IDLE_SYNC_BACKOFF_MS = [1_000, 2_000, 4_000, 8_000, 16_000];
+const MAX_ACTIVE_GOAL_KEYS = 64;
 const DEFAULT_PROMOTION_GRACE_MS = 4_000;
 const DEFAULT_POST_DISPATCH_ACK_TIMEOUT_MS = 15_000;
 const DEFAULT_IDLE_RELOAD_MS = 5 * 60_000;
@@ -82,6 +89,8 @@ export const MUSE_DOM_SELECTORS = {
   shellReady: '[data-hatch-shell-content-state="ready"]',
   connectionStatus: '[data-hatch-connection-status-announcer="true"]',
   attachmentImg: '[data-testid="hatch-chat-attachment-presentation-image"] img',
+  statusPanel: '[data-testid="hatch-status-panel-sliding-surface"]',
+  browserTaskBannerHost: '[data-testid="hatch-browser-task-banner-host"]',
 } as const;
 
 export class MuseChromeCheckpointError extends Error {
@@ -139,6 +148,60 @@ export interface SidebarRowSummary {
   sig: string;
 }
 
+export interface SettledMuseTurnAnchor {
+  accountId: string;
+  studioSessionId: string;
+  studioTurnId: string;
+  threadId: string;
+  sentUserMsgId: string | null;
+  museTurnId: string | null;
+  syncedAssistantIds: string[];
+  assistantFingerprints: Record<string, string>;
+  syncedMediaKeys: string[];
+  syncedMediaBytes: number;
+}
+
+export interface MuseTurnAnchorCandidate {
+  threadId: string;
+  sentUserMsgId: string | null;
+  museTurnId: string | null;
+  syncedAssistantIds: string[];
+  assistantFingerprints: Record<string, string>;
+  syncedMediaKeys: string[];
+  syncedMediaBytes: number;
+}
+
+export interface MuseLateAssistantMediaCandidate {
+  src: string;
+  item: MuseMediaItem;
+}
+
+export interface MuseLateAssistantSyncPayload {
+  accountId: string;
+  studioSessionId: string;
+  studioTurnId: string;
+  threadId: string;
+  sentUserMsgId: string | null;
+  museTurnId: string | null;
+  assistants: Array<{
+    id: string;
+    text: string;
+    fingerprint: string;
+    isBgTask?: boolean;
+    bgTaskState?: "working" | "terminal" | null;
+  }>;
+  media: MuseLateAssistantMediaCandidate[];
+  turnReqId: string;
+  signal: AbortSignal;
+  isStillValid: () => boolean;
+}
+
+export interface MuseLateAssistantSyncResult {
+  acceptedMediaSrcs?: string[];
+  retryable?: boolean;
+  ok?: boolean;
+}
+
 export interface ChromeCdpMuseTransportOptions {
   cdpUrl: string;
   accountId: string;
@@ -149,10 +212,20 @@ export interface ChromeCdpMuseTransportOptions {
     reason?: string | null;
     lastEventAt?: number;
   }) => void;
+  onLateAssistantBubbles?: (
+    payload: MuseLateAssistantSyncPayload,
+  ) => Promise<MuseLateAssistantSyncResult | void>;
+  loadPersistedAnchor?: (opts: {
+    accountId: string;
+    threadId: string;
+  }) => SettledMuseTurnAnchor | null | Promise<SettledMuseTurnAnchor | null>;
   settleQuietMs?: number;
   mcpPostToolCooldownMs?: number;
   bgTaskPostCooldownMs?: number;
   bgTaskMaxWaitMs?: number;
+  bgTaskDiscoveryGraceMs?: number;
+  goalActivityMaxWaitMs?: number;
+  goalActivityHardCapMs?: number;
   promotionGraceMs?: number;
   postDispatchAckTimeoutMs?: number;
   idleReloadMs?: number;
@@ -203,6 +276,10 @@ export interface MuseDomSnapshot {
   unreadCount: number;
   sidebarRows?: SidebarRowSummary[];
   switcherUnread?: boolean;
+  statusPanelOpen?: boolean;
+  activeGoalKeys?: string[];
+  activeGoalProgressSig?: string;
+  hasBrowserBanner?: boolean;
   userItems: DomUserItem[];
   assistantItems: DomAssistantItem[];
 }
@@ -413,6 +490,15 @@ function parseAndValidateDomSnapshot(
       });
     }
   }
+  const activeGoalKeys = Array.isArray(o.activeGoalKeys)
+    ? o.activeGoalKeys
+        .filter((s): s is string => typeof s === "string" && s.length > 0 && s.length <= 200)
+        .slice(0, MAX_ACTIVE_GOAL_KEYS)
+    : undefined;
+  const activeGoalProgressSig =
+    typeof o.activeGoalProgressSig === "string"
+      ? o.activeGoalProgressSig.slice(0, 200)
+      : undefined;
   return {
     bridgeToken: typeof o.bridgeToken === "string" ? o.bridgeToken : undefined,
     url: o.url,
@@ -426,24 +512,17 @@ function parseAndValidateDomSnapshot(
     unreadCount: typeof o.unreadCount === "number" && Number.isFinite(o.unreadCount) ? o.unreadCount : 0,
     ...(sidebarRows !== undefined ? { sidebarRows } : {}),
     ...(typeof o.switcherUnread === "boolean" ? { switcherUnread: o.switcherUnread } : {}),
+    ...(typeof o.statusPanelOpen === "boolean" ? { statusPanelOpen: o.statusPanelOpen } : {}),
+    ...(activeGoalKeys !== undefined ? { activeGoalKeys } : {}),
+    ...(activeGoalProgressSig !== undefined ? { activeGoalProgressSig } : {}),
+    ...(typeof o.hasBrowserBanner === "boolean" ? { hasBrowserBanner: o.hasBrowserBanner } : {}),
     userItems,
     assistantItems,
   };
 }
 
-function buildBridgeInstallScript(bindingName: string, bridgeToken: string): string {
-  const cfg = JSON.stringify({
-    bindingName,
-    bridgeToken,
-    throttleMs: BRIDGE_THROTTLE_MS,
-    selectors: MUSE_DOM_SELECTORS,
-  });
-  return `(() => {
-    const CFG = ${cfg};
-    const SEL = CFG.selectors;
-    if (typeof window.__kstudio_muse_bridge_cleanup === "function") {
-      try { window.__kstudio_muse_bridge_cleanup(); } catch {}
-    }
+function buildDomSharedHelpersJs(): string {
+  return `
 
     const KNOWN_CODE_LANGS = new Set([
       "json","js","javascript","ts","typescript","tsx","jsx","py","python",
@@ -913,6 +992,135 @@ function buildBridgeInstallScript(bindingName: string, bridgeToken: string): str
       return null;
     };
 
+    const isItemStreaming = (el) => el.querySelectorAll('[data-hatch-markdown-streaming="true"]').length > 0;
+
+    const collectActiveGoals = () => {
+      const panel = document.querySelector(SEL.statusPanel);
+      const bannerHost = document.querySelector(SEL.browserTaskBannerHost);
+      const hasBrowserBanner = Boolean(
+        bannerHost &&
+          ((bannerHost.children && bannerHost.children.length > 0) ||
+            String(bannerHost.textContent || "").trim().length > 0),
+      );
+      if (!panel) {
+        return {
+          statusPanelOpen: false,
+          activeGoalKeys: [],
+          activeGoalProgressSig: "",
+          hasBrowserBanner,
+        };
+      }
+      const keySet = new Set();
+      const progressParts = [];
+      const addGoal = (key, progress) => {
+        const cleanKey = String(key || "").trim().slice(0, 200);
+        if (!cleanKey) return;
+        keySet.add(cleanKey);
+        if (progressParts.length < 32) {
+          progressParts.push(cleanKey + "=" + String(progress || "").trim().slice(0, 80));
+        }
+      };
+      try {
+        const nodes = [panel, ...Array.from(panel.querySelectorAll("*")).slice(0, 400)];
+        for (const n of nodes) {
+          if (!n || typeof n !== "object") continue;
+          const ownKeys = Object.keys(n);
+          for (const k of ownKeys) {
+            if (!k.startsWith("__reactProps$") && !k.startsWith("__reactFiber$")) continue;
+            const val = n[k];
+            let action = null;
+            if (k.startsWith("__reactProps$") && val && typeof val === "object") {
+              action = val.action || null;
+            } else if (val && typeof val === "object") {
+              const mp = val.memoizedProps;
+              action = mp && typeof mp === "object" ? mp.action || null : null;
+            }
+            if (
+              action &&
+              typeof action === "object" &&
+              action.type === "goal" &&
+              (action.status === "pending" || action.status === "running" || action.status === "working")
+            ) {
+              const details = action.details && typeof action.details === "object" ? action.details : {};
+              const key =
+                action.message_id ||
+                action.id ||
+                (details.activity_thread_agent_id ? "goal-agent:" + details.activity_thread_agent_id : "");
+              if (key) {
+                addGoal(key, String(action.status || "") + ":" + String(details.goal_action_count ?? ""));
+              }
+            }
+          }
+        }
+      } catch {}
+      try {
+        const stopBtns = Array.from(panel.querySelectorAll('button[aria-label="Stop task"]'));
+        for (let i = 0; i < stopBtns.length; i++) {
+          const btn = stopBtns[i];
+          const rawRow = btn.closest ? btn.closest('[data-testid], li, [role="listitem"], [data-message-id]') : null;
+          const row = rawRow && rawRow !== panel ? rawRow : null;
+          const attrId =
+            row && typeof row.getAttribute === "function"
+              ? row.getAttribute("data-message-id") ||
+                row.getAttribute("data-goal-id") ||
+                row.getAttribute("data-testid")
+              : "";
+          const safeAttrId =
+            attrId && attrId !== "hatch-status-panel-sliding-surface" ? attrId : "";
+          const rowId = safeAttrId || ("dom-stop-task:" + i);
+          const rowTxt = String((row && row.textContent) || btn.parentElement?.textContent || "")
+            .replace(/\\s+/g, " ")
+            .trim()
+            .slice(0, 80);
+          if (keySet.size === 0 || Boolean(safeAttrId)) {
+            addGoal(rowId, rowTxt);
+          }
+        }
+        if (keySet.size === 0) {
+          const pendingEls = Array.from(
+            panel.querySelectorAll(
+              '[data-goal-status="pending"], [data-goal-status="working"], [src*="ic-compose_agentic"], [data-animation*="ic-compose_agentic"]',
+            ),
+          );
+          if (pendingEls.length > 0) {
+            const pTxt = String(panel.textContent || "").replace(/\\s+/g, " ").trim().slice(0, 120);
+            addGoal("dom-panel-pending", pendingEls.length + ":" + pTxt);
+          }
+        }
+      } catch {}
+      const activeGoalKeys = Array.from(keySet).sort().slice(0, ${MAX_ACTIVE_GOAL_KEYS});
+      progressParts.sort();
+      const rawProg = progressParts.join("|");
+      let h = 2166136261;
+      for (let i = 0; i < rawProg.length; i++) {
+        h ^= rawProg.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+      }
+      const activeGoalProgressSig = rawProg ? (activeGoalKeys.length + ":" + (h >>> 0).toString(16).padStart(8, "0")) : "";
+      return {
+        statusPanelOpen: true,
+        activeGoalKeys,
+        activeGoalProgressSig,
+        hasBrowserBanner,
+      };
+    };`;
+}
+
+function buildBridgeInstallScript(bindingName: string, bridgeToken: string): string {
+  const cfg = JSON.stringify({
+    bindingName,
+    bridgeToken,
+    throttleMs: BRIDGE_THROTTLE_MS,
+    selectors: MUSE_DOM_SELECTORS,
+  });
+  return `(() => {
+    const CFG = ${cfg};
+    const SEL = CFG.selectors;
+    if (typeof window.__kstudio_muse_bridge_cleanup === "function") {
+      try { window.__kstudio_muse_bridge_cleanup(); } catch {}
+    }
+    ${buildDomSharedHelpersJs()}
+
     const hashNorm = (norm) => {
       let h1 = 0x811c9dc5;
       let h2 = 5381;
@@ -969,8 +1177,6 @@ function buildBridgeInstallScript(bindingName: string, bridgeToken: string): str
         };
       }
     };
-
-    const isItemStreaming = (el) => el.querySelectorAll('[data-hatch-markdown-streaming="true"]').length > 0;
 
     const takeSnapshot = () => {
       const pathname = location.pathname || "/";
@@ -1034,6 +1240,7 @@ function buildBridgeInstallScript(bindingName: string, bridgeToken: string): str
         sig: hashText(el.innerText || el.textContent || ""),
       }));
       const switcherUnread = Boolean(document.querySelector('[data-testid="hatch-chat-switcher-unread-indicator"]'));
+      const goalInfo = collectActiveGoals();
       return {
         bridgeToken: CFG.bridgeToken,
         url: location.href,
@@ -1047,6 +1254,10 @@ function buildBridgeInstallScript(bindingName: string, bridgeToken: string): str
         unreadCount: unreadEls.length,
         sidebarRows,
         switcherUnread,
+        statusPanelOpen: goalInfo.statusPanelOpen,
+        activeGoalKeys: goalInfo.activeGoalKeys,
+        activeGoalProgressSig: goalInfo.activeGoalProgressSig,
+        hasBrowserBanner: goalInfo.hasBrowserBanner,
         userItems,
         assistantItems,
       };
@@ -1107,10 +1318,13 @@ interface IdleDomSnapshot {
   bridgeToken?: string;
   url: string;
   path: string;
+  threadId: string | null;
   hasLogin: boolean;
   sidebarRows: SidebarRowSummary[];
   switcherUnread: boolean;
   mainUserIds: string[];
+  userItems: Array<{ id: string; busy: boolean; domIndex?: number }>;
+  assistantItems: DomAssistantItem[];
 }
 
 function parseAndValidateIdleSnapshot(
@@ -1152,14 +1366,63 @@ function parseAndValidateIdleSnapshot(
   const mainUserIds = Array.isArray(o.mainUserIds)
     ? o.mainUserIds.filter((s): s is string => typeof s === "string" && s.length > 0 && s.length <= 200)
     : [];
+  const userItems: Array<{ id: string; busy: boolean; domIndex?: number }> = [];
+  if (Array.isArray(o.userItems)) {
+    for (const rawUser of o.userItems) {
+      if (!rawUser || typeof rawUser !== "object") continue;
+      const u = rawUser as Record<string, unknown>;
+      if (typeof u.id !== "string" || !u.id || u.id.length > 200) continue;
+      const domIndex =
+        typeof u.domIndex === "number" && Number.isInteger(u.domIndex) && u.domIndex >= 0
+          ? u.domIndex
+          : undefined;
+      userItems.push({
+        id: u.id,
+        busy: Boolean(u.busy),
+        ...(domIndex !== undefined ? { domIndex } : {}),
+      });
+    }
+  }
+  const assistantItems: DomAssistantItem[] = [];
+  if (Array.isArray(o.assistantItems)) {
+    for (const rawAsst of o.assistantItems) {
+      if (!rawAsst || typeof rawAsst !== "object") continue;
+      const a = rawAsst as Record<string, unknown>;
+      if (typeof a.id !== "string" || !a.id || a.id.length > 200) continue;
+      const domIndex =
+        typeof a.domIndex === "number" && Number.isInteger(a.domIndex) && a.domIndex >= 0
+          ? a.domIndex
+          : undefined;
+      const bgTaskState =
+        a.bgTaskState === "working" || a.bgTaskState === "terminal" || a.bgTaskState === null
+          ? a.bgTaskState
+          : undefined;
+      assistantItems.push({
+        id: a.id,
+        turnId: typeof a.turnId === "string" ? a.turnId : null,
+        busy: Boolean(a.busy),
+        streaming: Boolean(a.streaming),
+        ...(typeof a.isBgTask === "boolean" ? { isBgTask: a.isBgTask } : {}),
+        ...(bgTaskState !== undefined ? { bgTaskState } : {}),
+        ...(domIndex !== undefined ? { domIndex } : {}),
+        markdown: typeof a.markdown === "string" ? a.markdown : "",
+        imageSrcs: Array.isArray(a.imageSrcs)
+          ? a.imageSrcs.filter((s): s is string => typeof s === "string")
+          : [],
+      });
+    }
+  }
   return {
     bridgeToken: expectedToken,
     url: o.url,
     path: o.path,
+    threadId: typeof o.threadId === "string" ? o.threadId : parseThreadIdFromPath(o.path),
     hasLogin: Boolean(o.hasLogin),
     sidebarRows,
     switcherUnread: Boolean(o.switcherUnread),
     mainUserIds,
+    userItems,
+    assistantItems,
   };
 }
 
@@ -1169,12 +1432,15 @@ function buildIdleWatchInstallScript(bindingName: string, bridgeToken: string): 
     bridgeToken,
     throttleMs: IDLE_WATCH_THROTTLE_MS,
     maxRows: MAX_SIDEBAR_ROWS,
+    selectors: MUSE_DOM_SELECTORS,
   });
   return `(() => {
     const CFG = ${cfg};
+    const SEL = CFG.selectors;
     if (typeof window.__kstudio_idle_watch_cleanup === "function") {
       try { window.__kstudio_idle_watch_cleanup(); } catch {}
     }
+    ${buildDomSharedHelpersJs()}
     const hashText = (s) => {
       let h = 2166136261;
       const str = String(s || "").replace(/\\s+/g, " ").trim().toLowerCase();
@@ -1186,6 +1452,8 @@ function buildIdleWatchInstallScript(bindingName: string, bridgeToken: string): 
     };
     const takeIdleSnapshot = () => {
       const pathname = location.pathname || "/";
+      const tm = pathname.match(/^\\/thread\\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\\/|$)/i);
+      const threadId = tm ? tm[1] : null;
       const hasLogin = Array.from(document.querySelectorAll("button, a")).some((el) => {
         const t = (el.textContent || "").trim();
         return /^(log in|sign in|create an account)$/i.test(t) || /log in or create an account/i.test(t);
@@ -1205,14 +1473,57 @@ function buildIdleWatchInstallScript(bindingName: string, bridgeToken: string): 
               .map((el) => (typeof el.getAttribute === "function" ? el.getAttribute("data-message-id") : "") || "")
               .filter(Boolean)
           : [];
+      const userItems = [];
+      const assistantItems = [];
+      if (threadId) {
+        const msgEls = Array.from(document.querySelectorAll(SEL.messageItem));
+        let lastUserIdx = -1;
+        for (let i = 0; i < msgEls.length; i++) {
+          const el = msgEls[i];
+          const role = el.getAttribute("data-message-role") || "";
+          if (role === "user") {
+            lastUserIdx = i;
+            const id = el.getAttribute("data-message-id") || "";
+            if (id) userItems.push({ id, busy: isAriaBusy(el), domIndex: i });
+          }
+        }
+        if (lastUserIdx >= 0) {
+          for (let i = lastUserIdx + 1; i < msgEls.length; i++) {
+            const el = msgEls[i];
+            const role = el.getAttribute("data-message-role") || "";
+            if (role !== "assistant") continue;
+            const id = el.getAttribute("data-message-id") || "";
+            if (!id) continue;
+            const bgTaskState = classifyBackgroundTask(el, "assistant");
+            const busy = isAriaBusy(el) || bgTaskState === "working";
+            const streaming = isItemStreaming(el);
+            const isBgTask = id.startsWith("browser-task:") || bgTaskState !== null;
+            const canExtract = !busy && !streaming && !isBgTask;
+            assistantItems.push({
+              id,
+              turnId: el.getAttribute("data-message-turn-id") || null,
+              busy,
+              streaming,
+              isBgTask,
+              bgTaskState,
+              domIndex: i,
+              markdown: canExtract ? extractMarkdown(el) : "",
+              imageSrcs: canExtract ? extractImages(el) : [],
+            });
+          }
+        }
+      }
       return {
         bridgeToken: CFG.bridgeToken,
         url: location.href,
         path: pathname,
+        threadId,
         hasLogin,
         sidebarRows,
         switcherUnread,
         mainUserIds,
+        userItems,
+        assistantItems,
       };
     };
     window.__kstudio_idle_watch_snapshot = takeIdleSnapshot;
@@ -1240,7 +1551,14 @@ function buildIdleWatchInstallScript(bindingName: string, bridgeToken: string): 
       subtree: true,
       characterData: true,
       attributes: true,
-      attributeFilter: ["aria-current", "data-testid"],
+      attributeFilter: [
+        "aria-current",
+        "data-testid",
+        "aria-busy",
+        "data-hatch-markdown-streaming",
+        "data-message-id",
+        "data-message-role",
+      ],
     });
     window.__kstudio_idle_watch_cleanup = () => {
       observer.disconnect();
@@ -1253,6 +1571,118 @@ function buildIdleWatchInstallScript(bindingName: string, bridgeToken: string): 
     };
     return takeIdleSnapshot();
   })()`;
+}
+
+function hashAssistantMarkdown(text: string): string {
+  return crypto.createHash("sha256").update(text.trim()).digest("hex").slice(0, 16);
+}
+
+export interface LateAssistantSelectionResult {
+  matchedAnchor: boolean;
+  hasForeignUser: boolean;
+  anyWorking: boolean;
+  museTurnId: string | null;
+  assistants: Array<{
+    id: string;
+    text: string;
+    fingerprint: string;
+    isBgTask?: boolean;
+    bgTaskState?: "working" | "terminal" | null;
+    imageSrcs: string[];
+  }>;
+  newMediaSrcs: string[];
+}
+
+export function selectLateAssistantItems(
+  anchor: SettledMuseTurnAnchor,
+  snap: {
+    threadId: string | null;
+    userItems: Array<{ id: string; busy?: boolean; domIndex?: number }>;
+    assistantItems: DomAssistantItem[];
+  },
+): LateAssistantSelectionResult {
+  const empty: LateAssistantSelectionResult = {
+    matchedAnchor: false,
+    hasForeignUser: false,
+    anyWorking: false,
+    museTurnId: anchor.museTurnId,
+    assistants: [],
+    newMediaSrcs: [],
+  };
+  if (!snap.threadId || snap.threadId !== anchor.threadId) return empty;
+  if (!anchor.sentUserMsgId && !anchor.museTurnId) return empty;
+
+  let sentUserDomIndex = -1;
+  if (anchor.sentUserMsgId) {
+    const sentUser = snap.userItems.find((u) => u.id === anchor.sentUserMsgId);
+    if (!sentUser || typeof sentUser.domIndex !== "number") {
+      return empty;
+    }
+    sentUserDomIndex = sentUser.domIndex;
+    const hasForeignUser = snap.userItems.some(
+      (u) => u.id !== anchor.sentUserMsgId && typeof u.domIndex === "number" && u.domIndex > sentUserDomIndex,
+    );
+    if (hasForeignUser) {
+      return { ...empty, matchedAnchor: true, hasForeignUser: true };
+    }
+  }
+
+  let anyWorking = false;
+  let inferredMuseTurnId = anchor.museTurnId;
+  const syncedMediaSet = new Set(anchor.syncedMediaKeys);
+  const assistants: LateAssistantSelectionResult["assistants"] = [];
+  const newMediaSrcs: string[] = [];
+  const seenSrcs = new Set<string>();
+
+  for (const a of snap.assistantItems) {
+    if (sentUserDomIndex >= 0 && typeof a.domIndex === "number" && a.domIndex <= sentUserDomIndex) {
+      continue;
+    }
+    if (anchor.museTurnId && a.turnId && a.turnId !== anchor.museTurnId) {
+      continue;
+    }
+    if (!anchor.sentUserMsgId && anchor.museTurnId && a.turnId !== anchor.museTurnId) {
+      continue;
+    }
+    if (a.busy || a.streaming || a.bgTaskState === "working") {
+      anyWorking = true;
+      continue;
+    }
+    if (a.isBgTask) continue;
+    if (!inferredMuseTurnId && a.turnId) {
+      inferredMuseTurnId = a.turnId;
+    }
+    const cleanText = a.markdown.trim();
+    const fp = cleanText ? hashAssistantMarkdown(cleanText) : "";
+    const prevFp = anchor.assistantFingerprints[a.id];
+    const textChanged = Boolean(cleanText) && prevFp !== fp;
+    const freshSrcs = a.imageSrcs.filter(
+      (src) => !syncedMediaSet.has(src) && !seenSrcs.has(src) && isAllowedMediaSrc(src),
+    );
+    for (const src of freshSrcs) {
+      seenSrcs.add(src);
+      newMediaSrcs.push(src);
+    }
+    if (textChanged || freshSrcs.length > 0) {
+      assistants.push({
+        id: a.id,
+        text: cleanText,
+        fingerprint: fp,
+        isBgTask: a.isBgTask,
+        bgTaskState: a.bgTaskState,
+        imageSrcs: freshSrcs,
+      });
+    }
+  }
+
+  return {
+    matchedAnchor: true,
+    hasForeignUser: false,
+    anyWorking,
+    museTurnId: inferredMuseTurnId,
+    assistants,
+    newMediaSrcs,
+  };
 }
 
 function addBoundedSeenKey(set: Set<string>, key: string): void {
@@ -1271,6 +1701,7 @@ export function detectSidebarIntrusion(
     isCreatingNewThread: boolean;
     pendingNewThreadExpired?: boolean;
     isIdle: boolean;
+    suppressTopChangedForAnchoredLateReply?: boolean;
     seenEventKeys: Set<string>;
   },
 ): MuseChromeForeignActivityEvent[] {
@@ -1363,6 +1794,9 @@ export function detectSidebarIntrusion(
             details: { idx: r.idx, sig: r.sig, hasUnread: true },
           });
         } else {
+          if (opts.isIdle && opts.suppressTopChangedForAnchoredLateReply && r.isCurrent) {
+            continue;
+          }
           emit(`unread:top-changed:${r.sig}`, {
             kind: "unread_indicator",
             severity: "suspect",
@@ -1972,10 +2406,20 @@ export class ChromeCdpMuseTransport implements MuseTransport {
     reason?: string | null;
     lastEventAt?: number;
   }) => void;
+  private readonly onLateAssistantBubbles?: (
+    payload: MuseLateAssistantSyncPayload,
+  ) => Promise<MuseLateAssistantSyncResult | void>;
+  private readonly loadPersistedAnchor?: (opts: {
+    accountId: string;
+    threadId: string;
+  }) => SettledMuseTurnAnchor | null | Promise<SettledMuseTurnAnchor | null>;
   private readonly settleQuietMs: number;
   private readonly mcpPostToolCooldownMs: number;
   private readonly bgTaskPostCooldownMs: number;
   private readonly bgTaskMaxWaitMs: number;
+  private readonly bgTaskDiscoveryGraceMs: number;
+  private readonly goalActivityMaxWaitMs: number;
+  private readonly goalActivityHardCapMs: number;
   private readonly promotionGraceMs: number;
   private readonly postDispatchAckTimeoutMs: number;
   private readonly idleReloadMs: number;
@@ -2030,6 +2474,19 @@ export class ChromeCdpMuseTransport implements MuseTransport {
     path: string;
   } | null = null;
   private idleSeenKeys = new Set<string>();
+  private readonly settledAnchors = new Map<string, SettledMuseTurnAnchor>();
+  private lastIdleSnap: IdleDomSnapshot | null = null;
+  private idleSyncEpoch = 0;
+  private activeIdleSync: {
+    epoch: number;
+    studioTurnId: string;
+    threadId: string;
+    studioSessionId: string;
+    controller: AbortController;
+    promise: Promise<void>;
+  } | null = null;
+  private idleSyncRetryTimer: NodeJS.Timeout | null = null;
+  private readonly idleSyncRetryCounts = new Map<string, number>();
 
   constructor(opts: ChromeCdpMuseTransportOptions) {
     this.cdpUrl = validateMuseCdpUrl(opts.cdpUrl);
@@ -2037,10 +2494,26 @@ export class ChromeCdpMuseTransport implements MuseTransport {
     this.explicitStageDir = opts.stageDir;
     this.onForeignActivity = opts.onForeignActivity;
     this.onWatchStatus = opts.onWatchStatus;
+    this.onLateAssistantBubbles = opts.onLateAssistantBubbles;
+    this.loadPersistedAnchor = opts.loadPersistedAnchor;
     this.settleQuietMs = opts.settleQuietMs ?? DEFAULT_SETTLE_QUIET_MS;
     this.mcpPostToolCooldownMs = opts.mcpPostToolCooldownMs ?? DEFAULT_MCP_COOLDOWN_MS;
     this.bgTaskPostCooldownMs = opts.bgTaskPostCooldownMs ?? DEFAULT_BG_TASK_COOLDOWN_MS;
     this.bgTaskMaxWaitMs = opts.bgTaskMaxWaitMs ?? DEFAULT_BG_TASK_MAX_WAIT_MS;
+    this.bgTaskDiscoveryGraceMs =
+      opts.bgTaskDiscoveryGraceMs !== undefined
+        ? Math.max(0, opts.bgTaskDiscoveryGraceMs)
+        : this.settleQuietMs >= 500
+          ? DEFAULT_BG_DISCOVERY_GRACE_MS
+          : 0;
+    this.goalActivityMaxWaitMs = Math.max(
+      0,
+      opts.goalActivityMaxWaitMs ?? DEFAULT_GOAL_ACTIVITY_MAX_WAIT_MS,
+    );
+    this.goalActivityHardCapMs = Math.max(
+      this.goalActivityMaxWaitMs,
+      opts.goalActivityHardCapMs ?? DEFAULT_GOAL_ACTIVITY_HARD_CAP_MS,
+    );
     this.promotionGraceMs = opts.promotionGraceMs ?? DEFAULT_PROMOTION_GRACE_MS;
     this.postDispatchAckTimeoutMs =
       opts.postDispatchAckTimeoutMs ?? DEFAULT_POST_DISPATCH_ACK_TIMEOUT_MS;
@@ -2182,10 +2655,337 @@ export class ChromeCdpMuseTransport implements MuseTransport {
     }
   }
 
+  private abortIdleSync(reason?: string): void {
+    this.idleSyncEpoch += 1;
+    if (this.idleSyncRetryTimer) {
+      clearTimeout(this.idleSyncRetryTimer);
+      this.idleSyncRetryTimer = null;
+    }
+    const active = this.activeIdleSync;
+    if (active && !active.controller.signal.aborted) {
+      active.controller.abort(new Error(reason ?? "Idle sync aborted"));
+    }
+  }
+
+  private cacheSettledAnchor(anchor: SettledMuseTurnAnchor): void {
+    this.settledAnchors.delete(anchor.threadId);
+    this.settledAnchors.set(anchor.threadId, {
+      ...anchor,
+      syncedAssistantIds: [...anchor.syncedAssistantIds],
+      assistantFingerprints: { ...anchor.assistantFingerprints },
+      syncedMediaKeys: [...anchor.syncedMediaKeys],
+    });
+    if (this.settledAnchors.size > MAX_SETTLED_ANCHORS) {
+      const oldest = this.settledAnchors.keys().next().value;
+      if (oldest !== undefined) this.settledAnchors.delete(oldest);
+    }
+  }
+
+  activateSettledTurnAnchor(anchor: SettledMuseTurnAnchor): void {
+    if (this.closed || !anchor.threadId || !anchor.studioTurnId) return;
+    this.cacheSettledAnchor(anchor);
+    this.idleSyncRetryCounts.delete(anchor.studioTurnId);
+    if (
+      this.idleWatchActive &&
+      !this.turnRunning &&
+      this.lastIdleSnap?.threadId === anchor.threadId
+    ) {
+      this.maybeTriggerIdleLateSync(this.lastIdleSnap);
+    }
+  }
+
+  invalidateSettledTurnAnchors(filter?: {
+    threadId?: string;
+    studioSessionId?: string;
+    studioTurnId?: string;
+    all?: true;
+  }): void {
+    const matchAll = !filter || filter.all === true;
+    const matches = (a: { threadId: string; studioSessionId: string; studioTurnId: string }) =>
+      matchAll ||
+      (filter.threadId !== undefined && a.threadId === filter.threadId) ||
+      (filter.studioSessionId !== undefined && a.studioSessionId === filter.studioSessionId) ||
+      (filter.studioTurnId !== undefined && a.studioTurnId === filter.studioTurnId);
+    for (const [tid, a] of this.settledAnchors) {
+      if (matches(a)) {
+        this.settledAnchors.delete(tid);
+        this.idleSyncRetryCounts.delete(a.studioTurnId);
+      }
+    }
+    if (this.activeIdleSync && matches(this.activeIdleSync)) {
+      this.abortIdleSync("Anchor invalidated");
+    }
+  }
+
+  private async resolveAnchorForThread(threadId: string): Promise<SettledMuseTurnAnchor | null> {
+    const cached = this.settledAnchors.get(threadId);
+    if (cached) return cached;
+    if (!this.loadPersistedAnchor) return null;
+    try {
+      const loaded = await this.loadPersistedAnchor({
+        accountId: this.accountId,
+        threadId,
+      });
+      if (loaded && loaded.threadId === threadId && loaded.accountId === this.accountId) {
+        this.cacheSettledAnchor(loaded);
+        return this.settledAnchors.get(threadId) ?? loaded;
+      }
+    } catch {
+      // ignore loader error; fail closed (no automatic sync)
+    }
+    return null;
+  }
+
+  private maybeTriggerIdleLateSync(snap: IdleDomSnapshot): void {
+    if (!this.onLateAssistantBubbles || this.closed || !this.idleWatchActive || this.turnRunning) {
+      return;
+    }
+    if (!snap.threadId) return;
+    const cached = this.settledAnchors.get(snap.threadId);
+    if (!cached) {
+      if (this.loadPersistedAnchor && snap.assistantItems.length > 0 && !this.activeIdleSync) {
+        const epoch = this.idleSyncEpoch;
+        const ownerGen = this.idleOwnerGen;
+        const threadId = snap.threadId;
+        void this.resolveAnchorForThread(threadId).then((loaded) => {
+          if (
+            !loaded ||
+            this.closed ||
+            this.turnRunning ||
+            !this.idleWatchActive ||
+            epoch !== this.idleSyncEpoch ||
+            ownerGen !== this.idleOwnerGen
+          ) {
+            return;
+          }
+          if (this.lastIdleSnap?.threadId === threadId) {
+            this.maybeTriggerIdleLateSync(this.lastIdleSnap);
+          }
+        });
+      }
+      return;
+    }
+    const selection = selectLateAssistantItems(cached, snap);
+    if (!selection.matchedAnchor) return;
+    if (selection.hasForeignUser) {
+      this.invalidateSettledTurnAnchors({
+        threadId: cached.threadId,
+        studioTurnId: cached.studioTurnId,
+      });
+      return;
+    }
+    if (selection.assistants.length === 0 && selection.newMediaSrcs.length === 0) {
+      return;
+    }
+    this.scheduleIdleLateSync(cached);
+  }
+
+  private scheduleIdleLateSync(anchor: SettledMuseTurnAnchor): void {
+    if (!this.onLateAssistantBubbles || this.closed || !this.idleWatchActive || this.turnRunning) {
+      return;
+    }
+    if (this.activeIdleSync) {
+      return;
+    }
+    const epoch = this.idleSyncEpoch;
+    const ownerGen = this.idleOwnerGen;
+    const controller = new AbortController();
+    const isStillValid = (): boolean =>
+      !this.closed &&
+      !this.turnRunning &&
+      this.idleWatchActive &&
+      epoch === this.idleSyncEpoch &&
+      ownerGen === this.idleOwnerGen &&
+      !controller.signal.aborted &&
+      this.settledAnchors.get(anchor.threadId)?.studioTurnId === anchor.studioTurnId;
+
+    const promise = (async () => {
+      const downloadedItems: MuseLateAssistantMediaCandidate[] = [];
+      const unlinkDownloaded = (excludeSrcs?: Set<string>) => {
+        for (const entry of downloadedItems) {
+          if (excludeSrcs?.has(entry.src)) continue;
+          try {
+            fs.unlinkSync(entry.item.tempPath);
+          } catch {}
+        }
+      };
+      try {
+        const snap = this.lastIdleSnap;
+        const curAnchor = this.settledAnchors.get(anchor.threadId);
+        if (!snap || !curAnchor || !isStillValid()) return;
+        const selection = selectLateAssistantItems(curAnchor, snap);
+        if (!selection.matchedAnchor || selection.hasForeignUser) {
+          if (selection.hasForeignUser) {
+            this.invalidateSettledTurnAnchors({
+              threadId: curAnchor.threadId,
+              studioTurnId: curAnchor.studioTurnId,
+            });
+          }
+          return;
+        }
+        if (selection.assistants.length === 0 && selection.newMediaSrcs.length === 0) return;
+
+        const client = this.client;
+        const turnReqId = `late-${crypto.randomBytes(4).toString("hex")}`;
+        let remainingBytes = Math.max(0, MAX_TOTAL_MEDIA_BYTES_PER_TURN - curAnchor.syncedMediaBytes);
+        let remainingCount = Math.max(0, MAX_MEDIA_PER_TURN - curAnchor.syncedMediaKeys.length);
+        if (client && client.isConnected() && remainingCount > 0 && remainingBytes > 0) {
+          for (const src of selection.newMediaSrcs) {
+            if (remainingCount <= 0 || remainingBytes <= 0 || !isStillValid()) break;
+            const item = await this.downloadMediaItem(
+              client,
+              src,
+              turnReqId,
+              remainingBytes,
+              controller.signal,
+            );
+            if (!isStillValid()) {
+              if (item) {
+                try {
+                  fs.unlinkSync(item.tempPath);
+                } catch {}
+              }
+              unlinkDownloaded();
+              return;
+            }
+            if (item) {
+              downloadedItems.push({ src, item });
+              remainingBytes = Math.max(0, remainingBytes - (item.bytes ?? 0));
+              remainingCount -= 1;
+            }
+          }
+        }
+        if (!isStillValid()) {
+          unlinkDownloaded();
+          return;
+        }
+        if (selection.assistants.length === 0 && downloadedItems.length === 0) return;
+        const res = await this.onLateAssistantBubbles?.({
+          accountId: curAnchor.accountId,
+          studioSessionId: curAnchor.studioSessionId,
+          studioTurnId: curAnchor.studioTurnId,
+          threadId: curAnchor.threadId,
+          sentUserMsgId: curAnchor.sentUserMsgId,
+          museTurnId: selection.museTurnId,
+          assistants: selection.assistants.map((a) => ({
+            id: a.id,
+            text: a.text,
+            fingerprint: a.fingerprint,
+            ...(a.isBgTask !== undefined ? { isBgTask: a.isBgTask } : {}),
+            ...(a.bgTaskState !== undefined ? { bgTaskState: a.bgTaskState } : {}),
+          })),
+          media: downloadedItems,
+          turnReqId,
+          signal: controller.signal,
+          isStillValid,
+        });
+        if (!isStillValid()) {
+          unlinkDownloaded();
+          return;
+        }
+        if (res && (res.ok === false || res.retryable)) {
+          unlinkDownloaded();
+          if (res.retryable) {
+            const tries = (this.idleSyncRetryCounts.get(curAnchor.studioTurnId) ?? 0) + 1;
+            this.idleSyncRetryCounts.set(curAnchor.studioTurnId, tries);
+            if (tries <= MAX_IDLE_SYNC_RETRIES && isStillValid()) {
+              const delay = IDLE_SYNC_BACKOFF_MS[Math.min(tries - 1, IDLE_SYNC_BACKOFF_MS.length - 1)]!;
+              this.idleSyncRetryTimer = setTimeout(() => {
+                this.idleSyncRetryTimer = null;
+                if (this.lastIdleSnap && isStillValid()) {
+                  this.maybeTriggerIdleLateSync(this.lastIdleSnap);
+                }
+              }, delay);
+              this.idleSyncRetryTimer.unref?.();
+            }
+          }
+          return;
+        }
+        const acceptedSrcs = res?.acceptedMediaSrcs
+          ? new Set(res.acceptedMediaSrcs)
+          : new Set(downloadedItems.map((d) => d.src));
+        unlinkDownloaded(acceptedSrcs);
+        const latestAnchor = this.settledAnchors.get(curAnchor.threadId);
+        if (latestAnchor && latestAnchor.studioTurnId === curAnchor.studioTurnId) {
+          const nextIds = new Set(latestAnchor.syncedAssistantIds);
+          const nextFps = { ...latestAnchor.assistantFingerprints };
+          for (const a of selection.assistants) {
+            nextIds.add(a.id);
+            if (a.fingerprint) nextFps[a.id] = a.fingerprint;
+          }
+          const nextMediaKeys = new Set(latestAnchor.syncedMediaKeys);
+          let nextMediaBytes = latestAnchor.syncedMediaBytes;
+          for (const d of downloadedItems) {
+            if (acceptedSrcs.has(d.src) && !nextMediaKeys.has(d.src)) {
+              nextMediaKeys.add(d.src);
+              nextMediaBytes += d.item.bytes ?? 0;
+            }
+          }
+          this.cacheSettledAnchor({
+            ...latestAnchor,
+            museTurnId: latestAnchor.museTurnId ?? selection.museTurnId,
+            syncedAssistantIds: Array.from(nextIds),
+            assistantFingerprints: nextFps,
+            syncedMediaKeys: Array.from(nextMediaKeys),
+            syncedMediaBytes: nextMediaBytes,
+          });
+        }
+        this.idleSyncRetryCounts.delete(curAnchor.studioTurnId);
+      } catch {
+        unlinkDownloaded();
+        if (isStillValid()) {
+          const tries = (this.idleSyncRetryCounts.get(anchor.studioTurnId) ?? 0) + 1;
+          this.idleSyncRetryCounts.set(anchor.studioTurnId, tries);
+          if (tries <= MAX_IDLE_SYNC_RETRIES) {
+            const delay = IDLE_SYNC_BACKOFF_MS[Math.min(tries - 1, IDLE_SYNC_BACKOFF_MS.length - 1)]!;
+            this.idleSyncRetryTimer = setTimeout(() => {
+              this.idleSyncRetryTimer = null;
+              if (this.lastIdleSnap && isStillValid()) {
+                this.maybeTriggerIdleLateSync(this.lastIdleSnap);
+              }
+            }, delay);
+            this.idleSyncRetryTimer.unref?.();
+          }
+        }
+      } finally {
+        if (this.activeIdleSync?.epoch === epoch) {
+          this.activeIdleSync = null;
+          if (
+            this.lastIdleSnap &&
+            isStillValid() &&
+            this.lastIdleSnap.threadId === anchor.threadId
+          ) {
+            const afterAnchor = this.settledAnchors.get(anchor.threadId);
+            if (afterAnchor) {
+              const more = selectLateAssistantItems(afterAnchor, this.lastIdleSnap);
+              if (
+                more.matchedAnchor &&
+                !more.hasForeignUser &&
+                (more.assistants.length > 0 || more.newMediaSrcs.length > 0)
+              ) {
+                this.scheduleIdleLateSync(afterAnchor);
+              }
+            }
+          }
+        }
+      }
+    })();
+
+    this.activeIdleSync = {
+      epoch,
+      studioTurnId: anchor.studioTurnId,
+      threadId: anchor.threadId,
+      studioSessionId: anchor.studioSessionId,
+      controller,
+      promise,
+    };
+  }
+
   private async teardownIdleObserver(client: CdpClient | null, ownerGen?: number): Promise<void> {
     if (ownerGen !== undefined && ownerGen !== this.idleOwnerGen) {
       return;
     }
+    this.abortIdleSync("Idle observer torn down");
     this.idleWatchActive = false;
     this.idleConsecutiveHealthFailures = 0;
     this.idleUnsubBinding?.();
@@ -2229,6 +3029,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
     if (!this.idleWatchActive || this.turnRunning) return;
     this.idleConsecutiveHealthFailures = 0;
     if (snap.hasLogin || isAuthCheckpointUrl(snap.url)) {
+      this.abortIdleSync("Auth checkpoint detected");
       const gen = ++this.idleWatchGen;
       const owner = this.idleOwnerGen;
       void gen;
@@ -2238,6 +3039,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       });
       return;
     }
+    this.lastIdleSnap = snap;
     const now = Date.now();
     if (!this.idleBaseline) {
       this.idleBaseline = {
@@ -2249,6 +3051,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       };
       this.lastWatchHeartbeatEmitAt = now;
       this.emitWatchStatusSafe({ status: "watching", lastEventAt: now });
+      this.maybeTriggerIdleLateSync(snap);
       return;
     }
     if (now - this.lastWatchHeartbeatEmitAt >= WATCH_HEARTBEAT_EMIT_INTERVAL_MS) {
@@ -2257,6 +3060,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
     }
     // R2-M3: Update baseline path on SPA route transitions; re-seed Main Chat ids when returning to "/"
     if (this.idleBaseline.path !== snap.path) {
+      this.abortIdleSync("SPA route changed");
       this.idleBaseline.path = snap.path;
       if (snap.path === "/") {
         this.idleBaseline.mainUserIds = new Set(snap.mainUserIds);
@@ -2295,14 +3099,28 @@ export class ChromeCdpMuseTransport implements MuseTransport {
         }
       }
     }
+    const anchoredForRoute = snap.threadId ? this.settledAnchors.get(snap.threadId) : undefined;
+    const lateSelection = anchoredForRoute ? selectLateAssistantItems(anchoredForRoute, snap) : null;
+    const suppressTopChangedForAnchoredLateReply = Boolean(
+      lateSelection &&
+        lateSelection.matchedAnchor &&
+        !lateSelection.hasForeignUser &&
+        (lateSelection.assistants.length > 0 || lateSelection.newMediaSrcs.length > 0),
+    );
     const events = detectSidebarIntrusion(
       { rows: this.idleBaseline.rows, switcherUnread: this.idleBaseline.switcherUnread },
       { rows: snap.sidebarRows, switcherUnread: snap.switcherUnread },
-      { isCreatingNewThread: false, isIdle: true, seenEventKeys: this.idleSeenKeys },
+      {
+        isCreatingNewThread: false,
+        isIdle: true,
+        suppressTopChangedForAnchoredLateReply,
+        seenEventKeys: this.idleSeenKeys,
+      },
     );
     for (const ev of events) {
       this.onForeignActivity?.(ev);
     }
+    this.maybeTriggerIdleLateSync(snap);
     // M2: Rolling baseline for cleared unreads & H9 delayed sidebar hydration
     if (
       this.idleBaseline.rows.length <= 1 &&
@@ -2425,12 +3243,14 @@ export class ChromeCdpMuseTransport implements MuseTransport {
         mainUserIdOrder: [...initSnap.mainUserIds],
         path: initSnap.path,
       };
+      this.lastIdleSnap = initSnap;
       this.idleWatchActive = true;
       this.idleBackoffIdx = 0;
       this.idleConsecutiveHealthFailures = 0;
       const now = Date.now();
       this.lastWatchHeartbeatEmitAt = now;
       this.emitWatchStatusSafe({ status: "watching", lastEventAt: now });
+      this.maybeTriggerIdleLateSync(initSnap);
       if (this.idleHealthTimer) clearInterval(this.idleHealthTimer);
       this.idleHealthTimer = setInterval(() => {
         if (!this.idleWatchWanted || this.turnRunning || !this.idleWatchActive || gen !== this.idleOwnerGen) return;
@@ -2505,6 +3325,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
   async stopIdleWatch(): Promise<void> {
     this.idleWatchWanted = false;
     this.idleWatchGen += 1;
+    this.abortIdleSync("Idle watch stopped");
     this.clearIdleTimers();
     await this.runIdleOp(async () => {
       await this.teardownIdleObserver(this.client);
@@ -2556,10 +3377,12 @@ export class ChromeCdpMuseTransport implements MuseTransport {
           mainUserIdOrder: [...valid.mainUserIds],
           path: valid.path,
         };
+        this.lastIdleSnap = valid;
         this.idleConsecutiveHealthFailures = 0;
         const now = Date.now();
         this.lastWatchHeartbeatEmitAt = now;
         this.emitWatchStatusSafe({ status: "watching", lastEventAt: now });
+        this.maybeTriggerIdleLateSync(valid);
         return { ok: true, status: "watching" };
       } catch (err) {
         const reason = sanitizeIdleWatchReason(err);
@@ -2597,6 +3420,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
     this.turnRunning = true;
     this.quotaEpoch += 1;
     this.idleWatchGen += 1;
+    this.abortIdleSync("Paused for new turn");
     this.quotaInFlight = null;
     this.clearIdleTimers();
     await this.runIdleOp(async () => {
@@ -2624,6 +3448,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
     this.lifecycleGen += 1;
     this.quotaEpoch += 1;
     this.idleWatchGen += 1;
+    this.abortIdleSync("Transport reload");
     this.cachedSubscriptionActionId = null;
     this.quotaInFlight = null;
     this.clearIdleTimers();
@@ -5115,7 +5940,12 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       signal: AbortSignal;
     },
     cb: MuseTurnTransportCallbacks,
-  ): Promise<{ threadId: string | null; text: string }> {
+  ): Promise<{
+    threadId: string | null;
+    text: string;
+    anchorCandidate?: MuseTurnAnchorCandidate | null;
+    unfinishedBgWork?: boolean;
+  }> {
     req.signal.throwIfAborted();
     await this.pauseIdleWatchForTurn();
     let turnSucceeded = false;
@@ -5171,10 +6001,23 @@ export class ChromeCdpMuseTransport implements MuseTransport {
     },
     cb: MuseTurnTransportCallbacks,
     opts: { attempt: number; canAutoRetry: boolean },
-  ): Promise<{ threadId: string | null; text: string }> {
+  ): Promise<{
+    threadId: string | null;
+    text: string;
+    anchorCandidate?: MuseTurnAnchorCandidate | null;
+    unfinishedBgWork?: boolean;
+  }> {
     let turnSucceeded = false;
     const client = await this.ensureClient();
     await this.navigateToTargetThread(client, req.threadId, req.signal, cb.onStatus, opts.attempt);
+
+    let previousTurnAnchor: SettledMuseTurnAnchor | null = req.threadId
+      ? await this.resolveAnchorForThread(req.threadId)
+      : null;
+    const excludedPrevMuseTurnId: string | null = previousTurnAnchor?.museTurnId ?? null;
+    let preSendReconcilePromise: Promise<void> | null = null;
+    const baselineGoalKeys = new Set<string>();
+    let baselineHasBrowserBanner = false;
 
     await client.send("Runtime.addBinding", { name: DOM_BINDING_NAME });
     const turnReqId = crypto.randomBytes(6).toString("hex");
@@ -5207,7 +6050,8 @@ export class ChromeCdpMuseTransport implements MuseTransport {
     const seenSidebarKeys = new Set<string>();
     let emittedText = "";
     let finalText = "";
-    const seenMediaSrcs = new Set<string>();
+    const discoveredMediaSrcs = new Set<string>();
+    const ingestedMediaSrcs = new Set<string>();
     let mediaBytesUsed = 0;
     let mediaInFlight = 0;
     const mediaQueue: string[] = [];
@@ -5215,6 +6059,10 @@ export class ChromeCdpMuseTransport implements MuseTransport {
     let sawStop = false;
     let stopDisappearedAt = 0;
     let sawBgTaskWorking = false;
+    let sawGoalOrBannerWork = false;
+    let goalWorkStartedAt = 0;
+    let firstAssistantSeenAt = 0;
+    let unfinishedBgWork = false;
     let bgTaskFinishedAt = 0;
     const terminalBgTaskIds = new Set<string>();
     const postBgReplyBaseline = new Map<string, string>();
@@ -5308,6 +6156,135 @@ export class ChromeCdpMuseTransport implements MuseTransport {
           }
         }
         hadStableBaseline = true;
+      }
+    };
+
+    const syncBaselineGoals = (snap: MuseDomSnapshot): void => {
+      if (Array.isArray(snap.activeGoalKeys)) {
+        for (const k of snap.activeGoalKeys) baselineGoalKeys.add(k);
+      }
+      if (snap.hasBrowserBanner) {
+        baselineHasBrowserBanner = true;
+      }
+    };
+
+    const reconcilePreviousAnchorFromSnapshot = async (
+      snap: MuseDomSnapshot,
+      allowMedia: boolean,
+    ): Promise<void> => {
+      if (!previousTurnAnchor || !this.onLateAssistantBubbles || req.signal.aborted || sendInitiated) {
+        return;
+      }
+      const anchor = previousTurnAnchor;
+      const selection = selectLateAssistantItems(anchor, snap);
+      if (!selection.matchedAnchor) return;
+      if (selection.hasForeignUser) {
+        this.invalidateSettledTurnAnchors({
+          threadId: anchor.threadId,
+          studioTurnId: anchor.studioTurnId,
+        });
+        previousTurnAnchor = null;
+        return;
+      }
+      if (selection.assistants.length === 0 && selection.newMediaSrcs.length === 0) return;
+
+      const downloadedItems: MuseLateAssistantMediaCandidate[] = [];
+      const unlinkDownloaded = (excludeSrcs?: Set<string>) => {
+        for (const entry of downloadedItems) {
+          if (excludeSrcs?.has(entry.src)) continue;
+          try {
+            fs.unlinkSync(entry.item.tempPath);
+          } catch {}
+        }
+      };
+      try {
+        const preTurnReqId = `pre-${crypto.randomBytes(4).toString("hex")}`;
+        if (allowMedia) {
+          let remainingBytes = Math.max(0, MAX_TOTAL_MEDIA_BYTES_PER_TURN - anchor.syncedMediaBytes);
+          let remainingCount = Math.max(0, MAX_MEDIA_PER_TURN - anchor.syncedMediaKeys.length);
+          for (const src of selection.newMediaSrcs) {
+            if (remainingCount <= 0 || remainingBytes <= 0 || req.signal.aborted || done || sendInitiated) {
+              break;
+            }
+            const item = await this.downloadMediaItem(
+              client,
+              src,
+              preTurnReqId,
+              remainingBytes,
+              req.signal,
+            );
+            if (item) {
+              if (req.signal.aborted || done || sendInitiated) {
+                try {
+                  fs.unlinkSync(item.tempPath);
+                } catch {}
+                unlinkDownloaded();
+                return;
+              }
+              downloadedItems.push({ src, item });
+              remainingBytes = Math.max(0, remainingBytes - (item.bytes ?? 0));
+              remainingCount -= 1;
+            }
+          }
+        }
+        if (req.signal.aborted || done || sendInitiated) {
+          unlinkDownloaded();
+          return;
+        }
+        if (selection.assistants.length === 0 && downloadedItems.length === 0) return;
+        const res = await this.onLateAssistantBubbles({
+          accountId: anchor.accountId,
+          studioSessionId: anchor.studioSessionId,
+          studioTurnId: anchor.studioTurnId,
+          threadId: anchor.threadId,
+          sentUserMsgId: anchor.sentUserMsgId,
+          museTurnId: selection.museTurnId,
+          assistants: selection.assistants.map((a) => ({
+            id: a.id,
+            text: a.text,
+            fingerprint: a.fingerprint,
+            ...(a.isBgTask !== undefined ? { isBgTask: a.isBgTask } : {}),
+            ...(a.bgTaskState !== undefined ? { bgTaskState: a.bgTaskState } : {}),
+          })),
+          media: downloadedItems,
+          turnReqId: preTurnReqId,
+          signal: req.signal,
+          isStillValid: () => !req.signal.aborted && !done && !sendInitiated,
+        });
+        if (res && (res.ok === false || res.retryable)) {
+          unlinkDownloaded();
+          return;
+        }
+        const acceptedSrcs = res?.acceptedMediaSrcs
+          ? new Set(res.acceptedMediaSrcs)
+          : new Set(downloadedItems.map((d) => d.src));
+        unlinkDownloaded(acceptedSrcs);
+        const nextIds = new Set(anchor.syncedAssistantIds);
+        const nextFps = { ...anchor.assistantFingerprints };
+        for (const a of selection.assistants) {
+          nextIds.add(a.id);
+          if (a.fingerprint) nextFps[a.id] = a.fingerprint;
+        }
+        const nextMediaKeys = new Set(anchor.syncedMediaKeys);
+        let nextMediaBytes = anchor.syncedMediaBytes;
+        for (const d of downloadedItems) {
+          if (acceptedSrcs.has(d.src) && !nextMediaKeys.has(d.src)) {
+            nextMediaKeys.add(d.src);
+            nextMediaBytes += d.item.bytes ?? 0;
+          }
+        }
+        const updatedAnchor: SettledMuseTurnAnchor = {
+          ...anchor,
+          museTurnId: anchor.museTurnId ?? selection.museTurnId,
+          syncedAssistantIds: Array.from(nextIds),
+          assistantFingerprints: nextFps,
+          syncedMediaKeys: Array.from(nextMediaKeys),
+          syncedMediaBytes: nextMediaBytes,
+        };
+        previousTurnAnchor = updatedAnchor;
+        this.cacheSettledAnchor(updatedAnchor);
+      } catch {
+        unlinkDownloaded();
       }
     };
 
@@ -5848,7 +6825,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
           opts.canAutoRetry &&
           !req.signal.aborted &&
           emittedText.length === 0 &&
-          seenMediaSrcs.size === 0 &&
+          discoveredMediaSrcs.size === 0 &&
           !confirmedUserAck &&
           sentUserMsgId === null &&
           (req.threadId != null || resolvedThreadId === null);
@@ -5936,17 +6913,23 @@ export class ChromeCdpMuseTransport implements MuseTransport {
     };
 
     const pumpMediaQueue = () => {
-      while (mediaInFlight < MAX_MEDIA_CONCURRENCY && mediaQueue.length > 0 && !req.signal.aborted) {
+      while (
+        mediaInFlight < MAX_MEDIA_CONCURRENCY &&
+        mediaQueue.length > 0 &&
+        !req.signal.aborted &&
+        !settleError
+      ) {
         const src = mediaQueue.shift()!;
         const remaining = MAX_TOTAL_MEDIA_BYTES_PER_TURN - mediaBytesUsed;
         if (remaining <= 0) continue;
         mediaInFlight += 1;
         const task = this.downloadMediaItem(client, src, turnReqId, remaining, req.signal)
           .then((item) => {
-            if (item && !req.signal.aborted && !done) {
+            if (item && !req.signal.aborted && !settleError) {
               mediaBytesUsed += item.bytes ?? 0;
+              ingestedMediaSrcs.add(src);
               cb.onMedia?.(item);
-            } else if (item && (req.signal.aborted || done)) {
+            } else if (item && (req.signal.aborted || settleError)) {
               try {
                 fs.unlinkSync(item.tempPath);
               } catch {}
@@ -5974,7 +6957,20 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       const userItems = Array.isArray(snap.userItems) ? snap.userItems : [];
       // Absorb late-hydrated history & sidebar baseline while still before first send dispatch (H5)
       if (!sendInitiated) {
+        if (previousTurnAnchor && !preSendReconcilePromise && this.onLateAssistantBubbles) {
+          const check = selectLateAssistantItems(previousTurnAnchor, snap);
+          if (
+            check.matchedAnchor &&
+            !check.hasForeignUser &&
+            (check.assistants.length > 0 || check.newMediaSrcs.length > 0)
+          ) {
+            preSendReconcilePromise = reconcilePreviousAnchorFromSnapshot(snap, false).finally(() => {
+              preSendReconcilePromise = null;
+            });
+          }
+        }
         recordBaselineFromSnapshot(snap);
+        syncBaselineGoals(snap);
         if (snap.sidebarRows && snap.sidebarRows.length > 0) {
           baselineSidebar = {
             rows: snap.sidebarRows,
@@ -6110,7 +7106,8 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       const sentUserDomIndex = lastKnownSentUserDomIndex;
       const newAssistants = classifiedAssistants.filter(
         (a) =>
-          sentUserDomIndex === null || typeof a.domIndex !== "number" || a.domIndex > sentUserDomIndex,
+          (sentUserDomIndex === null || typeof a.domIndex !== "number" || a.domIndex > sentUserDomIndex) &&
+          !(excludedPrevMuseTurnId && a.turnId === excludedPrevMuseTurnId),
       );
       const combined = newAssistants
         .map((a) => a.markdown.trim())
@@ -6119,11 +7116,18 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       const hasCurrentAssistant = newAssistants.some(
         (a) => a.markdown.trim().length > 0 || a.imageSrcs.length > 0,
       );
+      if (hasCurrentAssistant && firstAssistantSeenAt === 0) {
+        firstAssistantSeenAt = now;
+      }
 
       for (const a of newAssistants) {
         for (const src of a.imageSrcs) {
-          if (!seenMediaSrcs.has(src) && seenMediaSrcs.size < MAX_MEDIA_PER_TURN && isAllowedMediaSrc(src)) {
-            seenMediaSrcs.add(src);
+          if (
+            !discoveredMediaSrcs.has(src) &&
+            discoveredMediaSrcs.size < MAX_MEDIA_PER_TURN &&
+            isAllowedMediaSrc(src)
+          ) {
+            discoveredMediaSrcs.add(src);
             mediaQueue.push(src);
           }
         }
@@ -6133,8 +7137,16 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       const anyBgTaskBusy = newAssistants.some(
         (a) => a.isBgTask && (a.bgTaskState === "working" || a.busy),
       );
-      if (anyBgTaskBusy) {
-        sawBgTaskWorking = true;
+      const newActiveGoalKeys = (snap.activeGoalKeys ?? []).filter(
+        (k) => !baselineGoalKeys.has(k),
+      );
+      const anyGoalBusy = newActiveGoalKeys.length > 0;
+      const anyBannerBusy = Boolean(snap.hasBrowserBanner) && !baselineHasBrowserBanner;
+      const anyAsyncWorkBusy = anyBgTaskBusy || anyGoalBusy || anyBannerBusy;
+      if (anyAsyncWorkBusy) {
+        if (anyBgTaskBusy) sawBgTaskWorking = true;
+        if (anyGoalBusy || anyBannerBusy) sawGoalOrBannerWork = true;
+        if (goalWorkStartedAt === 0) goalWorkStartedAt = now;
         bgTaskFinishedAt = 0;
       } else {
         const finishedTasks = newAssistants.filter(
@@ -6144,7 +7156,10 @@ export class ChromeCdpMuseTransport implements MuseTransport {
             (a.bgTaskState === "terminal" || (a.bgTaskState === undefined && sawBgTaskWorking)),
         );
         const newlyTerminal = finishedTasks.some((a) => !terminalBgTaskIds.has(a.id));
-        if (newlyTerminal || (sawBgTaskWorking && bgTaskFinishedAt === 0)) {
+        if (
+          newlyTerminal ||
+          ((sawBgTaskWorking || sawGoalOrBannerWork) && bgTaskFinishedAt === 0)
+        ) {
           for (const t of finishedTasks) terminalBgTaskIds.add(t.id);
           bgTaskFinishedAt = now;
           postBgReplyBaseline.clear();
@@ -6158,13 +7173,21 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       const lastBgIdx = newAssistants.reduce((acc, a, i) => (a.isBgTask ? i : acc), -1);
       const hasPostBgReply =
         bgTaskFinishedAt > 0 &&
-        lastBgIdx >= 0 &&
-        newAssistants.slice(lastBgIdx + 1).some((a) => {
-          if (a.isBgTask) return false;
-          if (a.markdown.trim().length === 0 && a.imageSrcs.length === 0) return false;
-          const prevSig = postBgReplyBaseline.get(a.id);
-          return prevSig === undefined || prevSig !== `${a.markdown.length}:${a.imageSrcs.length}`;
-        });
+        ((lastBgIdx >= 0 &&
+          newAssistants.slice(lastBgIdx + 1).some((a) => {
+            if (a.isBgTask) return false;
+            if (a.markdown.trim().length === 0 && a.imageSrcs.length === 0) return false;
+            const prevSig = postBgReplyBaseline.get(a.id);
+            return prevSig === undefined || prevSig !== `${a.markdown.length}:${a.imageSrcs.length}`;
+          })) ||
+          (lastBgIdx < 0 &&
+            sawGoalOrBannerWork &&
+            newAssistants.some((a) => {
+              if (a.isBgTask) return false;
+              if (a.markdown.trim().length === 0 && a.imageSrcs.length === 0) return false;
+              const prevSig = postBgReplyBaseline.get(a.id);
+              return prevSig === undefined || prevSig !== `${a.markdown.length}:${a.imageSrcs.length}`;
+            })));
 
       const anyBusy = newUsers.some((u) => u.busy) || newAssistants.some((a) => a.busy);
       const anyStreaming = newAssistants.some((a) => a.streaming);
@@ -6174,6 +7197,9 @@ export class ChromeCdpMuseTransport implements MuseTransport {
         hs: snap.hasStop,
         u: newUsers.map((u) => [u.id, u.busy]),
         a: newAssistants.map((a) => [a.id, a.busy, a.streaming, a.bgTaskState ?? null, a.imageSrcs.length]),
+        ag: newActiveGoalKeys,
+        agp: snap.activeGoalProgressSig ?? "",
+        bb: anyBannerBusy,
         ch: sha256Short(combined),
       });
       if (sig !== lastSig) {
@@ -6182,15 +7208,32 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       }
 
       const mcpActivity = cb.getMcpActivity?.() ?? { inFlight: 0, lastFinishedAt: 0 };
-      if (anyBgTaskBusy && mcpActivity.inFlight === 0 && now - lastMutationAt >= this.bgTaskMaxWaitMs) {
+      if (
+        anyBgTaskBusy &&
+        !hasCurrentAssistant &&
+        mcpActivity.inFlight === 0 &&
+        now - lastMutationAt >= this.bgTaskMaxWaitMs
+      ) {
         finishErr(new Error("Tác vụ nền của Muse (browser-task) chạy quá lâu không phản hồi."));
+        return;
+      }
+      if (
+        (anyGoalBusy || anyBannerBusy) &&
+        !hasCurrentAssistant &&
+        mcpActivity.inFlight === 0 &&
+        ((this.goalActivityMaxWaitMs > 0 && now - lastMutationAt >= this.goalActivityMaxWaitMs) ||
+          (this.goalActivityHardCapMs > 0 &&
+            goalWorkStartedAt > 0 &&
+            now - goalWorkStartedAt >= this.goalActivityHardCapMs))
+      ) {
+        finishErr(new Error("Tác vụ nền của Muse chạy quá lâu không phản hồi."));
         return;
       }
 
       const statusText =
         mcpActivity.inFlight > 0
           ? "Đang gọi công cụ K Studio..."
-          : anyBgTaskBusy
+          : anyAsyncWorkBusy
             ? "Muse đang chạy tác vụ nền..."
             : snap.connStatus || "";
       if (statusText && statusText !== lastStatusKey) {
@@ -6202,17 +7245,47 @@ export class ChromeCdpMuseTransport implements MuseTransport {
         mcpActivity.inFlight === 0 &&
         (mcpActivity.lastFinishedAt === 0 || now - mcpActivity.lastFinishedAt >= this.mcpPostToolCooldownMs);
 
+      const idleGoalFallback =
+        anyAsyncWorkBusy &&
+        hasCurrentAssistant &&
+        mcpActivity.inFlight === 0 &&
+        this.goalActivityMaxWaitMs > 0 &&
+        now - lastMutationAt >= this.goalActivityMaxWaitMs;
+      const hardCapGoalFallback =
+        anyAsyncWorkBusy &&
+        hasCurrentAssistant &&
+        mcpActivity.inFlight === 0 &&
+        this.goalActivityHardCapMs > 0 &&
+        goalWorkStartedAt > 0 &&
+        now - goalWorkStartedAt >= this.goalActivityHardCapMs;
+      const goalFallbackAllowed =
+        (idleGoalFallback || hardCapGoalFallback) &&
+        !snap.hasStop &&
+        !anyBusy &&
+        !anyStreaming &&
+        mcpSettled;
+
       const bgTaskSettled =
-        !anyBgTaskBusy &&
+        !anyAsyncWorkBusy &&
         (bgTaskFinishedAt === 0 ||
           hasPostBgReply ||
           now - bgTaskFinishedAt >= this.bgTaskPostCooldownMs);
 
       const sawTerminalBgTaskAfterCooldown =
         terminalBgTaskIds.size > 0 &&
-        !anyBgTaskBusy &&
+        !anyAsyncWorkBusy &&
         bgTaskFinishedAt > 0 &&
         now - bgTaskFinishedAt >= this.bgTaskPostCooldownMs;
+
+      const discoveryGraceRequired =
+        this.bgTaskDiscoveryGraceMs > 0 &&
+        snap.statusPanelOpen === false &&
+        !sawBgTaskWorking &&
+        !sawGoalOrBannerWork &&
+        terminalBgTaskIds.size === 0 &&
+        firstAssistantSeenAt > 0;
+      const discoveryGraceSatisfied =
+        !discoveryGraceRequired || now - firstAssistantSeenAt >= this.bgTaskDiscoveryGraceMs;
 
       const readyToSettle =
         allowSettle &&
@@ -6224,8 +7297,9 @@ export class ChromeCdpMuseTransport implements MuseTransport {
         !anyBusy &&
         !anyStreaming &&
         mcpSettled &&
-        bgTaskSettled &&
-        now - lastMutationAt >= this.settleQuietMs;
+        discoveryGraceSatisfied &&
+        (bgTaskSettled || goalFallbackAllowed) &&
+        (now - lastMutationAt >= this.settleQuietMs || hardCapGoalFallback);
 
       const streamAssistants: typeof newAssistants = [];
       for (const a of newAssistants) {
@@ -6246,6 +7320,9 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       finalText = combined || emittedText;
 
       if (readyToSettle) {
+        if (goalFallbackAllowed && anyAsyncWorkBusy) {
+          unfinishedBgWork = true;
+        }
         finishOk();
       }
     };
@@ -6267,10 +7344,12 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       );
       const initialSnap = parseAndValidateDomSnapshot(rawInit, bridgeToken, false);
       if (initialSnap) {
+        await reconcilePreviousAnchorFromSnapshot(initialSnap, true);
         preExistingIds = new Set();
         baselineStableOrder.clear();
         hadStableBaseline = false;
         recordBaselineFromSnapshot(initialSnap);
+        syncBaselineGoals(initialSnap);
         if (initialSnap.sidebarRows && initialSnap.sidebarRows.length > 0) {
           baselineSidebar = {
             rows: initialSnap.sidebarRows,
@@ -6338,6 +7417,36 @@ export class ChromeCdpMuseTransport implements MuseTransport {
 
       if (req.attachments && req.attachments.length > 0) {
         await this.uploadAttachments(client, req.attachments, turnAbort.signal, req.threadId ?? null);
+      }
+
+      const pendingPreSendReconcile = preSendReconcilePromise as Promise<void> | null;
+      if (pendingPreSendReconcile) {
+        await pendingPreSendReconcile.catch(() => {});
+      }
+      if (previousTurnAnchor) {
+        req.signal.throwIfAborted();
+        const rawPreSend = await client
+          .evaluate<unknown>(
+            "window.__kstudio_muse_snapshot ? window.__kstudio_muse_snapshot() : null",
+          )
+          .catch(() => null);
+        const freshPreSend = parseAndValidateDomSnapshot(rawPreSend, bridgeToken, false);
+        if (freshPreSend) {
+          const preRoute = validateSnapshotRoute(freshPreSend);
+          if (preRoute !== "ok") {
+            handleInvalidRoute(preRoute);
+            throw settleError ?? new Error("Route changed before sending Muse turn.");
+          }
+          await reconcilePreviousAnchorFromSnapshot(freshPreSend, true);
+          recordBaselineFromSnapshot(freshPreSend);
+          syncBaselineGoals(freshPreSend);
+          if (freshPreSend.sidebarRows && freshPreSend.sidebarRows.length > 0) {
+            baselineSidebar = {
+              rows: freshPreSend.sidebarRows,
+              switcherUnread: Boolean(freshPreSend.switcherUnread),
+            };
+          }
+        }
       }
 
       await this.fillAndSend(client, req.prompt, turnAbort.signal, {
@@ -6410,7 +7519,45 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       req.signal.throwIfAborted();
       if (settleError) throw settleError;
       turnSucceeded = true;
-      return { threadId: resolvedThreadId, text: finalText };
+      let anchorCandidate: MuseTurnAnchorCandidate | null = null;
+      if (resolvedThreadId && latestSnap) {
+        const finalClassified = classifySnapshot(latestSnap);
+        const finalNewAssistants = finalClassified.newAssistants.filter(
+          (a) =>
+            (lastKnownSentUserDomIndex === null ||
+              typeof a.domIndex !== "number" ||
+              a.domIndex > lastKnownSentUserDomIndex) &&
+            !(excludedPrevMuseTurnId && a.turnId === excludedPrevMuseTurnId),
+        );
+        const settledContentAssistants = finalNewAssistants.filter(
+          (a) => !a.isBgTask && a.markdown.trim().length > 0,
+        );
+        const assistantFingerprints: Record<string, string> = {};
+        const syncedAssistantIds: string[] = [];
+        for (const a of settledContentAssistants) {
+          syncedAssistantIds.push(a.id);
+          assistantFingerprints[a.id] = hashAssistantMarkdown(a.markdown);
+        }
+        const museTurnId =
+          settledContentAssistants.find((a) => Boolean(a.turnId))?.turnId ??
+          finalNewAssistants.find((a) => Boolean(a.turnId))?.turnId ??
+          null;
+        anchorCandidate = {
+          threadId: resolvedThreadId,
+          sentUserMsgId,
+          museTurnId,
+          syncedAssistantIds,
+          assistantFingerprints,
+          syncedMediaKeys: Array.from(ingestedMediaSrcs),
+          syncedMediaBytes: mediaBytesUsed,
+        };
+      }
+      return {
+        threadId: resolvedThreadId,
+        text: finalText,
+        anchorCandidate,
+        unfinishedBgWork,
+      };
     } finally {
       if (heartbeat) clearInterval(heartbeat);
       if (presenceHeartbeat) {
@@ -6451,6 +7598,9 @@ export class ChromeCdpMuseTransport implements MuseTransport {
     this.hasEstablishedFreshPage = false;
     this.lifecycleGen += 1;
     this.quotaEpoch += 1;
+    this.abortIdleSync("Transport closed");
+    this.settledAnchors.clear();
+    this.idleSyncRetryCounts.clear();
     this.cachedSubscriptionActionId = null;
     this.quotaInFlight = null;
     await this.abortActiveBrowserQuotaBestEffort();

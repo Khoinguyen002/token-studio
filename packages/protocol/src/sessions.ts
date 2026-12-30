@@ -11,6 +11,7 @@ import {
   SubagentSummarySchema,
   type AdapterId,
   type SessionType,
+  type StoredTurnBlock,
   type SubagentStatus,
   type SubagentSummary,
   type UsageMetrics,
@@ -20,6 +21,7 @@ export {
   SubagentStatusSchema,
   SubagentSummarySchema,
   type SessionType,
+  type StoredTurnBlock,
   type SubagentStatus,
   type SubagentSummary,
 };
@@ -81,12 +83,6 @@ export interface StoredPermissionEvent {
   options?: PermissionOption[];
   resolvedOptionId?: string;
 }
-
-export type StoredTurnBlock =
-  | { id: string; type: "widget"; widget: TurnWidget; createdAt?: number }
-  | { id: string; type: "thinking"; text: string; startedAt?: number; finishedAt?: number }
-  | { id: string; type: "text"; text: string; startedAt?: number; finishedAt?: number }
-  | { id: string; type: "tool"; toolCallId: string; startedAt?: number };
 
 // Status-only reasoning items have no summary. Preserve their timing without
 // inserting placeholder text into transcripts or future model context.
@@ -218,6 +214,7 @@ export interface StoredTurn {
   finishedAt?: number;
   durationMs?: number;
   liveEventSeq?: number;
+  revision?: number;
   hqReplyRef?: HqReplyRef | null;
 }
 

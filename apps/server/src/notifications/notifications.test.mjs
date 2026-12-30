@@ -188,3 +188,60 @@ test("isFcmUnregisteredResponse only flags invalid/unregistered tokens, not gene
   );
 });
 
+test("turn_updated notifies with preview & per-turn tag, coalesces, and skips sub/queued/active", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "notif-upd-"));
+  const db = new DatabaseSync(":memory:");
+  let sessionType = "main";
+  let queued = false;
+  let active = false;
+  const sent = [];
+  const svc = new NotificationService(db, {
+    configDir: dir,
+    repo: {
+      getSession: () => ({ title: "Late Title", sessionType, nodeId: "n1" }),
+      getSessionWithTurns: () => ({ turns: [] }),
+    },
+    sfClient: { listNodes: async () => ({ nodes: [] }) },
+    loggerBus: { warn: () => {}, info: () => {} },
+    hasQueuedMessages: () => queued,
+    hasActiveTurn: () => active,
+    turnUpdateCooldownMs: 15_000,
+  });
+  svc.notify = async (p) => (sent.push(p), { sent: 0 });
+
+  const ev = {
+    type: "turn_updated",
+    sessionId: "s1",
+    turnId: "t1",
+    revision: 1,
+    text: "**Bubble 3** xong rồi!",
+    blocks: [],
+    updatedAt: Date.now(),
+  };
+  svc.handleStudioEvent(ev);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].title, "Late Title");
+  assert.equal(sent[0].body, "Bubble 3 xong rồi!");
+  assert.equal(sent[0].tag, "turn-s1-t1");
+  assert.equal(sent[0].url, "/node/n1?session=s1");
+
+  // Coalesced within cooldown for same turnId
+  svc.handleStudioEvent({ ...ev, revision: 2, text: "Update 2" });
+  assert.equal(sent.length, 1);
+
+  // Different turnId passes unless sub/queued/active
+  sessionType = "sub";
+  svc.handleStudioEvent({ ...ev, turnId: "t-sub" });
+  sessionType = "main";
+  queued = true;
+  svc.handleStudioEvent({ ...ev, turnId: "t-q" });
+  queued = false;
+  active = true;
+  svc.handleStudioEvent({ ...ev, turnId: "t-act" });
+  assert.equal(sent.length, 1);
+  active = false;
+  svc.handleStudioEvent({ ...ev, turnId: "t2", text: "Bubble mới" });
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].tag, "turn-s1-t2");
+});
+

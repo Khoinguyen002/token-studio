@@ -636,8 +636,12 @@ sessionManager.setTaskServices({
 
 museService.setLifecycleHooks({
   hasActiveTurnForAccount: (accountId) => sessionManager.hasActiveTurnForMuseAccount(accountId),
-  onInvalidateAccountSessions: (accountId) =>
-    repo.invalidateExternalSessionsForAccount("muse", accountId),
+  onInvalidateAccountSessions: (accountId) => {
+    museService.invalidateSettledTurnAnchors(accountId, { all: true });
+    return repo.invalidateExternalSessionsForAccount("muse", accountId);
+  },
+  onLateAssistantTurnContent: (input) => sessionManager.applyLateMuseTurnOutput(input),
+  loadActiveMuseTurnAnchor: (opts) => repo.getActiveMuseTurnAnchorForSession(opts),
 });
 
 claudeCodeService.setLifecycleHooks({
@@ -667,6 +671,7 @@ const notifications = new NotificationService(db, {
   sfClient,
   loggerBus,
   hasQueuedMessages: (id) => sessionManager.hasQueuedMessages(id),
+  hasActiveTurn: (id) => sessionManager.isSessionActive(id),
 });
 sessionManager.subscribe((event) => notifications.handleStudioEvent(event));
 notifications.startNodeWatcher();

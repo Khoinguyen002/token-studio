@@ -19,6 +19,7 @@ import {
   hasNewPostAnchorMessage,
   isMuseConnStatusUnhealthy,
   parseMuseSubscriptionActionResponse,
+  selectLateAssistantItems,
   shouldReloadChromeTabForTurn,
 } from "../../dist/agent/muse-chrome-transport.js";
 import { MuseService, MuseThreadNotFoundError } from "../../dist/agent/muse.js";
@@ -11141,6 +11142,658 @@ test("Parts 1 & 3: markDispatch runs after reverify, pre-press Stop aborts clean
       await transport.close();
       await srv.close();
     }
+  }
+});
+
+function testHashPrompt(norm) {
+  let h1 = 0x811c9dc5;
+  let h2 = 5381;
+  for (let i = 0; i < norm.length; i++) {
+    const c = norm.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 = Math.imul(h2, 33) ^ c;
+  }
+  return (h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0");
+}
+
+function makeTestUserBubble(id, text, domIndex = 0) {
+  const norm = text.replace(/\s+/g, " ").trim();
+  return {
+    id,
+    busy: false,
+    textPreview: norm.slice(0, 4096),
+    textLen: norm.length,
+    textHash: testHashPrompt(norm),
+    domIndex,
+  };
+}
+
+test("Incident replay: discovery grace holds closed panel, activeGoalProgressSig holds past cooldown, pre-existing goal ignored, composer-only abort, and stuck goal fallback", async () => {
+  const tid = "11111111-2222-4333-8444-555555555501";
+  const curUrl = `https://muse.ai/thread/${tid}`;
+  let bridgeToken = "";
+  let emitFn = null;
+  let latestSnap = null;
+  let scenario = "incident";
+  let stopClicked = [];
+  let mousePressed = false;
+
+  const baseSnap = (overrides = {}) => ({
+    bridgeToken,
+    url: curUrl,
+    path: `/thread/${tid}`,
+    threadId: tid,
+    routeKey: "thread",
+    slotState: "closed",
+    hasStop: false,
+    hasLogin: false,
+    connStatus: "",
+    unreadCount: 0,
+    statusPanelOpen: false,
+    activeGoalKeys: [],
+    activeGoalProgressSig: "",
+    hasBrowserBanner: false,
+    userItems: [],
+    assistantItems: [],
+    ...overrides,
+  });
+
+  const srv = await createFakeCdpServer({
+    getUrl: () => curUrl,
+    onCommand: (method, params, { emit }) => {
+      emitFn = emit;
+      if (method === "Runtime.evaluate") {
+        const expr = params.expression || "";
+        if (expr.includes("shellReady") && expr.includes("hasComposeBtn")) {
+          return { result: { value: { url: curUrl, path: `/thread/${tid}`, hasLogin: false, shellReady: true, hasTextarea: true, hasComposeBtn: false, routeKey: "thread", msgCount: 0, hasStop: false, connStatus: "" } } };
+        }
+        if (expr.includes("__kstudio_muse_bridge_cleanup") && !expr.includes("if (typeof window.__kstudio_muse_bridge_cleanup === 'function')")) {
+          const m = expr.match(/"bridgeToken":"([^"]+)"/);
+          if (m) bridgeToken = m[1];
+          const init =
+            scenario === "preexisting"
+              ? baseSnap({ statusPanelOpen: true, activeGoalKeys: ["activity_thread:old"], activeGoalProgressSig: "1:old" })
+              : baseSnap();
+          latestSnap = init;
+          return { result: { value: init } };
+        }
+        if (expr.includes("HTMLTextAreaElement.prototype")) {
+          return { result: { value: { ok: true, msgCount: 0, msgIds: [] } } };
+        }
+        if (expr.includes("__kstudio_wait_send_ready")) return { result: { value: true } };
+        if (expr.includes("__kstudio_check_send_accepted")) {
+          if (!mousePressed) {
+            return { result: { value: { status: "pending", taMissing: false, msgCount: 0, msgIds: [], msgCountIncreased: false, slotOpen: true, sendEnabled: true, draftMatches: true, hasRect: true, x: 100, y: 100 } } };
+          }
+          return { result: { value: { status: "accepted", taMissing: false, msgCount: 1, msgIds: ["u-1"], msgCountIncreased: true, slotOpen: false, sendEnabled: false, draftMatches: false, hasRect: false, x: 0, y: 0 } } };
+        }
+        if (expr.includes("chat_stop_response") && expr.includes(".click()")) {
+          stopClicked.push("composer");
+          return { result: { value: true } };
+        }
+        if (expr.includes("Stop task") && expr.includes(".click()")) {
+          stopClicked.push("Stop task");
+          return { result: { value: true } };
+        }
+        if (expr.includes("__kstudio_muse_snapshot")) {
+          return { result: { value: latestSnap } };
+        }
+        return { result: { value: false } };
+      }
+      if (method === "Input.dispatchMouseEvent" && params.type === "mousePressed") {
+        mousePressed = true;
+        setTimeout(() => {
+          const u = makeTestUserBubble("u-1", "run report", 0);
+          if (scenario === "incident") {
+            latestSnap = baseSnap({
+              userItems: [u],
+              assistantItems: [
+                { id: "a-1", turnId: "mt-1", busy: false, streaming: false, domIndex: 1, markdown: "Bubble 1 interim", imageSrcs: [] },
+              ],
+            });
+            emitFn("Runtime.bindingCalled", { name: "__kstudio_dom_event", payload: JSON.stringify(latestSnap) });
+            // Within 180ms discovery grace, Bubble 2 browser-task mounts
+            setTimeout(() => {
+              latestSnap = baseSnap({
+                userItems: [u],
+                assistantItems: [
+                  { id: "a-1", turnId: "mt-1", busy: false, streaming: false, domIndex: 1, markdown: "Bubble 1 interim", imageSrcs: [] },
+                  { id: "browser-task:1", turnId: "mt-1", busy: true, streaming: false, isBgTask: true, bgTaskState: "working", domIndex: 2, markdown: "", imageSrcs: [] },
+                ],
+              });
+              emitFn("Runtime.bindingCalled", { name: "__kstudio_dom_event", payload: JSON.stringify(latestSnap) });
+            }, 80);
+            // Browser task finishes, but goal stays pending & mutates progress past cooldown (120ms)
+            setTimeout(() => {
+              latestSnap = baseSnap({
+                statusPanelOpen: true,
+                activeGoalKeys: ["activity_thread:g1"],
+                activeGoalProgressSig: "1:step1",
+                userItems: [u],
+                assistantItems: [
+                  { id: "a-1", turnId: "mt-1", busy: false, streaming: false, domIndex: 1, markdown: "Bubble 1 interim", imageSrcs: [] },
+                  { id: "browser-task:1", turnId: "mt-1", busy: false, streaming: false, isBgTask: true, bgTaskState: "terminal", domIndex: 2, markdown: "", imageSrcs: [] },
+                ],
+              });
+              emitFn("Runtime.bindingCalled", { name: "__kstudio_dom_event", payload: JSON.stringify(latestSnap) });
+            }, 160);
+            setTimeout(() => {
+              latestSnap = baseSnap({
+                statusPanelOpen: true,
+                activeGoalKeys: ["activity_thread:g1"],
+                activeGoalProgressSig: "1:step2",
+                userItems: [u],
+                assistantItems: [
+                  { id: "a-1", turnId: "mt-1", busy: false, streaming: false, domIndex: 1, markdown: "Bubble 1 interim", imageSrcs: [] },
+                  { id: "browser-task:1", turnId: "mt-1", busy: false, streaming: false, isBgTask: true, bgTaskState: "terminal", domIndex: 2, markdown: "", imageSrcs: [] },
+                ],
+              });
+              emitFn("Runtime.bindingCalled", { name: "__kstudio_dom_event", payload: JSON.stringify(latestSnap) });
+            }, 340);
+            // Goal clears & Bubble 3 arrives
+            setTimeout(() => {
+              latestSnap = baseSnap({
+                statusPanelOpen: true,
+                activeGoalKeys: [],
+                activeGoalProgressSig: "",
+                userItems: [u],
+                assistantItems: [
+                  { id: "a-1", turnId: "mt-1", busy: false, streaming: false, domIndex: 1, markdown: "Bubble 1 interim", imageSrcs: [] },
+                  { id: "browser-task:1", turnId: "mt-1", busy: false, streaming: false, isBgTask: true, bgTaskState: "terminal", domIndex: 2, markdown: "", imageSrcs: [] },
+                  { id: "a-3", turnId: "mt-1", busy: false, streaming: false, domIndex: 3, markdown: "Bubble 3 final report", imageSrcs: [] },
+                ],
+              });
+              emitFn("Runtime.bindingCalled", { name: "__kstudio_dom_event", payload: JSON.stringify(latestSnap) });
+            }, 430);
+          } else if (scenario === "preexisting") {
+            latestSnap = baseSnap({
+              statusPanelOpen: true,
+              activeGoalKeys: ["activity_thread:old"],
+              activeGoalProgressSig: "1:old",
+              userItems: [u],
+              assistantItems: [
+                { id: "a-pre", turnId: "mt-pre", busy: false, streaming: false, domIndex: 1, markdown: "Quick reply", imageSrcs: [] },
+              ],
+            });
+            emitFn("Runtime.bindingCalled", { name: "__kstudio_dom_event", payload: JSON.stringify(latestSnap) });
+          } else if (scenario === "stuck_goal") {
+            latestSnap = baseSnap({
+              statusPanelOpen: true,
+              activeGoalKeys: ["activity_thread:stuck"],
+              activeGoalProgressSig: "1:stuck",
+              userItems: [u],
+              assistantItems: [
+                { id: "a-st", turnId: "mt-st", busy: false, streaming: false, domIndex: 1, markdown: "Interim stuck text", imageSrcs: [] },
+              ],
+            });
+            emitFn("Runtime.bindingCalled", { name: "__kstudio_dom_event", payload: JSON.stringify(latestSnap) });
+          } else if (scenario === "abort_goal") {
+            latestSnap = baseSnap({
+              statusPanelOpen: true,
+              activeGoalKeys: ["activity_thread:nonbrowser"],
+              activeGoalProgressSig: "1:nb",
+              userItems: [u],
+              assistantItems: [
+                { id: "a-ab", turnId: "mt-ab", busy: false, streaming: false, domIndex: 1, markdown: "Working goal", imageSrcs: [] },
+              ],
+            });
+            emitFn("Runtime.bindingCalled", { name: "__kstudio_dom_event", payload: JSON.stringify(latestSnap) });
+          }
+        }, 25);
+        return {};
+      }
+      return {};
+    },
+  });
+
+  try {
+    // 1a. Incident replay
+    const t1 = new ChromeCdpMuseTransport({
+      cdpUrl: srv.cdpUrl,
+      accountId: "acc-inc",
+      settleQuietMs: 40,
+      bgTaskPostCooldownMs: 120,
+      bgTaskDiscoveryGraceMs: 180,
+      goalActivityMaxWaitMs: 2_000,
+    });
+    try {
+      const r = await t1.runTurn({ threadId: tid, prompt: "run report", signal: AbortSignal.timeout(5000) }, {});
+      assert.match(r.text, /Bubble 1 interim/);
+      assert.match(r.text, /Bubble 3 final report/);
+      assert.equal(r.unfinishedBgWork, false);
+      assert.equal(r.anchorCandidate?.museTurnId, "mt-1");
+      assert.deepEqual(r.anchorCandidate?.syncedAssistantIds.sort(), ["a-1", "a-3"]);
+    } finally {
+      await t1.close();
+    }
+
+    // 1b. Pre-existing baseline goal is ignored
+    scenario = "preexisting";
+    mousePressed = false;
+    const t2 = new ChromeCdpMuseTransport({
+      cdpUrl: srv.cdpUrl,
+      accountId: "acc-pre",
+      settleQuietMs: 40,
+      bgTaskDiscoveryGraceMs: 0,
+      goalActivityMaxWaitMs: 2_000,
+    });
+    try {
+      const r = await t2.runTurn({ threadId: tid, prompt: "run report", signal: AbortSignal.timeout(3000) }, {});
+      assert.equal(r.text, "Quick reply");
+      assert.equal(r.unfinishedBgWork, false);
+    } finally {
+      await t2.close();
+    }
+
+    // 1b-abort. Non-browser goal holds turn; abort clicks ONLY composer stop button
+    scenario = "abort_goal";
+    mousePressed = false;
+    stopClicked = [];
+    const ac = new AbortController();
+    const tAb = new ChromeCdpMuseTransport({
+      cdpUrl: srv.cdpUrl,
+      accountId: "acc-ab",
+      settleQuietMs: 40,
+      bgTaskDiscoveryGraceMs: 0,
+      goalActivityMaxWaitMs: 5_000,
+    });
+    try {
+      let timer = null;
+      await assert.rejects(
+        () =>
+          tAb.runTurn(
+            { threadId: tid, prompt: "run report", signal: ac.signal },
+            {
+              onSendStarted: () => {
+                timer = setTimeout(() => ac.abort(), 120);
+              },
+            },
+          ),
+        /Abort/i,
+      );
+      if (timer) clearTimeout(timer);
+      assert.deepEqual(stopClicked, ["composer"]);
+    } finally {
+      await tAb.close();
+    }
+
+    // 1c. Stuck goal with interim text settles safely at goalActivityMaxWaitMs with unfinishedBgWork=true
+    scenario = "stuck_goal";
+    mousePressed = false;
+    const t3 = new ChromeCdpMuseTransport({
+      cdpUrl: srv.cdpUrl,
+      accountId: "acc-stuck",
+      settleQuietMs: 40,
+      bgTaskDiscoveryGraceMs: 0,
+      goalActivityMaxWaitMs: 180,
+    });
+    try {
+      const r = await t3.runTurn({ threadId: tid, prompt: "run report", signal: AbortSignal.timeout(4000) }, {});
+      assert.equal(r.text, "Interim stuck text");
+      assert.equal(r.unfinishedBgWork, true);
+    } finally {
+      await t3.close();
+    }
+  } finally {
+    await srv.close();
+  }
+});
+
+test("H5 media completion race: media finishing after finishOk is delivered & tracked in anchorCandidate", async () => {
+  const tid = "11111111-2222-4333-8444-555555555502";
+  const curUrl = `https://muse.ai/thread/${tid}`;
+  let bridgeToken = "";
+  let emitFn = null;
+  let latestSnap = null;
+  const imgUrl = "https://muse.ai/media/slow.png";
+  const pngB64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]).toString("base64");
+  const receivedMedia = [];
+  let mousePressed = false;
+
+  const srv = await createFakeCdpServer({
+    getUrl: () => curUrl,
+    onCommand: async (method, params, { emit }) => {
+      emitFn = emit;
+      if (method === "Runtime.evaluate") {
+        const expr = params.expression || "";
+        if (expr.includes("shellReady") && expr.includes("hasComposeBtn")) {
+          return { result: { value: { url: curUrl, path: `/thread/${tid}`, hasLogin: false, shellReady: true, hasTextarea: true, hasComposeBtn: false, routeKey: "thread", msgCount: 0, hasStop: false, connStatus: "" } } };
+        }
+        if (expr.includes("__kstudio_muse_bridge_cleanup") && !expr.includes("if (typeof window.__kstudio_muse_bridge_cleanup === 'function')")) {
+          const m = expr.match(/"bridgeToken":"([^"]+)"/);
+          if (m) bridgeToken = m[1];
+          latestSnap = { bridgeToken, url: curUrl, path: `/thread/${tid}`, threadId: tid, routeKey: "thread", slotState: "closed", hasStop: false, hasLogin: false, connStatus: "", unreadCount: 0, userItems: [], assistantItems: [] };
+          return { result: { value: latestSnap } };
+        }
+        if (expr.includes("HTMLTextAreaElement.prototype")) return { result: { value: { ok: true, msgCount: 0, msgIds: [] } } };
+        if (expr.includes("__kstudio_wait_send_ready")) return { result: { value: true } };
+        if (expr.includes("__kstudio_check_send_accepted")) {
+          if (!mousePressed) {
+            return { result: { value: { status: "pending", taMissing: false, msgCount: 0, msgIds: [], msgCountIncreased: false, slotOpen: true, sendEnabled: true, draftMatches: true, hasRect: true, x: 100, y: 100 } } };
+          }
+          return { result: { value: { status: "accepted", taMissing: false, msgCount: 1, msgIds: ["u-m"], msgCountIncreased: true, slotOpen: false, sendEnabled: false, draftMatches: false, hasRect: false, x: 0, y: 0 } } };
+        }
+        if (expr.includes("fetch(src")) {
+          await delay(140);
+          return { result: { value: { ok: true, mime: "image/png", b64: pngB64, bytes: 12 } } };
+        }
+        if (expr.includes("__kstudio_muse_snapshot")) return { result: { value: latestSnap } };
+        return { result: { value: false } };
+      }
+      if (method === "Input.dispatchMouseEvent" && params.type === "mousePressed") {
+        mousePressed = true;
+        setTimeout(() => {
+          latestSnap = {
+            bridgeToken,
+            url: curUrl,
+            path: `/thread/${tid}`,
+            threadId: tid,
+            routeKey: "thread",
+            slotState: "closed",
+            hasStop: false,
+            hasLogin: false,
+            connStatus: "",
+            unreadCount: 0,
+            userItems: [makeTestUserBubble("u-m", "send image", 0)],
+            assistantItems: [
+              { id: "a-img", turnId: "mt-img", busy: false, streaming: false, domIndex: 1, markdown: "Here is image", imageSrcs: [imgUrl] },
+            ],
+          };
+          emitFn("Runtime.bindingCalled", { name: "__kstudio_dom_event", payload: JSON.stringify(latestSnap) });
+        }, 25);
+        return {};
+      }
+      return {};
+    },
+  });
+
+  const t = new ChromeCdpMuseTransport({
+    cdpUrl: srv.cdpUrl,
+    accountId: "acc-h5",
+    settleQuietMs: 40,
+    bgTaskDiscoveryGraceMs: 0,
+  });
+  try {
+    const r = await t.runTurn(
+      { threadId: tid, prompt: "send image", signal: AbortSignal.timeout(4000) },
+      { onMedia: (item) => receivedMedia.push(item) },
+    );
+    assert.equal(receivedMedia.length, 1);
+    assert.equal(receivedMedia[0].bytes, 12);
+    assert.deepEqual(r.anchorCandidate?.syncedMediaKeys, [imgUrl]);
+    assert.equal(r.anchorCandidate?.syncedMediaBytes, 12);
+  } finally {
+    await t.close();
+    await srv.close();
+  }
+});
+
+test("Layer 2 idleWatch late sync, H7 narrow sidebar exemption, and H3 abort on invalidation/route change", async () => {
+  const tid = "11111111-2222-4333-8444-555555555503";
+  const curUrl = `https://muse.ai/thread/${tid}`;
+  let idleToken = "";
+  let emitFn = null;
+  const foreignAlerts = [];
+  const latePayloads = [];
+  let blockLateResolve = null;
+
+  const baseIdle = (overrides = {}) => ({
+    bridgeToken: idleToken,
+    url: curUrl,
+    path: `/thread/${tid}`,
+    threadId: tid,
+    hasLogin: false,
+    sidebarRows: [
+      { idx: 0, isMain: true, isCurrent: false, hasUnread: false, sig: "00000001" },
+      { idx: 1, isMain: false, isCurrent: true, hasUnread: false, sig: "000000aa" },
+    ],
+    switcherUnread: false,
+    mainUserIds: [],
+    userItems: [{ id: "u-1", busy: false, domIndex: 0 }],
+    assistantItems: [],
+    ...overrides,
+  });
+
+  const srv = await createFakeCdpServer({
+    getUrl: () => curUrl,
+    onCommand: (method, params, { emit }) => {
+      emitFn = emit;
+      if (method === "Runtime.evaluate") {
+        const expr = params.expression || "";
+        if (expr.includes("__kstudio_idle_watch_cleanup") && !expr.includes("if (typeof window.__kstudio_idle_watch_cleanup === 'function')")) {
+          const m = expr.match(/"bridgeToken":"([^"]+)"/);
+          if (m) idleToken = m[1];
+          return { result: { value: baseIdle() } };
+        }
+        return { result: { value: baseIdle() } };
+      }
+      return {};
+    },
+  });
+
+  const t = new ChromeCdpMuseTransport({
+    cdpUrl: srv.cdpUrl,
+    accountId: "acc-l2-sync",
+    idleHealthCheckMs: 60_000,
+    onForeignActivity: (ev) => foreignAlerts.push(ev),
+    onLateAssistantBubbles: async (payload) => {
+      latePayloads.push(payload);
+      if (blockLateResolve) {
+        await new Promise((resolve) => { blockLateResolve = resolve; });
+      }
+      return { ok: true, acceptedMediaSrcs: [] };
+    },
+  });
+  try {
+    await t.startIdleWatch();
+    t.activateSettledTurnAnchor({
+      accountId: "acc-l2-sync",
+      studioSessionId: "s-l2",
+      studioTurnId: "t-l2",
+      threadId: tid,
+      sentUserMsgId: "u-1",
+      museTurnId: "mt-l2",
+      syncedAssistantIds: ["a-1"],
+      assistantFingerprints: { "a-1": "0123456789abcdef" },
+      syncedMediaKeys: [],
+      syncedMediaBytes: 0,
+    });
+
+    // Late Bubble 3 + current row sig rename (no unread) -> sync fires AND unread:top-changed suppressed
+    emitFn("Runtime.bindingCalled", {
+      name: "__kstudio_idle_dom_event",
+      payload: JSON.stringify(
+        baseIdle({
+          sidebarRows: [
+            { idx: 0, isMain: true, isCurrent: false, hasUnread: false, sig: "00000001" },
+            { idx: 1, isMain: false, isCurrent: true, hasUnread: false, sig: "000000bb" },
+          ],
+          assistantItems: [
+            { id: "a-3", turnId: "mt-l2", busy: false, streaming: false, domIndex: 2, markdown: "Late Bubble 3", imageSrcs: [] },
+          ],
+        }),
+      ),
+    });
+    await delay(80);
+    assert.equal(latePayloads.length, 1);
+    assert.equal(latePayloads[0].studioTurnId, "t-l2");
+    assert.equal(latePayloads[0].assistants[0].id, "a-3");
+    assert.equal(foreignAlerts.length, 0);
+
+    // Non-current top-changed row MUST still trigger detectSidebarIntrusion alert
+    const topAlert = detectSidebarIntrusion(
+      { rows: [{ idx: 0, isMain: true, isCurrent: false, hasUnread: false, sig: "1" }, { idx: 1, isMain: false, isCurrent: false, hasUnread: false, sig: "a" }], switcherUnread: false },
+      { rows: [{ idx: 0, isMain: true, isCurrent: false, hasUnread: false, sig: "1" }, { idx: 1, isMain: false, isCurrent: false, hasUnread: false, sig: "b" }], switcherUnread: false },
+      { isCreatingNewThread: false, isIdle: true, suppressTopChangedForAnchoredLateReply: true, seenEventKeys: new Set() },
+    );
+    assert.equal(topAlert.length, 1);
+    assert.equal(topAlert[0].kind, "unread_indicator");
+
+    // H3: in-flight idle sync aborts cleanly when anchor invalidated / route changes
+    blockLateResolve = () => {};
+    emitFn("Runtime.bindingCalled", {
+      name: "__kstudio_idle_dom_event",
+      payload: JSON.stringify(
+        baseIdle({
+          assistantItems: [
+            { id: "a-4", turnId: "mt-l2", busy: false, streaming: false, domIndex: 3, markdown: "In-flight bubble", imageSrcs: [] },
+          ],
+        }),
+      ),
+    });
+    await delay(40);
+    assert.equal(latePayloads.length, 2);
+    t.invalidateSettledTurnAnchors({ studioTurnId: "t-l2" });
+    assert.equal(latePayloads[1].signal.aborted, true);
+    blockLateResolve?.();
+  } finally {
+    await t.close();
+    await srv.close();
+  }
+});
+
+test("H4 + C3 pre-turn reconcile via loadPersistedAnchor, museTurnId partitioning, and foreign user block", async () => {
+  const tid = "11111111-2222-4333-8444-555555555504";
+  const curUrl = `https://muse.ai/thread/${tid}`;
+  let bridgeToken = "";
+  let emitFn = null;
+  let latestSnap = null;
+  const order = [];
+  let mousePressed = false;
+
+  const srv = await createFakeCdpServer({
+    getUrl: () => curUrl,
+    onCommand: (method, params, { emit }) => {
+      emitFn = emit;
+      if (method === "Runtime.evaluate") {
+        const expr = params.expression || "";
+        if (expr.includes("shellReady") && expr.includes("hasComposeBtn")) {
+          return { result: { value: { url: curUrl, path: `/thread/${tid}`, hasLogin: false, shellReady: true, hasTextarea: true, hasComposeBtn: false, routeKey: "thread", msgCount: 2, hasStop: false, connStatus: "" } } };
+        }
+        if (expr.includes("__kstudio_muse_bridge_cleanup") && !expr.includes("if (typeof window.__kstudio_muse_bridge_cleanup === 'function')")) {
+          const m = expr.match(/"bridgeToken":"([^"]+)"/);
+          if (m) bridgeToken = m[1];
+          latestSnap = {
+            bridgeToken,
+            url: curUrl,
+            path: `/thread/${tid}`,
+            threadId: tid,
+            routeKey: "thread",
+            slotState: "closed",
+            hasStop: false,
+            hasLogin: false,
+            connStatus: "",
+            unreadCount: 0,
+            userItems: [makeTestUserBubble("u-1", "old prompt", 0)],
+            assistantItems: [
+              { id: "a-late-old", turnId: "mt-old", busy: false, streaming: false, domIndex: 1, markdown: "Late from turn 1", imageSrcs: [] },
+            ],
+          };
+          return { result: { value: latestSnap } };
+        }
+        if (expr.includes("HTMLTextAreaElement.prototype")) return { result: { value: { ok: true, msgCount: 2, msgIds: ["u-1", "a-late-old"] } } };
+        if (expr.includes("__kstudio_wait_send_ready")) return { result: { value: true } };
+        if (expr.includes("__kstudio_check_send_accepted")) {
+          if (!mousePressed) {
+            return { result: { value: { status: "pending", taMissing: false, msgCount: 2, msgIds: ["u-1", "a-late-old"], msgCountIncreased: false, slotOpen: true, sendEnabled: true, draftMatches: true, hasRect: true, x: 100, y: 100 } } };
+          }
+          return { result: { value: { status: "accepted", taMissing: false, msgCount: 3, msgIds: ["u-1", "a-late-old", "u-2"], msgCountIncreased: true, slotOpen: false, sendEnabled: false, draftMatches: false, hasRect: false, x: 0, y: 0 } } };
+        }
+        if (expr.includes("__kstudio_muse_snapshot")) return { result: { value: latestSnap } };
+        return { result: { value: false } };
+      }
+      if (method === "Input.dispatchMouseEvent" && params.type === "mousePressed") {
+        mousePressed = true;
+        order.push("send");
+        setTimeout(() => {
+          latestSnap = {
+            bridgeToken,
+            url: curUrl,
+            path: `/thread/${tid}`,
+            threadId: tid,
+            routeKey: "thread",
+            slotState: "closed",
+            hasStop: false,
+            hasLogin: false,
+            connStatus: "",
+            unreadCount: 0,
+            userItems: [
+              makeTestUserBubble("u-1", "old prompt", 0),
+              makeTestUserBubble("u-2", "turn 2", 2),
+            ],
+            assistantItems: [
+              { id: "a-late-old", turnId: "mt-old", busy: false, streaming: false, domIndex: 1, markdown: "Late from turn 1", imageSrcs: [] },
+              // Same museTurnId as Turn 1 appearing after u-2 must be excluded from Turn 2
+              { id: "a-stray-old", turnId: "mt-old", busy: false, streaming: false, domIndex: 3, markdown: "Stray old group", imageSrcs: [] },
+              { id: "a-turn-2", turnId: "mt-2", busy: false, streaming: false, domIndex: 4, markdown: "Turn 2 reply", imageSrcs: [] },
+            ],
+          };
+          emitFn("Runtime.bindingCalled", { name: "__kstudio_dom_event", payload: JSON.stringify(latestSnap) });
+        }, 25);
+        return {};
+      }
+      return {};
+    },
+  });
+
+  const t = new ChromeCdpMuseTransport({
+    cdpUrl: srv.cdpUrl,
+    accountId: "acc-preturn",
+    settleQuietMs: 40,
+    bgTaskDiscoveryGraceMs: 0,
+    loadPersistedAnchor: () => ({
+      accountId: "acc-preturn",
+      studioSessionId: "s-1",
+      studioTurnId: "t-1",
+      threadId: tid,
+      sentUserMsgId: "u-1",
+      museTurnId: "mt-old",
+      syncedAssistantIds: [],
+      assistantFingerprints: {},
+      syncedMediaKeys: [],
+      syncedMediaBytes: 0,
+    }),
+    onLateAssistantBubbles: async (payload) => {
+      order.push(`reconcile:${payload.assistants.map((a) => a.id).join(",")}`);
+      return { ok: true, acceptedMediaSrcs: [] };
+    },
+  });
+  try {
+    const r = await t.runTurn({ threadId: tid, prompt: "turn 2", signal: AbortSignal.timeout(4000) }, {});
+    assert.deepEqual(order, ["reconcile:a-late-old", "send"]);
+    assert.equal(r.text, "Turn 2 reply");
+
+    // Foreign user after sentUserMsgId blocks late sync
+    const foreignSel = selectLateAssistantItems(
+      {
+        accountId: "acc-preturn",
+        studioSessionId: "s-1",
+        studioTurnId: "t-1",
+        threadId: tid,
+        sentUserMsgId: "u-1",
+        museTurnId: "mt-old",
+        syncedAssistantIds: [],
+        assistantFingerprints: {},
+        syncedMediaKeys: [],
+        syncedMediaBytes: 0,
+      },
+      {
+        threadId: tid,
+        userItems: [
+          { id: "u-1", busy: false, domIndex: 0 },
+          { id: "u-foreign", busy: false, domIndex: 2 },
+        ],
+        assistantItems: [
+          { id: "a-foreign", turnId: "mt-old", busy: false, streaming: false, domIndex: 3, markdown: "Foreign", imageSrcs: [] },
+        ],
+      },
+    );
+    assert.equal(foreignSel.hasForeignUser, true);
+    assert.equal(foreignSel.assistants.length, 0);
+  } finally {
+    await t.close();
+    await srv.close();
   }
 });
 

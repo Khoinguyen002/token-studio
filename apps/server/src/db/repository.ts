@@ -168,6 +168,7 @@ interface RawTurnRow {
   started_at: number;
   finished_at: number | null;
   duration_ms: number | null;
+  revision?: number | null;
   hq_reply_ref_json?: string | null;
 }
 
@@ -358,6 +359,7 @@ function mapTurnRow(row: RawTurnRow): StoredTurn {
     startedAt: Number(row.started_at),
     finishedAt: row.finished_at != null ? Number(row.finished_at) : undefined,
     durationMs: row.duration_ms != null ? Number(row.duration_ms) : undefined,
+    revision: row.revision != null && Number(row.revision) > 0 ? Number(row.revision) : undefined,
     hqReplyRef: safeJsonParse<HqReplyRef | null>(row.hq_reply_ref_json ?? null, null),
   };
 }
@@ -1429,8 +1431,18 @@ export class StudioRepository {
     }
 
     params.push(id);
-    this.db.prepare(`UPDATE sessions SET ${sets.join(", ")} WHERE id = ?`).run(...params);
-    return this.getSession(id);
+    return withTransaction(this.db, () => {
+      this.db.prepare(`UPDATE sessions SET ${sets.join(", ")} WHERE id = ?`).run(...params);
+      if (
+        data.resetExternalSessionId ||
+        data.handoverKind === "compact" ||
+        data.handoverKind === "revert" ||
+        data.handoverKind === "switch"
+      ) {
+        this.deactivateMuseTurnAnchorsForSession(id);
+      }
+      return this.getSession(id);
+    });
   }
 
   clearPendingCompactedSummary(id: string): void {
@@ -1446,33 +1458,38 @@ export class StudioRepository {
    * so the next turn triggers proactive transcript handover instead of dropping history.
    */
   invalidateExternalSessionsForAccount(adapterId: AdapterId, accountId: string): number {
-    const info = this.db
-      .prepare(
-        `UPDATE sessions
-         SET external_session_id = NULL,
-             external_session_adapter_id = ?,
-             external_session_account_id = ?,
-             updated_at = ?
-         WHERE external_session_id IS NOT NULL
-           AND (
-             external_session_account_id = ?
-             OR (external_session_account_id IS NULL AND ? = 'default')
-           )
-           AND (
-             external_session_adapter_id = ?
-             OR (external_session_adapter_id IS NULL AND adapter_id = ?)
-           )`,
-      )
-      .run(
-        adapterId,
-        `__invalidated__:${accountId}`,
-        Date.now(),
-        accountId,
-        accountId,
-        adapterId,
-        adapterId,
-      );
-    return Number(info.changes ?? 0);
+    return withTransaction(this.db, () => {
+      if (adapterId === "muse") {
+        this.deactivateMuseTurnAnchorsForAccount(accountId);
+      }
+      const info = this.db
+        .prepare(
+          `UPDATE sessions
+           SET external_session_id = NULL,
+               external_session_adapter_id = ?,
+               external_session_account_id = ?,
+               updated_at = ?
+           WHERE external_session_id IS NOT NULL
+             AND (
+               external_session_account_id = ?
+               OR (external_session_account_id IS NULL AND ? = 'default')
+             )
+             AND (
+               external_session_adapter_id = ?
+               OR (external_session_adapter_id IS NULL AND adapter_id = ?)
+             )`,
+        )
+        .run(
+          adapterId,
+          `__invalidated__:${accountId}`,
+          Date.now(),
+          accountId,
+          accountId,
+          adapterId,
+          adapterId,
+        );
+      return Number(info.changes ?? 0);
+    });
   }
 
   deleteSession(id: string): boolean {
@@ -1749,6 +1766,13 @@ export class StudioRepository {
   /** Delete a turn and everything after it (revert). Returns the number of removed turns. */
   deleteTurnsFromSeq(sessionId: string, fromSeq: number): number {
     return withTransaction(this.db, () => {
+      this.db
+        .prepare(
+          `DELETE FROM muse_turn_anchors
+           WHERE studio_session_id = ?
+             AND studio_turn_id IN (SELECT id FROM turns WHERE session_id = ? AND seq >= ?)`,
+        )
+        .run(sessionId, sessionId, fromSeq);
       this.db
         .prepare(`DELETE FROM turns_fts WHERE session_id = ? AND seq >= ?`)
         .run(sessionId, fromSeq);
@@ -3513,4 +3537,543 @@ export class StudioRepository {
       return { ok: true, approval: this.getHqApproval(id)! };
     });
   }
+
+  private mapMuseTurnAnchorRow(row: Record<string, unknown>): MuseTurnAnchorRecord {
+    return {
+      studioTurnId: String(row.studio_turn_id),
+      accountId: String(row.account_id),
+      studioSessionId: String(row.studio_session_id),
+      threadId: String(row.thread_id),
+      sentUserMsgId: row.sent_user_msg_id ? String(row.sent_user_msg_id) : null,
+      museTurnId: row.muse_turn_id ? String(row.muse_turn_id) : null,
+      syncedAssistantIds: safeJsonParse<string[]>(row.synced_assistant_ids_json as string | null, []),
+      assistantFingerprints: safeJsonParse<Record<string, string>>(
+        row.assistant_fingerprints_json as string | null,
+        {},
+      ),
+      syncedMediaKeys: safeJsonParse<string[]>(row.synced_media_keys_json as string | null, []),
+      syncedMediaBytes: Number(row.synced_media_bytes ?? 0),
+      revision: Number(row.revision ?? 0),
+      active: Number(row.active ?? 0) === 1,
+      createdAt: Number(row.created_at ?? 0),
+      updatedAt: Number(row.updated_at ?? 0),
+    };
+  }
+
+  upsertMuseTurnAnchor(input: {
+    studioTurnId: string;
+    accountId: string;
+    studioSessionId: string;
+    threadId: string;
+    sentUserMsgId?: string | null;
+    museTurnId?: string | null;
+    syncedAssistantIds?: string[];
+    assistantFingerprints?: Record<string, string>;
+    syncedMediaKeys?: string[];
+    syncedMediaBytes?: number;
+    active?: boolean;
+    updatedAt?: number;
+  }): MuseTurnAnchorRecord | null {
+    return withTransaction(this.db, () => {
+      const turn = this.db
+        .prepare(`SELECT id, session_id, status, adapter_id, revision FROM turns WHERE id = ?`)
+        .get(input.studioTurnId) as
+        | { id: string; session_id: string; status: string; adapter_id: string; revision?: number | null }
+        | undefined;
+      if (
+        !turn ||
+        String(turn.session_id) !== input.studioSessionId ||
+        String(turn.status) !== "completed" ||
+        String(turn.adapter_id) !== "muse"
+      ) {
+        return null;
+      }
+      const sess = this.db
+        .prepare(
+          `SELECT id, external_session_id, external_session_adapter_id, external_session_account_id
+           FROM sessions WHERE id = ?`,
+        )
+        .get(input.studioSessionId) as
+        | {
+            id: string;
+            external_session_id: string | null;
+            external_session_adapter_id: string | null;
+            external_session_account_id: string | null;
+          }
+        | undefined;
+      if (
+        !sess ||
+        sess.external_session_id !== input.threadId ||
+        sess.external_session_adapter_id !== "muse" ||
+        !(
+          sess.external_session_account_id === input.accountId ||
+          (sess.external_session_account_id == null && input.accountId === "default")
+        )
+      ) {
+        return null;
+      }
+
+      const now = input.updatedAt ?? Date.now();
+      const activeFlag = input.active === false ? 0 : 1;
+      if (activeFlag === 1) {
+        this.db
+          .prepare(
+            `UPDATE muse_turn_anchors
+             SET active = 0, updated_at = ?
+             WHERE studio_session_id = ? AND studio_turn_id <> ? AND active = 1`,
+          )
+          .run(now, input.studioSessionId, input.studioTurnId);
+      }
+
+      const existing = this.db
+        .prepare(`SELECT * FROM muse_turn_anchors WHERE studio_turn_id = ?`)
+        .get(input.studioTurnId) as Record<string, unknown> | undefined;
+
+      const syncedIds = Array.from(new Set(input.syncedAssistantIds ?? []));
+      const fps = input.assistantFingerprints ?? {};
+      const mediaKeys = Array.from(new Set(input.syncedMediaKeys ?? []));
+      const mediaBytes = Math.max(0, Math.trunc(input.syncedMediaBytes ?? 0));
+      const baseRevision = Math.max(
+        Number(existing?.revision ?? 0),
+        Number(turn.revision ?? 0),
+      );
+
+      this.db
+        .prepare(
+          `INSERT INTO muse_turn_anchors (
+             studio_turn_id, account_id, studio_session_id, thread_id,
+             sent_user_msg_id, muse_turn_id,
+             synced_assistant_ids_json, assistant_fingerprints_json,
+             synced_media_keys_json, synced_media_bytes,
+             revision, active, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(studio_turn_id) DO UPDATE SET
+             account_id = excluded.account_id,
+             studio_session_id = excluded.studio_session_id,
+             thread_id = excluded.thread_id,
+             sent_user_msg_id = COALESCE(excluded.sent_user_msg_id, muse_turn_anchors.sent_user_msg_id),
+             muse_turn_id = COALESCE(excluded.muse_turn_id, muse_turn_anchors.muse_turn_id),
+             synced_assistant_ids_json = excluded.synced_assistant_ids_json,
+             assistant_fingerprints_json = excluded.assistant_fingerprints_json,
+             synced_media_keys_json = excluded.synced_media_keys_json,
+             synced_media_bytes = MAX(muse_turn_anchors.synced_media_bytes, excluded.synced_media_bytes),
+             revision = MAX(muse_turn_anchors.revision, excluded.revision),
+             active = excluded.active,
+             updated_at = excluded.updated_at`,
+        )
+        .run(
+          input.studioTurnId,
+          input.accountId,
+          input.studioSessionId,
+          input.threadId,
+          input.sentUserMsgId ?? null,
+          input.museTurnId ?? null,
+          JSON.stringify(syncedIds),
+          JSON.stringify(fps),
+          JSON.stringify(mediaKeys),
+          mediaBytes,
+          baseRevision,
+          activeFlag,
+          existing ? Number(existing.created_at ?? now) : now,
+          now,
+        );
+
+      const saved = this.db
+        .prepare(`SELECT * FROM muse_turn_anchors WHERE studio_turn_id = ?`)
+        .get(input.studioTurnId) as Record<string, unknown> | undefined;
+      return saved ? this.mapMuseTurnAnchorRow(saved) : null;
+    });
+  }
+
+  getActiveMuseTurnAnchor(studioTurnId: string): MuseTurnAnchorRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT a.*
+         FROM muse_turn_anchors a
+         INNER JOIN turns t ON t.id = a.studio_turn_id
+         INNER JOIN sessions s ON s.id = a.studio_session_id
+         WHERE a.studio_turn_id = ?
+           AND a.active = 1
+           AND t.status = 'completed'
+           AND t.adapter_id = 'muse'
+           AND s.external_session_id = a.thread_id
+           AND s.external_session_adapter_id = 'muse'
+           AND (
+             s.external_session_account_id = a.account_id
+             OR (s.external_session_account_id IS NULL AND a.account_id = 'default')
+           )`,
+      )
+      .get(studioTurnId) as Record<string, unknown> | undefined;
+    return row ? this.mapMuseTurnAnchorRow(row) : null;
+  }
+
+  getActiveMuseTurnAnchorForSession(opts: {
+    accountId: string;
+    threadId: string;
+    studioSessionId?: string;
+  }): MuseTurnAnchorRecord | null {
+    const where: string[] = [
+      "a.active = 1",
+      "a.account_id = ?",
+      "a.thread_id = ?",
+      "t.status = 'completed'",
+      "t.adapter_id = 'muse'",
+      "s.external_session_id = a.thread_id",
+      "s.external_session_adapter_id = 'muse'",
+      "(s.external_session_account_id = a.account_id OR (s.external_session_account_id IS NULL AND a.account_id = 'default'))",
+    ];
+    const params: Array<string> = [opts.accountId, opts.threadId];
+    if (opts.studioSessionId) {
+      where.push("a.studio_session_id = ?");
+      params.push(opts.studioSessionId);
+    }
+    const row = this.db
+      .prepare(
+        `SELECT a.*
+         FROM muse_turn_anchors a
+         INNER JOIN turns t ON t.id = a.studio_turn_id
+         INNER JOIN sessions s ON s.id = a.studio_session_id
+         WHERE ${where.join(" AND ")}
+         ORDER BY t.seq DESC, a.updated_at DESC
+         LIMIT 1`,
+      )
+      .get(...params) as Record<string, unknown> | undefined;
+    return row ? this.mapMuseTurnAnchorRow(row) : null;
+  }
+
+  deactivateMuseTurnAnchorsForSession(studioSessionId: string): number {
+    const info = this.db
+      .prepare(`UPDATE muse_turn_anchors SET active = 0, updated_at = ? WHERE studio_session_id = ? AND active = 1`)
+      .run(Date.now(), studioSessionId);
+    return Number(info.changes ?? 0);
+  }
+
+  deactivateMuseTurnAnchorsForAccount(accountId: string): number {
+    const info = this.db
+      .prepare(`UPDATE muse_turn_anchors SET active = 0, updated_at = ? WHERE account_id = ? AND active = 1`)
+      .run(Date.now(), accountId);
+    return Number(info.changes ?? 0);
+  }
+
+  appendLateMuseTurnContent(input: AppendLateMuseTurnContentInput): AppendLateMuseTurnContentResult {
+    const maxMediaCount = input.maxMediaCount ?? 8;
+    const maxMediaBytes = input.maxMediaBytes ?? 50 * 1024 * 1024;
+    const now = input.updatedAt ?? Date.now();
+    const allMediaKeys = (input.mediaItems ?? []).map((m) => m.key);
+
+    return withTransaction(this.db, () => {
+      const anchorRow = this.db
+        .prepare(`SELECT * FROM muse_turn_anchors WHERE studio_turn_id = ? AND active = 1`)
+        .get(input.studioTurnId) as Record<string, unknown> | undefined;
+      const turnRow = this.db
+        .prepare(`SELECT * FROM turns WHERE id = ?`)
+        .get(input.studioTurnId) as unknown as RawTurnRow | undefined;
+      const sessRow = this.db
+        .prepare(
+          `SELECT id, external_session_id, external_session_adapter_id, external_session_account_id
+           FROM sessions WHERE id = ?`,
+        )
+        .get(input.studioSessionId) as
+        | {
+            id: string;
+            external_session_id: string | null;
+            external_session_adapter_id: string | null;
+            external_session_account_id: string | null;
+          }
+        | undefined;
+
+      if (
+        !anchorRow ||
+        !turnRow ||
+        !sessRow ||
+        String(anchorRow.account_id) !== input.accountId ||
+        String(anchorRow.studio_session_id) !== input.studioSessionId ||
+        String(anchorRow.thread_id) !== input.threadId ||
+        String(turnRow.session_id) !== input.studioSessionId ||
+        String(turnRow.status) !== "completed" ||
+        String(turnRow.adapter_id) !== "muse" ||
+        sessRow.external_session_id !== input.threadId ||
+        sessRow.external_session_adapter_id !== "muse" ||
+        !(
+          sessRow.external_session_account_id === input.accountId ||
+          (sessRow.external_session_account_id == null && input.accountId === "default")
+        )
+      ) {
+        return {
+          changed: false,
+          revision: anchorRow ? Number(anchorRow.revision ?? 0) : 0,
+          turn: null,
+          anchor: null,
+          acceptedMediaKeys: [],
+          rejectedMediaKeys: allMediaKeys,
+          reason: "ownership_mismatch",
+        };
+      }
+
+      const blocks = safeJsonParse<StoredTurnBlock[]>(turnRow.blocks_json, []).slice();
+      if (blocks.length === 0 && String(turnRow.text ?? "").trim().length > 0) {
+        blocks.push({
+          id: String(turnRow.id),
+          type: "text",
+          text: String(turnRow.text),
+          startedAt: Number(turnRow.started_at),
+          finishedAt: Number(turnRow.finished_at ?? turnRow.started_at),
+        });
+      }
+
+      const syncedIdsList = safeJsonParse<string[]>(
+        anchorRow.synced_assistant_ids_json as string | null,
+        [],
+      );
+      const syncedIds = new Set(syncedIdsList);
+      const fingerprints: Record<string, string> = {
+        ...safeJsonParse<Record<string, string>>(
+          anchorRow.assistant_fingerprints_json as string | null,
+          {},
+        ),
+      };
+      const syncedMediaList = safeJsonParse<string[]>(
+        anchorRow.synced_media_keys_json as string | null,
+        [],
+      );
+      const syncedMedia = new Set(syncedMediaList);
+      let syncedMediaBytes = Math.max(0, Number(anchorRow.synced_media_bytes ?? 0));
+
+      let changed = false;
+      let metadataChanged = false;
+      const acceptedMediaKeys: string[] = [];
+      const rejectedMediaKeys: string[] = [];
+
+      for (const item of input.assistants) {
+        const cleanText = item.text.trim();
+        if (!cleanText || !item.id) continue;
+        const prevFp = fingerprints[item.id];
+        if (prevFp === item.fingerprint) {
+          continue;
+        }
+        const blockId = `muse:${item.id}`;
+        const existingIdx = blocks.findIndex((b) => b.type === "text" && b.id === blockId);
+        if (existingIdx >= 0) {
+          const existing = blocks[existingIdx]!;
+          if (existing.type === "text" && existing.text !== cleanText) {
+            blocks[existingIdx] = {
+              ...existing,
+              text: cleanText,
+              finishedAt: now,
+            };
+            changed = true;
+          }
+          fingerprints[item.id] = item.fingerprint;
+          syncedIds.add(item.id);
+          metadataChanged = true;
+        } else if (syncedIds.has(item.id)) {
+          // Initial turn bubble already included in the turnId block; only expand in place on strict prefix match.
+          const initIdx = blocks.findIndex(
+            (b) =>
+              b.type === "text" &&
+              b.id === String(turnRow.id) &&
+              cleanText.startsWith(b.text) &&
+              cleanText.length > b.text.length,
+          );
+          if (initIdx >= 0) {
+            const initBlock = blocks[initIdx]!;
+            if (initBlock.type === "text") {
+              blocks[initIdx] = {
+                ...initBlock,
+                text: cleanText,
+                finishedAt: now,
+              };
+              changed = true;
+            }
+          }
+          fingerprints[item.id] = item.fingerprint;
+          metadataChanged = true;
+        } else {
+          blocks.push({
+            id: blockId,
+            type: "text",
+            text: cleanText,
+            startedAt: item.createdAt ?? now,
+            finishedAt: now,
+          });
+          syncedIds.add(item.id);
+          fingerprints[item.id] = item.fingerprint;
+          changed = true;
+          metadataChanged = true;
+        }
+      }
+
+      for (const m of input.mediaItems ?? []) {
+        const md = m.markdown.trim();
+        const bytes = Math.max(0, Math.trunc(m.bytes));
+        if (!m.key || !md || syncedMedia.has(m.key)) {
+          rejectedMediaKeys.push(m.key);
+          continue;
+        }
+        if (syncedMedia.size >= maxMediaCount || syncedMediaBytes + bytes > maxMediaBytes) {
+          rejectedMediaKeys.push(m.key);
+          continue;
+        }
+        const keyHash = crypto.createHash("sha256").update(m.key).digest("hex").slice(0, 12);
+        blocks.push({
+          id: `muse-media:${keyHash}`,
+          type: "text",
+          text: md,
+          startedAt: now,
+          finishedAt: now,
+        });
+        syncedMedia.add(m.key);
+        syncedMediaBytes += bytes;
+        acceptedMediaKeys.push(m.key);
+        changed = true;
+        metadataChanged = true;
+      }
+
+      const currentRevision = Math.max(
+        Number(turnRow.revision ?? 0),
+        Number(anchorRow.revision ?? 0),
+      );
+      if (!changed) {
+        if (metadataChanged || (input.museTurnId && !anchorRow.muse_turn_id)) {
+          this.db
+            .prepare(
+              `UPDATE muse_turn_anchors
+               SET synced_assistant_ids_json = ?,
+                   assistant_fingerprints_json = ?,
+                   muse_turn_id = COALESCE(muse_turn_id, ?),
+                   updated_at = ?
+               WHERE studio_turn_id = ?`,
+            )
+            .run(
+              JSON.stringify(Array.from(syncedIds)),
+              JSON.stringify(fingerprints),
+              input.museTurnId ?? null,
+              now,
+              input.studioTurnId,
+            );
+        }
+        return {
+          changed: false,
+          revision: currentRevision,
+          turn: mapTurnRow(turnRow),
+          anchor: this.getActiveMuseTurnAnchor(input.studioTurnId),
+          acceptedMediaKeys,
+          rejectedMediaKeys,
+          reason: "no_change",
+        };
+      }
+
+      const nextText = blocks
+        .filter((b): b is Extract<StoredTurnBlock, { type: "text" }> => b.type === "text")
+        .map((b) => b.text.trim())
+        .filter(Boolean)
+        .join("\n\n");
+      const nextRevision = currentRevision + 1;
+
+      this.db
+        .prepare(
+          `UPDATE turns
+           SET text = ?, blocks_json = ?, revision = ?
+           WHERE id = ?`,
+        )
+        .run(nextText, JSON.stringify(blocks), nextRevision, input.studioTurnId);
+
+      this.db
+        .prepare(
+          `UPDATE muse_turn_anchors
+           SET synced_assistant_ids_json = ?,
+               assistant_fingerprints_json = ?,
+               synced_media_keys_json = ?,
+               synced_media_bytes = ?,
+               muse_turn_id = COALESCE(muse_turn_id, ?),
+               revision = ?,
+               updated_at = ?
+           WHERE studio_turn_id = ?`,
+        )
+        .run(
+          JSON.stringify(Array.from(syncedIds)),
+          JSON.stringify(fingerprints),
+          JSON.stringify(Array.from(syncedMedia)),
+          syncedMediaBytes,
+          input.museTurnId ?? null,
+          nextRevision,
+          now,
+          input.studioTurnId,
+        );
+
+      this.db
+        .prepare(
+          `UPDATE sessions
+           SET last_message_at = MAX(last_message_at, ?), updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(now, now, input.studioSessionId);
+
+      this.upsertTurnFts({
+        id: String(turnRow.id),
+        sessionId: String(turnRow.session_id),
+        seq: Number(turnRow.seq),
+        prompt: String(turnRow.prompt ?? ""),
+        text: nextText,
+        error: turnRow.error ? String(turnRow.error) : undefined,
+        tools: safeJsonParse<StoredToolTrace[]>(turnRow.tools_json, []),
+      });
+
+      const updatedTurnRow = this.db
+        .prepare(`SELECT * FROM turns WHERE id = ?`)
+        .get(input.studioTurnId) as unknown as RawTurnRow;
+      const updatedAnchorRow = this.db
+        .prepare(`SELECT * FROM muse_turn_anchors WHERE studio_turn_id = ?`)
+        .get(input.studioTurnId) as Record<string, unknown>;
+
+      return {
+        changed: true,
+        revision: nextRevision,
+        turn: mapTurnRow(updatedTurnRow),
+        anchor: this.mapMuseTurnAnchorRow(updatedAnchorRow),
+        acceptedMediaKeys,
+        rejectedMediaKeys,
+      };
+    });
+  }
+}
+
+export interface MuseTurnAnchorRecord {
+  studioTurnId: string;
+  accountId: string;
+  studioSessionId: string;
+  threadId: string;
+  sentUserMsgId: string | null;
+  museTurnId: string | null;
+  syncedAssistantIds: string[];
+  assistantFingerprints: Record<string, string>;
+  syncedMediaKeys: string[];
+  syncedMediaBytes: number;
+  revision: number;
+  active: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface AppendLateMuseTurnContentInput {
+  accountId: string;
+  studioSessionId: string;
+  studioTurnId: string;
+  threadId: string;
+  museTurnId?: string | null;
+  assistants: Array<{ id: string; text: string; fingerprint: string; createdAt?: number }>;
+  mediaItems?: Array<{ key: string; bytes: number; markdown: string }>;
+  maxMediaCount?: number;
+  maxMediaBytes?: number;
+  updatedAt?: number;
+}
+
+export interface AppendLateMuseTurnContentResult {
+  changed: boolean;
+  revision: number;
+  turn: StoredTurn | null;
+  anchor: MuseTurnAnchorRecord | null;
+  acceptedMediaKeys: string[];
+  rejectedMediaKeys: string[];
+  reason?: string;
 }

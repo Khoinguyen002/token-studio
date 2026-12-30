@@ -49,6 +49,7 @@ import { extractArtifactsFromStoredTurns, mergeAgyArtifacts } from "../agy/helpe
 import { fetchNoRedirect } from "../claude-code/providers/shared.js";
 import { loadStoredConfig } from "../config.js";
 import type { StudioRepository } from "../db/repository.js";
+import type { MuseTurnAnchorCandidate } from "./muse-chrome-transport.js";
 import {
   isBuiltinMcpEnabled,
   resolveMuseMcpContext,
@@ -1179,6 +1180,87 @@ export class AgentSessionManager {
     return this.compactingSessions.has(sessionId);
   }
 
+  applyLateMuseTurnOutput(input: {
+    accountId: string;
+    studioSessionId: string;
+    studioTurnId: string;
+    threadId: string;
+    museTurnId?: string | null;
+    assistants: Array<{ id: string; text: string; fingerprint: string }>;
+    mediaItems: Array<{ key: string; bytes: number; markdown: string; storedFilePath?: string }>;
+  }): {
+    ok: boolean;
+    changed: boolean;
+    acceptedMediaKeys?: string[];
+    rejectedMediaKeys?: string[];
+    retryable?: boolean;
+  } {
+    const allMediaKeys = input.mediaItems.map((m) => m.key);
+    if (
+      this.shuttingDown ||
+      this.deletingSessions.has(input.studioSessionId) ||
+      this.compactingSessions.has(input.studioSessionId)
+    ) {
+      return {
+        ok: false,
+        changed: false,
+        acceptedMediaKeys: [],
+        rejectedMediaKeys: allMediaKeys,
+        retryable: false,
+      };
+    }
+    const now = Date.now();
+    const res = this.repo.appendLateMuseTurnContent({
+      accountId: input.accountId,
+      studioSessionId: input.studioSessionId,
+      studioTurnId: input.studioTurnId,
+      threadId: input.threadId,
+      museTurnId: input.museTurnId ?? null,
+      assistants: input.assistants,
+      mediaItems: input.mediaItems.map((m) => ({
+        key: m.key,
+        bytes: m.bytes,
+        markdown: m.markdown,
+      })),
+      updatedAt: now,
+    });
+    if (res.reason === "ownership_mismatch") {
+      this.taskServices?.museService?.invalidateSettledTurnAnchors(input.accountId, {
+        studioTurnId: input.studioTurnId,
+      });
+      return {
+        ok: false,
+        changed: false,
+        acceptedMediaKeys: [],
+        rejectedMediaKeys: res.rejectedMediaKeys,
+        retryable: false,
+      };
+    }
+    if (res.changed && res.turn) {
+      this.broadcast({
+        type: "turn_updated",
+        sessionId: input.studioSessionId,
+        turnId: input.studioTurnId,
+        revision: res.revision,
+        text: res.turn.text,
+        blocks: res.turn.blocks ?? [],
+        updatedAt: now,
+      });
+      this.broadcast({
+        type: "session_updated",
+        sessionId: input.studioSessionId,
+        updatedAt: now,
+        lastMessageAt: now,
+      });
+    }
+    return {
+      ok: true,
+      changed: res.changed,
+      acceptedMediaKeys: res.acceptedMediaKeys,
+      rejectedMediaKeys: res.rejectedMediaKeys,
+    };
+  }
+
   listActiveSummaries(): ActiveSessionRuntimeSummary[] {
     const out: ActiveSessionRuntimeSummary[] = [];
     for (const rt of this.activeTurns.values()) {
@@ -1847,6 +1929,10 @@ export class AgentSessionManager {
       this.taskServices?.agyManager?.forgetSession(sessionId);
     }
     this.museThreadContextCache.delete(sessionId);
+    this.repo.deactivateMuseTurnAnchorsForSession(sessionId);
+    this.taskServices?.museService?.invalidateSettledTurnAnchors(undefined, {
+      studioSessionId: sessionId,
+    });
 
     const removed = detail.turns.filter((t) => t.seq >= target.seq);
     const remaining = detail.turns.filter((t) => t.seq < target.seq);
@@ -1989,6 +2075,10 @@ export class AgentSessionManager {
         await this.taskServices?.agyManager?.closeSession(id);
         this.taskServices?.agyManager?.forgetSession(id);
         this.museThreadContextCache.delete(id);
+        this.repo.deactivateMuseTurnAnchorsForSession(id);
+        this.taskServices?.museService?.invalidateSettledTurnAnchors(undefined, {
+          studioSessionId: id,
+        });
         await this.taskServices?.taskManager.killSessionTasks(id);
         this.taskServices?.scheduleManager.cancelSessionJobs(id);
         this.taskServices?.wakeupDispatcher.clearSession(id);
@@ -3310,6 +3400,7 @@ export class AgentSessionManager {
     let aborted = false;
     let createdFreshThread = !externalSessionId;
     let nextExternalSessionId = externalSessionId;
+    let museAnchorCandidate: MuseTurnAnchorCandidate | null = null;
     let adapterDiagnostics: AdapterTurnDiagnostics | undefined;
     let usedPendingCompaction = false;
     let taskMcp: import("@studio/protocol").TaskMcpConfig | undefined;
@@ -3770,7 +3861,12 @@ export class AgentSessionManager {
           return museSvc ? museSvc.runTurn(museInput) : runMuse(museInput);
         };
         let museRes:
-          | { threadId: string | null; modeInstructionFingerprint?: string }
+          | {
+              threadId: string | null;
+              modeInstructionFingerprint?: string;
+              anchorCandidate?: MuseTurnAnchorCandidate | null;
+              unfinishedBgWork?: boolean;
+            }
           | undefined;
         try {
           museRes = await invokeMuse(initialMuseThreadId, museHandoverContext);
@@ -3795,6 +3891,10 @@ export class AgentSessionManager {
             throw err;
           }
           // Upstream thread vanished before prompt was sent: build sanitized handover & retry once.
+          this.repo.deactivateMuseTurnAnchorsForSession(session.id);
+          this.taskServices?.museService?.invalidateSettledTurnAnchors(undefined, {
+            studioSessionId: session.id,
+          });
           const detailForHandover = this.repo.getSessionWithTurns(session.id);
           const priorTurns = detailForHandover
             ? {
@@ -3904,6 +4004,7 @@ export class AgentSessionManager {
           this.museThreadContextCache.set(session.id, nextCache);
         }
         if (museRes?.threadId) nextExternalSessionId = museRes.threadId;
+        if (museRes?.anchorCandidate) museAnchorCandidate = museRes.anchorCandidate;
       } else if (isNodeThinClientAgy) {
         const agyManager = this.taskServices?.agyManager;
         if (!agyManager) {
@@ -4201,9 +4302,8 @@ export class AgentSessionManager {
           const convCfg = this.taskServices.conversationsMcpServer.registerTurnToken({
             sessionId: session.id,
             turnId,
-            scopedProjectId: isMuseOriginatedSubagent
-              ? (session.projectId ?? "__muse_no_project__")
-              : undefined,
+            // No scopedProjectId: conversation reads are cross-project
+            // (read-only, redacted), including Muse-originated subagents.
             turnGate: rt.toolGate,
           });
           if (canEager) {
@@ -4911,6 +5011,35 @@ export class AgentSessionManager {
             externalSessionAccountId: nextExternalSessionId ? (resolvedAccountId ?? null) : null,
             lastMessageAt: finishedAt,
           });
+          if (
+            params.adapterId === "muse" &&
+            finalStatus === "completed" &&
+            !this.shuttingDown &&
+            !this.deletingSessions.has(session.id) &&
+            !this.compactingSessions.has(session.id) &&
+            museAnchorCandidate &&
+            nextExternalSessionId &&
+            resolvedAccountId
+          ) {
+            const savedAnchor = this.repo.upsertMuseTurnAnchor({
+              studioTurnId: turnId,
+              accountId: resolvedAccountId,
+              studioSessionId: session.id,
+              threadId: nextExternalSessionId,
+              sentUserMsgId: museAnchorCandidate.sentUserMsgId,
+              museTurnId: museAnchorCandidate.museTurnId,
+              syncedAssistantIds: museAnchorCandidate.syncedAssistantIds,
+              assistantFingerprints: museAnchorCandidate.assistantFingerprints,
+              syncedMediaKeys: museAnchorCandidate.syncedMediaKeys,
+              syncedMediaBytes: museAnchorCandidate.syncedMediaBytes,
+            });
+            if (savedAnchor) {
+              this.taskServices?.museService?.activateSettledTurnAnchor(
+                resolvedAccountId,
+                savedAnchor,
+              );
+            }
+          }
           if (finalStatus === "completed" && (usedPendingCompaction || Boolean(externalSessionId))) {
             this.repo.clearPendingCompactedSummary(session.id);
           }
@@ -5575,6 +5704,10 @@ export class AgentSessionManager {
     }
 
     this.compactingSessions.add(params.sessionId);
+    this.repo.deactivateMuseTurnAnchorsForSession(params.sessionId);
+    this.taskServices?.museService?.invalidateSettledTurnAnchors(undefined, {
+      studioSessionId: params.sessionId,
+    });
     const startedAt = Date.now();
     try {
       if (

@@ -5139,7 +5139,7 @@ export async function resolveMuseMcpContext(params: {
       sectionLines.push(
         "",
         "[HUB CONVERSATIONS (studio_conversations)]",
-        "Prefer `search_conversations` / `get_conversation` / `read_conversation_turn` (with `leaseToken`). Scoped to the current project only.",
+        "Prefer `search_conversations` / `get_conversation` / `read_conversation_turn` (with `leaseToken`). Read-only, cross-project allowed.",
       );
     }
     if (enabledBuiltins.tasks) {

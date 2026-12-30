@@ -50,6 +50,10 @@ import { validateMuseCdpUrl } from "./muse-cdp-client.js";
 import {
   ChromeCdpMuseTransport,
   type MuseChromeForeignActivityEvent,
+  type MuseLateAssistantSyncPayload,
+  type MuseLateAssistantSyncResult,
+  type MuseTurnAnchorCandidate,
+  type SettledMuseTurnAnchor,
 } from "./muse-chrome-transport.js";
 export {
   MuseAccountNotFoundError,
@@ -1383,6 +1387,13 @@ export interface MuseTransport {
   watchStop?(): Promise<{ ok: boolean }>;
   auditSessions?(): Promise<MuseAuditSessionsResult>;
   auditHistory?(threadId: string | null, limit?: number): Promise<MuseAuditHistoryResult>;
+  activateSettledTurnAnchor?(anchor: SettledMuseTurnAnchor): void;
+  invalidateSettledTurnAnchors?(filter?: {
+    threadId?: string;
+    studioSessionId?: string;
+    studioTurnId?: string;
+    all?: true;
+  }): void;
   runTurn(
     req: {
       threadId?: string | null;
@@ -1392,7 +1403,12 @@ export interface MuseTransport {
       signal: AbortSignal;
     },
     cb: MuseTurnTransportCallbacks,
-  ): Promise<{ threadId: string | null; text: string }>;
+  ): Promise<{
+    threadId: string | null;
+    text: string;
+    anchorCandidate?: MuseTurnAnchorCandidate | null;
+    unfinishedBgWork?: boolean;
+  }>;
   close(): void | Promise<void>;
 }
 
@@ -2326,6 +2342,25 @@ export interface MuseSubagentBridge {
 export interface MuseLifecycleHooks {
   hasActiveTurnForAccount?: (accountId: string) => boolean;
   onInvalidateAccountSessions?: (accountId: string) => number | void;
+  onLateAssistantTurnContent?: (input: {
+    accountId: string;
+    studioSessionId: string;
+    studioTurnId: string;
+    threadId: string;
+    museTurnId?: string | null;
+    assistants: Array<{ id: string; text: string; fingerprint: string }>;
+    mediaItems: Array<{ key: string; bytes: number; markdown: string; storedFilePath?: string }>;
+  }) => {
+    ok: boolean;
+    changed: boolean;
+    acceptedMediaKeys?: string[];
+    rejectedMediaKeys?: string[];
+    retryable?: boolean;
+  };
+  loadActiveMuseTurnAnchor?: (opts: {
+    accountId: string;
+    threadId: string;
+  }) => SettledMuseTurnAnchor | null;
 }
 
 export interface MuseServiceOptions {
@@ -3006,6 +3041,11 @@ export class MuseService {
     string,
     { sessionId: string; projectId?: string; threadId?: string | null; endedAt: number }
   >();
+  private readonly recentTurnSecrets = new Map<string, { value: string; expiresAt: number }>();
+  private readonly unfinishedBgWorkByAccount = new Map<
+    string,
+    { threadId: string | null; sessionId: string; recordedAt: number; expiresAt: number }
+  >();
   private readonly quotaBatchSemaphore = new ConcurrencySemaphore(3);
   private approvalQueue: Array<{
     sessionId: string;
@@ -3448,6 +3488,7 @@ export class MuseService {
     this.localQuarantinedAccounts.add(accountId);
     this.invalidateQuotaOnQuarantine(accountId);
     this.revokeLeases({ accountId });
+    this.invalidateSettledTurnAnchors(accountId, { all: true });
     this.loggerBus?.warn(
       "agent",
       "muse.chrome.foreign_activity",
@@ -3512,6 +3553,10 @@ export class MuseService {
             reason: ev.reason,
             lastEventAt: ev.lastEventAt,
           }),
+        onLateAssistantBubbles: (payload) =>
+          this.handleLateAssistantBubbles(runtime.accountId, payload),
+        loadPersistedAnchor: ({ accountId, threadId }) =>
+          this.lifecycleHooks.loadActiveMuseTurnAnchor?.({ accountId, threadId }) ?? null,
       });
       runtime.transport = created;
       return created;
@@ -3519,6 +3564,169 @@ export class MuseService {
     const created = new PythonMuseWorkerTransport({ authFile });
     runtime.transport = created;
     return created;
+  }
+
+  activateSettledTurnAnchor(accountId: string, anchor: SettledMuseTurnAnchor): void {
+    const rt = this.runtimes.get(accountId);
+    rt?.transport?.activateSettledTurnAnchor?.(anchor);
+  }
+
+  invalidateSettledTurnAnchors(
+    accountId?: string,
+    filter?: { threadId?: string; studioSessionId?: string; studioTurnId?: string; all?: true },
+  ): void {
+    if (accountId !== undefined) {
+      const rt = this.runtimes.get(accountId);
+      rt?.transport?.invalidateSettledTurnAnchors?.(filter);
+      return;
+    }
+    for (const rt of this.runtimes.values()) {
+      rt.transport?.invalidateSettledTurnAnchors?.(filter);
+    }
+  }
+
+  private async handleLateAssistantBubbles(
+    accountId: string,
+    payload: MuseLateAssistantSyncPayload,
+  ): Promise<MuseLateAssistantSyncResult> {
+    const stageDir = this.runtimes.get(accountId)?.transport?.getStageDir?.() ?? null;
+    const cleanupPayloadTempMedia = () => {
+      for (const m of payload.media) {
+        const expectedReqPrefix = stageDir ? (m.item.reqId ?? "__missing_req_id__") : undefined;
+        const safePath = this.isAllowedStagePath(m.item.tempPath, stageDir, expectedReqPrefix);
+        if (safePath) this.cleanupStagedFile(safePath, Boolean(stageDir));
+      }
+    };
+    const unlinkStored = (paths: string[]) => {
+      for (const p of paths) {
+        try {
+          fs.unlinkSync(p);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+    };
+
+    if (
+      this.shuttingDown ||
+      this.isAccountQuarantined(accountId) ||
+      payload.signal.aborted ||
+      !payload.isStillValid()
+    ) {
+      cleanupPayloadTempMedia();
+      return { ok: false, retryable: false };
+    }
+
+    const activeSecrets = this.getActiveEphemeralSecrets();
+    const cleanedAssistants: Array<{ id: string; text: string; fingerprint: string }> = [];
+    for (const a of payload.assistants) {
+      if (!a.text.trim()) continue;
+      // Strip stray inline [[STUDIO_TITLE: ...]] tags without re-firing onSessionTitle.
+      const te = new MuseTitleTagExtractor();
+      const p1 = te.push(a.text);
+      const p2 = te.finish();
+      const stripped = `${p1.text}${p2.text}`.trim();
+      if (!stripped) continue;
+      let safe = redactMuseText(stripped, this.redactContext).text;
+      // Fail-closed exact-secret guard (covers closed non-clean turn tokens in recentTurnSecrets).
+      let leaked = false;
+      for (const entry of activeSecrets) {
+        if (entry.value.length >= 6 && safe.includes(entry.value)) {
+          safe = safe.split(entry.value).join(entry.mask);
+          if (safe.includes(entry.value)) {
+            leaked = true;
+            break;
+          }
+        }
+      }
+      if (leaked || !safe.trim()) continue;
+      cleanedAssistants.push({
+        id: a.id,
+        text: safe,
+        fingerprint: a.fingerprint,
+      });
+    }
+
+    const ingestedMedia: Array<{
+      key: string;
+      bytes: number;
+      markdown: string;
+      storedFilePath: string;
+    }> = [];
+    for (const m of payload.media) {
+      const expectedReqPrefix = stageDir ? (m.item.reqId ?? "__missing_req_id__") : undefined;
+      if (payload.signal.aborted || !payload.isStillValid() || this.isAccountQuarantined(accountId)) {
+        cleanupPayloadTempMedia();
+        unlinkStored(ingestedMedia.map((x) => x.storedFilePath));
+        return { ok: false, retryable: false };
+      }
+      const saved = this.ingestStagedMediaWithPath(
+        payload.studioSessionId,
+        m.item,
+        stageDir,
+        expectedReqPrefix,
+      );
+      if (saved) {
+        ingestedMedia.push({
+          key: m.src,
+          bytes: saved.bytes,
+          markdown: saved.markdown,
+          storedFilePath: saved.storedFilePath,
+        });
+      }
+    }
+
+    if (cleanedAssistants.length === 0 && ingestedMedia.length === 0) {
+      return { ok: true, acceptedMediaSrcs: [] };
+    }
+    if (
+      this.shuttingDown ||
+      this.isAccountQuarantined(accountId) ||
+      payload.signal.aborted ||
+      !payload.isStillValid()
+    ) {
+      unlinkStored(ingestedMedia.map((x) => x.storedFilePath));
+      return { ok: false, retryable: false };
+    }
+    const hook = this.lifecycleHooks.onLateAssistantTurnContent;
+    if (!hook) {
+      unlinkStored(ingestedMedia.map((x) => x.storedFilePath));
+      return { ok: false, retryable: false };
+    }
+    let res: ReturnType<NonNullable<MuseLifecycleHooks["onLateAssistantTurnContent"]>>;
+    try {
+      res = hook({
+        accountId,
+        studioSessionId: payload.studioSessionId,
+        studioTurnId: payload.studioTurnId,
+        threadId: payload.threadId,
+        museTurnId: payload.museTurnId,
+        assistants: cleanedAssistants,
+        mediaItems: ingestedMedia,
+      });
+    } catch (err) {
+      unlinkStored(ingestedMedia.map((x) => x.storedFilePath));
+      throw err;
+    }
+    if (!res.ok) {
+      unlinkStored(ingestedMedia.map((x) => x.storedFilePath));
+      return { ok: false, retryable: Boolean(res.retryable), acceptedMediaSrcs: [] };
+    }
+    if (!res.changed) {
+      unlinkStored(ingestedMedia.map((x) => x.storedFilePath));
+      return { ok: true, acceptedMediaSrcs: [] };
+    }
+    if (res.rejectedMediaKeys && res.rejectedMediaKeys.length > 0) {
+      const rejected = new Set(res.rejectedMediaKeys);
+      unlinkStored(
+        ingestedMedia.filter((x) => rejected.has(x.key)).map((x) => x.storedFilePath),
+      );
+    }
+    const bgPending = this.unfinishedBgWorkByAccount.get(accountId);
+    if (bgPending && bgPending.threadId === payload.threadId) {
+      this.unfinishedBgWorkByAccount.delete(accountId);
+    }
+    return { ok: true, acceptedMediaSrcs: res.acceptedMediaKeys ?? [] };
   }
 
   private async disposeTransport(runtime: MuseAccountRuntime): Promise<void> {
@@ -4071,6 +4279,18 @@ export class MuseService {
     expectedStageDir?: string | null,
     expectedReqPrefix?: string,
   ): string | null {
+    return (
+      this.ingestStagedMediaWithPath(sessionId, item, expectedStageDir, expectedReqPrefix)
+        ?.markdown ?? null
+    );
+  }
+
+  private ingestStagedMediaWithPath(
+    sessionId: string,
+    item: MuseMediaItem,
+    expectedStageDir?: string | null,
+    expectedReqPrefix?: string,
+  ): { markdown: string; storedFilePath: string; bytes: number } | null {
     const resolvedTemp = this.isAllowedStagePath(item.tempPath, expectedStageDir, expectedReqPrefix);
     if (!resolvedTemp) {
       try {
@@ -4134,7 +4354,8 @@ export class MuseService {
     const dir = this.attachmentsDirResolver(sessionId);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const storedName = `${crypto.randomBytes(4).toString("hex")}-${finalBase}`;
-    fs.writeFileSync(path.join(dir, storedName), buf, { mode: 0o600 });
+    const storedFilePath = path.join(dir, storedName);
+    fs.writeFileSync(storedFilePath, buf, { mode: 0o600 });
 
     const url = `/api/sessions/${encodeURIComponent(sessionId)}/attachments/${encodeURIComponent(storedName)}`;
     const caption =
@@ -4145,7 +4366,11 @@ export class MuseService {
         .slice(0, 160) || finalBase;
     const finalExt = path.extname(finalBase).toLowerCase();
     const isInline = INLINE_MEDIA_EXTS.has(finalExt) || item.kind === "image" || item.kind === "video" || item.kind === "audio";
-    return isInline ? `![${caption}](${url})` : `[${caption}](${url})`;
+    return {
+      markdown: isInline ? `![${caption}](${url})` : `[${caption}](${url})`,
+      storedFilePath,
+      bytes: buf.byteLength,
+    };
   }
 
   rotateToken(): string {
@@ -4153,12 +4378,25 @@ export class MuseService {
     const filePath = this.getTokenFilePath();
     if (filePath) safeWriteText0600(filePath, `${fresh}\n`);
     this.token = fresh;
+    this.recentTurnSecrets.clear();
+    this.unfinishedBgWorkByAccount.clear();
     this.bumpSecretVersion();
     this.revokeLeases({ all: true });
     return fresh;
   }
 
   getActiveEphemeralSecrets(): ExactSecretEntry[] {
+    const now = Date.now();
+    let pruned = false;
+    for (const [k, entry] of this.recentTurnSecrets) {
+      if (entry.expiresAt <= now) {
+        this.recentTurnSecrets.delete(k);
+        pruned = true;
+      }
+    }
+    if (pruned) {
+      this.bumpSecretVersion();
+    }
     if (this.cachedSecretVersion === this.secretVersion) {
       return this.cachedSecrets;
     }
@@ -4174,6 +4412,9 @@ export class MuseService {
       if (!lease.cleanMessageMode) {
         push(lease.rawLeaseToken, "[REDACTED_MUSE_LEASE]");
       }
+    }
+    for (const entry of this.recentTurnSecrets.values()) {
+      push(entry.value, "[REDACTED_MUSE_LEASE]");
     }
     for (const { auth } of this.store.getAllCachedAuthConfigs()) {
       if (auth.mcpToken && auth.mcpToken.length >= 12) {
@@ -4300,6 +4541,9 @@ export class MuseService {
 
   async closeAll(): Promise<void> {
     this.shuttingDown = true;
+    this.recentTurnSecrets.clear();
+    this.unfinishedBgWorkByAccount.clear();
+    this.bumpSecretVersion();
     this.watcher?.stopAll();
     this.revokeLeases({ all: true });
     const transports = new Set<MuseTransport>();
@@ -5239,7 +5483,12 @@ export class MuseService {
 
   async runTurn(
     input: MuseRunInput,
-  ): Promise<{ threadId: string | null; modeInstructionFingerprint?: string }> {
+  ): Promise<{
+    threadId: string | null;
+    modeInstructionFingerprint?: string;
+    anchorCandidate?: MuseTurnAnchorCandidate | null;
+    unfinishedBgWork?: boolean;
+  }> {
     const targetAcc = this.store.resolveAccountForRequest(input.accountId);
     if (!targetAcc) {
       throw new Error("Chưa cấu hình tài khoản Muse. Mở Settings → Providers → Muse để thêm cookie hoặc Chrome GUI CDP.");
@@ -5452,6 +5701,40 @@ export class MuseService {
 
         const requiresAckBeforeAdmission =
           isCleanMode && transport instanceof ChromeCdpMuseTransport;
+        const pendingBgWork = this.unfinishedBgWorkByAccount.get(targetAcc.id);
+        if (pendingBgWork && Date.now() >= pendingBgWork.expiresAt) {
+          this.unfinishedBgWorkByAccount.delete(targetAcc.id);
+        }
+        const activePendingBgWork = this.unfinishedBgWorkByAccount.get(targetAcc.id);
+        const blockedByUnfinishedBgWork = Boolean(
+          isCleanMode &&
+            activePendingBgWork &&
+            Date.now() < activePendingBgWork.expiresAt &&
+            activePendingBgWork.threadId &&
+            activePendingBgWork.threadId !== (input.externalSessionId ?? null),
+        );
+        if (blockedByUnfinishedBgWork) {
+          this.loggerBus?.warn(
+            "agent",
+            "muse.clean_mcp.blocked_unfinished_bg",
+            `Blocked clean-mode MCP lease on session "${input.sessionId}" because background work on thread "${activePendingBgWork?.threadId}" may still be running.`,
+            {
+              sessionId: input.sessionId,
+              data: {
+                accountId: targetAcc.id,
+                pendingThreadId: activePendingBgWork?.threadId ?? null,
+                targetThreadId: input.externalSessionId ?? null,
+              },
+            },
+          );
+          input.emit({
+            sessionId: input.sessionId,
+            turnId: input.turnId,
+            type: "status",
+            message:
+              "Cảnh báo: tác vụ nền từ hội thoại trước vẫn có thể đang chạy trên tài khoản Muse này — tạm khóa MCP cho lượt ở hội thoại khác để tránh ghi nhầm.",
+          });
+        }
 
         const lease: MuseLease = {
           accountId: targetAcc.id,
@@ -5479,9 +5762,13 @@ export class MuseService {
           projectId: input.projectId,
           projectPath: scope.nodePath,
           projectName,
-          writable: writableForLease,
-          autoApproveWrites: Boolean(input.writable && !input.isSubagent && input.autoApproveWrites),
-          sandboxExec: Boolean(input.writable && !input.isSubagent && input.sandboxExec),
+          writable: blockedByUnfinishedBgWork ? false : writableForLease,
+          autoApproveWrites:
+            !blockedByUnfinishedBgWork &&
+            Boolean(input.writable && !input.isSubagent && input.autoApproveWrites),
+          sandboxExec:
+            !blockedByUnfinishedBgWork &&
+            Boolean(input.writable && !input.isSubagent && input.sandboxExec),
           isSubagent: Boolean(input.isSubagent),
           sf: input.sf ?? this.sfFallback!,
           emit: input.emit,
@@ -5489,11 +5776,12 @@ export class MuseService {
           privilegedController,
           signal: leaseSignal,
           expiresAt: Date.now() + LEASE_DURATION_MS,
-          admissionState: requiresAckBeforeAdmission ? "preparing" : "active",
+          admissionState:
+            requiresAckBeforeAdmission || blockedByUnfinishedBgWork ? "preparing" : "active",
           leaseGen: this.nextLeaseGen++,
           inFlightMcpCalls: 0,
           totalMcpCalls: 0,
-          suspectWriteBlocked: false,
+          suspectWriteBlocked: blockedByUnfinishedBgWork,
           readFilesByPath: new Map(),
           readFilesByRev: new Map(),
         };
@@ -5512,7 +5800,7 @@ export class MuseService {
         try {
           this.assertNotQuarantined(targetAcc.id, targetAcc.label);
           this.activeLeases.set(tokenHash, lease);
-          if (!requiresAckBeforeAdmission) {
+          if (!requiresAckBeforeAdmission && !blockedByUnfinishedBgWork) {
             this.activeLeaseByAccount.set(targetAcc.id, lease);
           }
           this.bumpSecretVersion();
@@ -5633,7 +5921,7 @@ export class MuseService {
               isBuiltinMcpEnabled(storedForTurn, "studio_widgets"),
           );
           if (hasConvEnabled) {
-            extraHints.push("`search_conversations`, `get_conversation`, `read_conversation_turn` (chỉ đọc hội thoại trong project hiện tại)");
+            extraHints.push("`search_conversations`, `get_conversation`, `read_conversation_turn` (chỉ đọc, đọc được hội thoại cross-project)");
           }
           if (hasTodoEnabled) {
             extraHints.push("`todo_list`, `todo_write`");
@@ -5801,6 +6089,7 @@ export class MuseService {
                 // C1: Only admit from waiting_for_ack with confirmed full match AND resolved threadId
                 if (
                   requiresAckBeforeAdmission &&
+                  !blockedByUnfinishedBgWork &&
                   ack.confirmed === true &&
                   Boolean(ack.threadId) &&
                   !leaseSignal.aborted &&
@@ -5951,6 +6240,19 @@ export class MuseService {
 
           // Wait briefly if any MCP call or approval is still finishing (H9)
           await this.waitForDrain(lease);
+          if (res.unfinishedBgWork) {
+            this.unfinishedBgWorkByAccount.set(targetAcc.id, {
+              threadId: resolvedThreadId,
+              sessionId: input.sessionId,
+              recordedAt: Date.now(),
+              expiresAt: Date.now() + 600_000,
+            });
+          } else {
+            const curBg = this.unfinishedBgWorkByAccount.get(targetAcc.id);
+            if (curBg && curBg.threadId === resolvedThreadId) {
+              this.unfinishedBgWorkByAccount.delete(targetAcc.id);
+            }
+          }
           if (lease.cleanMessageMode) {
             this.lastCleanTurnByAccount.set(lease.accountId, {
               sessionId: lease.sessionId,
@@ -5962,7 +6264,12 @@ export class MuseService {
           if (lease.contextReadVersion && resolvedThreadId) {
             this.recordThreadContextRead(lease.accountId, resolvedThreadId, lease.contextReadVersion);
           }
-          return { threadId: resolvedThreadId, modeInstructionFingerprint };
+          return {
+            threadId: resolvedThreadId,
+            modeInstructionFingerprint,
+            anchorCandidate: res.anchorCandidate ?? null,
+            unfinishedBgWork: res.unfinishedBgWork,
+          };
         } finally {
           lease.admissionState = "closed";
           releasePendingThreadStart?.();
@@ -5983,6 +6290,23 @@ export class MuseService {
           if (lease.taskMcpToken) {
             this.taskMcpServer?.revokeTurnToken(lease.taskMcpToken);
             lease.taskMcpToken = null;
+          }
+          if (!lease.cleanMessageMode && lease.rawLeaseToken && lease.rawLeaseToken.length >= 6) {
+            const nowSec = Date.now();
+            this.recentTurnSecrets.delete(tokenHash);
+            this.recentTurnSecrets.set(tokenHash, {
+              value: lease.rawLeaseToken,
+              expiresAt: nowSec + 900_000,
+            });
+            for (const [k, v] of this.recentTurnSecrets) {
+              if (v.expiresAt <= nowSec) this.recentTurnSecrets.delete(k);
+            }
+            while (this.recentTurnSecrets.size > 100) {
+              const oldest = this.recentTurnSecrets.keys().next().value;
+              if (oldest === undefined) break;
+              this.recentTurnSecrets.delete(oldest);
+            }
+            this.bumpSecretVersion();
           }
           if (this.activeLeaseByAccount.get(targetAcc.id) === lease) {
             this.activeLeaseByAccount.delete(targetAcc.id);
@@ -6515,12 +6839,12 @@ export class MuseService {
         if (!isBuiltinMcpEnabled(stored, "studio_conversations")) {
           return errOut("studio_conversations is disabled in K Studio Settings.");
         }
-        if (!lease.projectId) {
-          return errOut("studio_conversations requires a project-scoped session in Muse mode.");
-        }
         if (combinedSignal.aborted) return errOut("Muse lease aborted.");
+        // Cross-project conversation reads are allowed (read-only tools,
+        // redacted output); no scopedProjectId so search/get/read can reach
+        // conversations in any project, matching non-Muse agents.
         const res = await this.conversationsMcpServer.invokeTool(
-          { sessionId: lease.sessionId, turnId: lease.turnId, scopedProjectId: lease.projectId },
+          { sessionId: lease.sessionId, turnId: lease.turnId },
           name,
           rawArgs,
         );

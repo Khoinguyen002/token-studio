@@ -150,6 +150,36 @@ export const SubagentSummarySchema = z.object({
 });
 export type SubagentSummary = z.infer<typeof SubagentSummarySchema>;
 
+export const StoredTurnBlockSchema = z.discriminatedUnion("type", [
+  z.object({
+    id: z.string(),
+    type: z.literal("widget"),
+    widget: TurnWidgetSchema,
+    createdAt: z.number().optional(),
+  }),
+  z.object({
+    id: z.string(),
+    type: z.literal("thinking"),
+    text: z.string(),
+    startedAt: z.number().optional(),
+    finishedAt: z.number().optional(),
+  }),
+  z.object({
+    id: z.string(),
+    type: z.literal("text"),
+    text: z.string(),
+    startedAt: z.number().optional(),
+    finishedAt: z.number().optional(),
+  }),
+  z.object({
+    id: z.string(),
+    type: z.literal("tool"),
+    toolCallId: z.string(),
+    startedAt: z.number().optional(),
+  }),
+]);
+export type StoredTurnBlock = z.infer<typeof StoredTurnBlockSchema>;
+
 export const StudioEventSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("turn_widget"),
@@ -292,6 +322,15 @@ export const StudioEventSchema = z.discriminatedUnion("type", [
     status: z.enum(["completed", "aborted", "error"]).optional(),
     durationMs: z.number(),
     eventSeq: z.number().int().positive().optional(),
+  }),
+  z.object({
+    type: z.literal("turn_updated"),
+    sessionId: z.string(),
+    turnId: z.string(),
+    revision: z.number().int().positive(),
+    text: z.string(),
+    blocks: z.array(StoredTurnBlockSchema),
+    updatedAt: z.number(),
   }),
   z.object({
     type: z.literal("session_updated"),
