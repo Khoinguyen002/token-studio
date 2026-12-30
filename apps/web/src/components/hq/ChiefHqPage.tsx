@@ -1135,12 +1135,6 @@ export function ChiefHqPage({
             </div>
           )}
 
-          {streaming && (
-            <span className="hidden sm:inline-flex items-center gap-1.5 rounded-full bg-coastal-500 px-2 py-0.5 text-[10.5px] font-semibold text-white">
-              <span aria-hidden="true" className="w-1.5 h-1.5 rounded-full bg-white animate-pulse" />
-              <span>Đang xử lý…</span>
-            </span>
-          )}
           {!wsConnected && (
             <span
               title="Đang kết nối lại…"
@@ -1150,11 +1144,6 @@ export function ChiefHqPage({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
-          {activeTasks.length > 0 && (
-            <span className="hidden md:inline-flex items-center gap-1 rounded-full bg-coastal-500 px-2 py-0.5 text-[10.5px] font-mono tabular-nums font-semibold text-white">
-              {activeTasks.length} đang chạy
-            </span>
-          )}
           {pendingApprovals.length > 0 && (
             <button
               type="button"
@@ -1226,13 +1215,6 @@ export function ChiefHqPage({
         className="md:hidden shrink-0 flex items-center justify-between gap-2 px-3 py-2 border-b border-white/[0.06] bg-agy-sidebar/90 text-xs cursor-pointer"
       >
         <div className="flex items-center gap-2 min-w-0">
-          <span
-            className={`rounded-full px-2 py-0.5 text-[10px] font-mono tabular-nums font-semibold ${
-              activeTasks.length > 0 ? "bg-coastal-500 text-white" : "bg-zinc-700 text-zinc-100"
-            }`}
-          >
-            {activeTasks.length} đang chạy
-          </span>
           <span
             className={`rounded-full px-2 py-0.5 text-[10px] font-mono tabular-nums font-semibold ${
               pendingApprovals.length > 0 ? "bg-amber-400 text-zinc-950" : "bg-zinc-700 text-zinc-100"
