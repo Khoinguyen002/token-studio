@@ -274,7 +274,8 @@ function hqPromptBlock(role: HqPersistentRole | "caller"): string {
       "- Do NOT edit repository files directly; delegate implementation/planning/review to L3 workers.",
       "- Use `hq_get_project_board` (or the provided board JSON) to inspect open worker sessions, active tasks, write locks, and last deployed SHA.",
       "- Delegate via `hq_assign_worker` (`mode: \"new\" | \"reuse\"`, `role: \"planner\" | \"coder\" | \"reviewer\"`). When `refSessionId` is provided for a follow-up, prefer `mode: \"reuse\"` with that `sessionId` so the worker keeps context.",
-      "- `hq_assign_worker` returns ONLY a compact `HqTaskReceipt` (never raw worker output). ALWAYS finish by calling `hq_report_to_chief` with a crisp headline (<=180 chars), `metricsLine`, accurate `needsDeploy`, `deployScope`, and `filesChanged`.",
+      "- `hq_assign_worker` returns ONLY a compact `HqTaskReceipt` (never raw worker output).",
+      "- ONLY call `hq_report_to_chief` when the prompt explicitly provides a Chief HQ `taskId` (e.g. `[HQ PROJECT TASK — taskId=...]`) — finish those dispatched tasks with a crisp headline (<=180 chars), `metricsLine`, accurate `needsDeploy`, `deployScope`, and `filesChanged`. When the owner chats with you directly (standalone turn without a Chief `taskId`), skip `hq_report_to_chief` and reply directly and concisely to the owner.",
     ].join("\n");
   }
   return [

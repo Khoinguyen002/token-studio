@@ -11,6 +11,7 @@ import type { Hono } from "hono";
 import { z } from "zod";
 import type { ServerDeps } from "../routes/deps.js";
 import { HqOrchestratorError } from "./orchestrator.js";
+import { buildProfileId } from "./registry.js";
 import { assertProjectInNode } from "./scope.js";
 
 const DispatchDevOpsBodySchema = z.object({
@@ -252,6 +253,70 @@ export function registerHqRoutes(app: Hono, deps: ServerDeps): void {
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
     }
+  });
+
+  app.get("/api/hq/lead/session", async (c) => {
+    const projectId = c.req.query("projectId")?.trim() || null;
+    const nodeId = c.req.query("nodeId")?.trim() || null;
+    if (!projectId) {
+      return c.json({ error: "projectId query parameter is required." }, 400);
+    }
+    const project = repo.getProject(projectId);
+    if (!project) {
+      return c.json({ error: "Project not found." }, 404);
+    }
+    if (!project.nodeId) {
+      return c.json({ error: `Project "${project.name}" has no remote node attached.` }, 400);
+    }
+    if (nodeId) {
+      const scope = assertProjectInNode(project, nodeId);
+      if (!scope.ok) return c.json({ error: scope.error }, scope.status);
+    }
+    try {
+      const { session, profile } = await hqRegistry.getOrCreateWarmSession("lead", project);
+      const stats = deps.logStore?.getSessionContextStats?.(
+        session.id,
+        session.adapterId,
+        session.compactedAt ?? undefined,
+      );
+      return c.json({
+        session,
+        profile,
+        contextStats: {
+          lastContextUsedTokens: stats?.lastContextUsedTokens ?? null,
+          lastInputTokens: stats?.lastInputTokens ?? 0,
+          compactTokenThreshold: profile.compactTokenThreshold ?? 80_000,
+        },
+      });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  });
+
+  app.get("/api/hq/sessions", (c) => {
+    const nodeId = c.req.query("nodeId")?.trim() || null;
+    if (!nodeId) {
+      return c.json({ error: "nodeId query parameter is required." }, 400);
+    }
+    const chief = repo.findHqSession({
+      hqRole: "chief",
+      hqAgentId: buildProfileId("chief", nodeId),
+      projectId: null,
+    });
+    const devops = repo.findHqSession({
+      hqRole: "devops",
+      hqAgentId: buildProfileId("devops", nodeId),
+      projectId: null,
+    });
+    const rawLeads = repo.listSessions({ nodeId, hqRole: "lead", limit: 200 });
+    const seenProjects = new Set<string>();
+    const leads = [];
+    for (const s of rawLeads) {
+      if (!s.projectId || seenProjects.has(s.projectId)) continue;
+      seenProjects.add(s.projectId);
+      leads.push(s);
+    }
+    return c.json({ nodeId, chief, devops, leads });
   });
 
   app.post("/api/hq/devops/dispatch", async (c) => {

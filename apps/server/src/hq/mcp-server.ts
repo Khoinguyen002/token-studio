@@ -403,7 +403,7 @@ export class HqMcpServer {
         {
           name: "hq_report_to_chief",
           description:
-            "Report final compact receipt back to Chief and update the live Card on /hq.",
+            "Report final compact receipt back to Chief and update the live Card on /hq. ONLY call when the prompt explicitly provides a Chief HQ taskId; skip for direct owner conversations.",
           inputSchema: {
             type: "object",
             required: ["headline", "needsDeploy"],

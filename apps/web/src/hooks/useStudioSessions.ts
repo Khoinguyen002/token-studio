@@ -12,6 +12,7 @@ import {
   type WakeupPausedState,
   type AttachedContext,
   type CompactSessionResult,
+  type HqNodeSessionsResponse,
   type MuseAuditAlert,
   type MuseAuditSummary,
   type PermissionMode,
@@ -325,6 +326,49 @@ export function useStudioSessions(
   const hqPendingApprovalIdsRef = useRef<Set<string>>(new Set());
   const hqApprovalsSeqRef = useRef(0);
   const [hqPendingApprovalsCount, setHqPendingApprovalsCount] = useState(0);
+  const hqSessionsSeqRef = useRef(0);
+  const [hqSessions, setHqSessions] = useState<HqNodeSessionsResponse | null>(null);
+  const refreshHqSessions = useCallback(() => {
+    const seq = ++hqSessionsSeqRef.current;
+    void api
+      .hqSessions(workspaceNodeId)
+      .then((res) => {
+        if (seq !== hqSessionsSeqRef.current) return;
+        setHqSessions(res);
+      })
+      .catch(() => {
+        // Keep last verified per-node HQ sessions snapshot on transient error.
+      });
+  }, [workspaceNodeId]);
+  const refreshHqSessionsRef = useRef(refreshHqSessions);
+  refreshHqSessionsRef.current = refreshHqSessions;
+  const upsertHqSession = useCallback(
+    (session: SessionSummary) => {
+      if (session.nodeId && session.nodeId !== workspaceNodeId) return;
+      if (session.hqRole !== "chief" && session.hqRole !== "devops" && session.hqRole !== "lead") {
+        return;
+      }
+      setHqSessions((prev) => {
+        const base: HqNodeSessionsResponse =
+          prev && prev.nodeId === workspaceNodeId
+            ? prev
+            : { nodeId: workspaceNodeId, chief: null, devops: null, leads: [] };
+        if (session.hqRole === "chief") {
+          return { ...base, chief: session };
+        }
+        if (session.hqRole === "devops") {
+          return { ...base, devops: session };
+        }
+        if (!session.projectId) return base;
+        const leads = [
+          session,
+          ...base.leads.filter((l) => l.projectId !== session.projectId && l.id !== session.id),
+        ];
+        return { ...base, leads };
+      });
+    },
+    [workspaceNodeId],
+  );
   const sessionCacheRef = useRef<Map<string, SessionDetail>>(new Map());
   const sessionCacheVersionRef = useRef<Map<string, number>>(new Map());
   const prefetchInFlightRef = useRef<Set<string>>(new Set());
@@ -874,15 +918,16 @@ export function useStudioSessions(
       .then(async ([{ sessions: loaded }, loadedStored]) => {
         if (!active || explicitSelectionRef.current) return;
         const storedInList = Boolean(stored && loaded.some((s) => s.id === stored));
-        const storedIsLiveDevOps = Boolean(
+        const storedIsLiveHqSession = Boolean(
           stored &&
             loadedStored &&
             loadedStored.id === stored &&
-            loadedStored.hqRole === "devops" &&
+            (loadedStored.hqRole === "devops" ||
+              (loadedStored.hqRole === "lead" && Boolean(loadedStored.projectId))) &&
             !loadedStored.archived &&
             (!loadedStored.nodeId || loadedStored.nodeId === workspaceNodeId),
         );
-        const storedValid = storedInList || storedIsLiveDevOps;
+        const storedValid = storedInList || storedIsLiveHqSession;
         if (startedStored && storedValid) return;
         const target =
           (storedValid && stored ? stored : loaded[0]?.id) ?? null;
@@ -1314,10 +1359,11 @@ export function useStudioSessions(
           return;
         }
 
-        if (
-          event.type === "hq_task_updated" ||
-          event.type === "hq_lock_updated"
-        ) {
+        if (event.type === "hq_task_updated") {
+          refreshHqSessionsRef.current();
+          return;
+        }
+        if (event.type === "hq_lock_updated") {
           return;
         }
         if (event.type === "hq_approval_updated") {
@@ -3061,6 +3107,8 @@ export function useStudioSessions(
   useEffect(() => {
     let cancelled = false;
     const seq = ++hqApprovalsSeqRef.current;
+    setHqSessions((prev) => (prev?.nodeId === workspaceNodeId ? prev : null));
+    refreshHqSessions();
     api
       .hqApprovals({ status: "pending", nodeId: workspaceNodeId })
       .then((res) => {
@@ -3075,7 +3123,7 @@ export function useStudioSessions(
     return () => {
       cancelled = true;
     };
-  }, [workspaceNodeId]);
+  }, [workspaceNodeId, refreshHqSessions]);
 
   return {
     projects,
@@ -3092,6 +3140,9 @@ export function useStudioSessions(
     wsConnected,
     wsReconnectNonce,
     hqPendingApprovalsCount,
+    hqSessions,
+    refreshHqSessions,
+    upsertHqSession,
     drafts,
     attachedBySession,
     pendingFilesBySession,

@@ -470,6 +470,14 @@ export const api = {
     requestJson<import("@studio/protocol").HqDevOpsSessionResponse>(
       `/api/hq/devops/session?nodeId=${encodeURIComponent(nodeId)}`,
     ),
+  hqLeadSession: (projectId: string, nodeId?: string | null) =>
+    requestJson<import("@studio/protocol").HqLeadSessionResponse>(
+      `/api/hq/lead/session?projectId=${encodeURIComponent(projectId)}${nodeId ? `&nodeId=${encodeURIComponent(nodeId)}` : ""}`,
+    ),
+  hqSessions: (nodeId: string) =>
+    requestJson<import("@studio/protocol").HqNodeSessionsResponse>(
+      `/api/hq/sessions?nodeId=${encodeURIComponent(nodeId)}`,
+    ),
   hqPeekTurn: (sessionId: string, turnId: string) =>
     requestJson<import("@studio/protocol").HqPeekTurnResponse>(
       `/api/hq/peek/${encodeURIComponent(sessionId)}/${encodeURIComponent(turnId)}`,

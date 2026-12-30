@@ -2172,7 +2172,6 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
     [hydratedDrawerSession, studio, updateSessionDrawer],
   );
 
-  const [devopsSessionIdByNode, setDevopsSessionIdByNode] = useState<Record<string, string>>({});
   const openDevOpsSession = useCallback(async () => {
     setMobileSidebarOpen(false);
     try {
@@ -2181,9 +2180,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
       if (typeof sessionId !== "string" || !sessionId) {
         throw new Error("Không lấy được conversation @devops từ server (backend có thể chưa restart).");
       }
-      setDevopsSessionIdByNode((prev) =>
-        prev[workspaceNodeId] === sessionId ? prev : { ...prev, [workspaceNodeId]: sessionId },
-      );
+      studio.upsertHqSession(res.session);
       studio.selectSession(sessionId);
     } catch (err) {
       showToast(
@@ -2192,10 +2189,28 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
       );
     }
   }, [showToast, studio, workspaceNodeId]);
-  const trackedDevOpsSessionId = devopsSessionIdByNode[workspaceNodeId] ?? null;
-  const devopsRunning = Boolean(
-    (activeSession?.hqRole === "devops" && studio.runningMap[activeSession.id]) ||
-      (trackedDevOpsSessionId && studio.runningMap[trackedDevOpsSessionId]),
+
+  const openProjectLeadSession = useCallback(
+    async (projectId: string) => {
+      try {
+        const res = await api.hqLeadSession(projectId, workspaceNodeId);
+        const sessionId = res?.session?.id;
+        if (typeof sessionId !== "string" || !sessionId) {
+          throw new Error(
+            "Không lấy được conversation Project Lead từ server (backend có thể chưa restart).",
+          );
+        }
+        studio.upsertHqSession(res.session);
+        studio.selectSession(sessionId);
+        setMobileSidebarOpen(false);
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : "Không mở được conversation Project Lead",
+          "error",
+        );
+      }
+    },
+    [showToast, studio, workspaceNodeId],
   );
 
   return (
@@ -2256,9 +2271,12 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
         onOpenAddProject={() => setAddProjectOpen(true)}
         onOpenNodes={() => setNodesOpen(true)}
         hqPendingApprovalsCount={studio.hqPendingApprovalsCount}
-        onOpenDevOps={() => void openDevOpsSession()}
-        devopsActive={activeSession?.hqRole === "devops"}
-        devopsRunning={devopsRunning}
+        hqSessions={studio.hqSessions}
+        activeHqRole={activeSession?.hqRole ?? null}
+        activeSessionProjectId={activeSession?.projectId ?? null}
+        onOpenDevOps={openDevOpsSession}
+        onOpenProjectLead={openProjectLeadSession}
+        onRefreshHqSessions={studio.refreshHqSessions}
         onOpenChiefHq={() => {
           setMobileSidebarOpen(false);
           navigate(`/node/${encodeURIComponent(workspaceNodeId)}/hq`);

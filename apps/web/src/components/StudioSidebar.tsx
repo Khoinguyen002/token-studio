@@ -1,5 +1,7 @@
 import type {
   ActiveSessionRuntimeSummary,
+  HqNodeSessionsResponse,
+  HqRole,
   ProjectRecord,
   RemoteNodeSummary,
   SessionSummary,
@@ -28,8 +30,7 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { BotAvatar } from "bot-avatars";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { cn } from "../lib/cn";
 import { useProviderOrder } from "../hooks/useProviderOrder";
@@ -37,43 +38,15 @@ import { sortItemsByProviderOrder } from "../lib/providerOrder";
 import { Button, TOOLBAR_BTN } from "./ui/Button";
 import { guardClickAfterDismiss } from "../lib/click-guard";
 import { canWakeNode, getPowerStateMeta } from "../lib/node-status";
+import {
+  computeHqLauncherState,
+  HqLauncherButton,
+  HqLauncherPopover,
+  type HqLauncherAnchor,
+} from "./hq/HqLauncherPopover";
 import type { UnreadStatus } from "../hooks/useStudioSessions";
 import type { ConcurrencySnapshot, HealthResponse } from "../lib/api";
 import type { NotifyFn } from "./ToastViewport";
-
-function DevOpsBotIcon({ running, paused }: { running: boolean; paused: boolean }) {
-  return (
-    <BotAvatar
-      type="mech"
-      color="#34d399"
-      shading="plastic"
-      face="eyes"
-      size={22}
-      state={running ? "working" : "default"}
-      jumpEvery={running ? 4 : 0}
-      jumpHeight={16}
-      paused={paused}
-      theme="dark"
-      aria-hidden="true"
-    />
-  );
-}
-
-function ChiefBotIcon({ paused }: { paused: boolean }) {
-  return (
-    <BotAvatar
-      type="hexagon"
-      color="#7c6cf0"
-      shading="plastic"
-      face="eyes"
-      size={22}
-      state="default"
-      paused={paused}
-      theme="dark"
-      aria-hidden="true"
-    />
-  );
-}
 
 interface StudioSidebarProps {
   collapsed: boolean;
@@ -110,10 +83,13 @@ interface StudioSidebarProps {
   onOpenNodes: () => void;
   onOpenLogs: () => void;
   hqPendingApprovalsCount?: number;
+  hqSessions?: HqNodeSessionsResponse | null;
+  activeHqRole?: HqRole | null;
+  activeSessionProjectId?: string | null;
   onOpenChiefHq?: () => void;
-  onOpenDevOps?: () => void;
-  devopsActive?: boolean;
-  devopsRunning?: boolean;
+  onOpenDevOps?: () => Promise<void> | void;
+  onOpenProjectLead?: (projectId: string) => Promise<void> | void;
+  onRefreshHqSessions?: () => void;
   workspaceNodeId: string;
   nodes: RemoteNodeSummary[];
   onSelectWorkspace: (nodeId: string) => void;
@@ -277,10 +253,13 @@ export function StudioSidebar({
   onOpenNodes,
   onOpenLogs,
   hqPendingApprovalsCount = 0,
+  hqSessions = null,
+  activeHqRole = null,
+  activeSessionProjectId = null,
   onOpenChiefHq,
   onOpenDevOps,
-  devopsActive = false,
-  devopsRunning = false,
+  onOpenProjectLead,
+  onRefreshHqSessions,
   workspaceNodeId,
   nodes,
   onSelectWorkspace,
@@ -299,6 +278,36 @@ export function StudioSidebar({
   const menuRef = useRef<HTMLDivElement | null>(null);
   const [workspaceMenuOpen, setWorkspaceMenuOpen] = useState(false);
   const workspaceMenuRef = useRef<HTMLDivElement | null>(null);
+  const [hqMenuAnchor, setHqMenuAnchor] = useState<HqLauncherAnchor | null>(null);
+  const closeHqMenu = useCallback(() => setHqMenuAnchor(null), []);
+  const hasHqLauncher = Boolean(onOpenChiefHq || onOpenDevOps || onOpenProjectLead);
+  const hqLauncherState = useMemo(
+    () =>
+      computeHqLauncherState({
+        hqSessions,
+        runningMap,
+        activeHqRole,
+        activeSessionId,
+        activeSessionProjectId,
+      }),
+    [hqSessions, runningMap, activeHqRole, activeSessionId, activeSessionProjectId],
+  );
+  const toggleHqMenu = useCallback(
+    (e: MouseEvent<HTMLButtonElement>, placement: "right" | "bottom") => {
+      const triggerEl = e.currentTarget;
+      setWorkspaceMenuOpen(false);
+      setOpenMenu(null);
+      setHqMenuAnchor((prev) => {
+        if (prev && prev.triggerEl === triggerEl) return null;
+        onRefreshHqSessions?.();
+        return { triggerEl, placement };
+      });
+    },
+    [onRefreshHqSessions],
+  );
+  useEffect(() => {
+    setHqMenuAnchor(null);
+  }, [workspaceNodeId, collapsed]);
   const prefetchTimerRef = useRef<number | null>(null);
   useEffect(() => {
     return () => {
@@ -866,46 +875,17 @@ export function StudioSidebar({
           )}
         </Button>
 
-        {onOpenDevOps && (
-          <Button
-            size="icon-md"
-            variant="secondary"
+        {hasHqLauncher && (
+          <HqLauncherButton
+            open={hqMenuAnchor?.placement === "right"}
+            workspaceLabel={workspaceLabel}
+            hqPendingApprovalsCount={hqPendingApprovalsCount}
+            anyHqRunning={hqLauncherState.anyHqRunning}
+            activeHqRole={activeHqRole}
+            paused={!collapsed || isMobile}
             tabIndex={collapsed ? 0 : -1}
-            onClick={onOpenDevOps}
-            title={`@devops · ${workspaceLabel}`}
-            aria-label={`@devops · ${workspaceLabel}`}
-            className={cn(
-              "relative",
-              devopsActive && "ring-1 ring-emerald-400/50 bg-emerald-500/12 text-emerald-200",
-            )}
-          >
-            <DevOpsBotIcon running={devopsRunning} paused={!collapsed || isMobile} />
-            {devopsRunning && (
-              <span
-                aria-hidden="true"
-                className="absolute top-0.5 right-0.5 w-2 h-2 rounded-full bg-emerald-400 animate-pulse"
-              />
-            )}
-          </Button>
-        )}
-
-        {onOpenChiefHq && (
-          <Button
-            size="icon-md"
-            variant="secondary"
-            tabIndex={collapsed ? 0 : -1}
-            onClick={onOpenChiefHq}
-            title={`Chief HQ · ${workspaceLabel}`}
-            aria-label={`Chief HQ · ${workspaceLabel}`}
-            className="relative"
-          >
-            <ChiefBotIcon paused={!collapsed || isMobile} />
-            {hqPendingApprovalsCount > 0 && (
-              <span className="absolute -top-1 -right-1 text-[9px] font-mono tabular-nums px-1 rounded-full bg-amber-400 text-zinc-950 font-semibold">
-                {hqPendingApprovalsCount}
-              </span>
-            )}
-          </Button>
+            onClick={(e) => toggleHqMenu(e, "right")}
+          />
         )}
 
         <Button
@@ -1003,43 +983,16 @@ export function StudioSidebar({
                 <span>Queue{concurrencyBadge.queued > 0 ? ` ${concurrencyBadge.queued}` : ""}</span>
               </span>
             )}
-            {onOpenDevOps && (
-              <Button
-                size="icon-md"
-                variant="secondary"
-                onClick={onOpenDevOps}
-                title={`@devops · ${workspaceLabel}`}
-                aria-label={`@devops · ${workspaceLabel}`}
-                className={cn(
-                  "relative",
-                  devopsActive && "ring-1 ring-emerald-400/50 bg-emerald-500/12 text-emerald-200",
-                )}
-              >
-                <DevOpsBotIcon running={devopsRunning} paused={collapsed && !isMobile} />
-                {devopsRunning && (
-                  <span
-                    aria-hidden="true"
-                    className="absolute top-0.5 right-0.5 w-2 h-2 rounded-full bg-emerald-400 animate-pulse"
-                  />
-                )}
-              </Button>
-            )}
-            {onOpenChiefHq && (
-              <Button
-                size="icon-md"
-                variant="secondary"
-                onClick={onOpenChiefHq}
-                title={`Chief HQ · ${workspaceLabel}`}
-                aria-label={`Chief HQ · ${workspaceLabel}`}
-                className="relative"
-              >
-                <ChiefBotIcon paused={collapsed && !isMobile} />
-                {hqPendingApprovalsCount > 0 && (
-                  <span className="absolute -top-1 -right-1 text-[9px] font-mono tabular-nums px-1 rounded-full bg-amber-400 text-zinc-950 font-semibold">
-                    {hqPendingApprovalsCount}
-                  </span>
-                )}
-              </Button>
+            {hasHqLauncher && (
+              <HqLauncherButton
+                open={hqMenuAnchor?.placement === "bottom"}
+                workspaceLabel={workspaceLabel}
+                hqPendingApprovalsCount={hqPendingApprovalsCount}
+                anyHqRunning={hqLauncherState.anyHqRunning}
+                activeHqRole={activeHqRole}
+                paused={collapsed && !isMobile}
+                onClick={(e) => toggleHqMenu(e, "bottom")}
+              />
             )}
             <Button
               size="icon-md"
@@ -1067,7 +1020,11 @@ export function StudioSidebar({
             size="md"
             fullWidth
             align="between"
-            onClick={() => setWorkspaceMenuOpen((v) => !v)}
+            onClick={() => {
+              setHqMenuAnchor(null);
+              setOpenMenu(null);
+              setWorkspaceMenuOpen((v) => !v);
+            }}
             aria-haspopup="menu"
             aria-expanded={workspaceMenuOpen}
             title={`Node: ${workspaceLabel}`}
@@ -1741,6 +1698,26 @@ export function StudioSidebar({
           </div>,
           document.body,
         )}
+
+      {hqMenuAnchor && (
+        <HqLauncherPopover
+          anchor={hqMenuAnchor}
+          workspaceLabel={workspaceLabel}
+          projects={sortedProjects}
+          hqSessions={hqSessions}
+          runningMap={runningMap}
+          activeSessionId={activeSessionId}
+          activeHqRole={activeHqRole}
+          activeSessionProjectId={activeSessionProjectId}
+          hqPendingApprovalsCount={hqPendingApprovalsCount}
+          onClose={closeHqMenu}
+          onAfterSelect={onCloseMobile}
+          onOpenChiefHq={onOpenChiefHq}
+          onOpenDevOps={onOpenDevOps}
+          onOpenProjectLead={onOpenProjectLead}
+          onOpenAddProject={handleOpenAddProject}
+        />
+      )}
     </aside>
   );
 }

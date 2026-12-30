@@ -1225,6 +1225,115 @@ test("HqMcpServer caller role exposes only ask_devops (strict structured) and GE
   }
 });
 
+test("GET /api/hq/sessions is read-only & node-scoped, GET /api/hq/lead/session reuses per-project warm session, and Lead standalone guard is exposed", async () => {
+  const env = makeTempEnv();
+  try {
+    const otherNodeProj = env.repo.createProject({
+      name: "win-app",
+      path: "win-app",
+      nodeId: "win-1",
+    });
+    const app = new Hono();
+    registerHqRoutes(app, {
+      repo: env.repo,
+      hqRegistry: env.registry,
+      hqLockManager: env.lockManager,
+      hqDevOpsRunner: env.devopsRunner,
+      hqApprovalService: env.approvalService,
+      hqOrchestrator: env.orchestrator,
+      logStore: { getSessionContextStats: () => ({ lastContextUsedTokens: 12_345, lastInputTokens: 11_000 }) },
+      sfClient: { getNode: async (id) => ({ id, name: id }) },
+    });
+
+    // Missing nodeId -> 400
+    assert.equal((await app.request("/api/hq/sessions")).status, 400);
+
+    // Before creation: strictly read-only snapshot
+    const emptyRes = await app.request("/api/hq/sessions?nodeId=vps-1");
+    assert.equal(emptyRes.status, 200);
+    const emptyData = await emptyRes.json();
+    assert.deepEqual(emptyData, { nodeId: "vps-1", chief: null, devops: null, leads: [] });
+    assert.equal(env.repo.listSessions({ includeHqSystem: true }).length, 0);
+
+    // Lead endpoint validation
+    assert.equal((await app.request("/api/hq/lead/session")).status, 400);
+    assert.equal((await app.request("/api/hq/lead/session?projectId=missing")).status, 404);
+    assert.equal(
+      (await app.request(`/api/hq/lead/session?projectId=${env.project.id}&nodeId=win-1`)).status,
+      403,
+    );
+
+    // Create/reuse Lead session for vps-1 project
+    const leadRes1 = await app.request(`/api/hq/lead/session?projectId=${env.project.id}&nodeId=vps-1`);
+    assert.equal(leadRes1.status, 200);
+    const leadData1 = await leadRes1.json();
+    assert.equal(leadData1.session.hqRole, "lead");
+    assert.equal(leadData1.session.hqAgentId, `lead:${env.project.id}`);
+    assert.equal(leadData1.session.projectId, env.project.id);
+    assert.equal(leadData1.session.permissionMode, "plan");
+    assert.equal(leadData1.contextStats.lastContextUsedTokens, 12_345);
+    assert.equal(leadData1.contextStats.compactTokenThreshold, 80_000);
+
+    const leadRes2 = await app.request(`/api/hq/lead/session?projectId=${env.project.id}&nodeId=vps-1`);
+    assert.equal(leadRes2.status, 200);
+    const leadData2 = await leadRes2.json();
+    assert.equal(leadData2.session.id, leadData1.session.id);
+
+    // Create Chief + DevOps on vps-1, Lead on win-1, and a normal session on vps-1
+    await env.registry.getOrCreateWarmSession("chief", null, null, { nodeId: "vps-1", nodeName: "VPS" });
+    await env.registry.getOrCreateWarmSession("devops", null, null, { nodeId: "vps-1", nodeName: "VPS" });
+    await env.registry.getOrCreateWarmSession("lead", otherNodeProj);
+    env.repo.createSession({
+      kind: "project",
+      projectId: env.project.id,
+      workDir: env.project.path,
+      isScratch: false,
+      nodeId: "vps-1",
+      title: "Regular chat",
+      adapterId: "codex-openai",
+      model: "gpt-6.3-astra",
+      permissionMode: "acceptEdits",
+    });
+
+    const popRes = await app.request("/api/hq/sessions?nodeId=vps-1");
+    assert.equal(popRes.status, 200);
+    const popData = await popRes.json();
+    assert.equal(popData.nodeId, "vps-1");
+    assert.equal(popData.chief?.hqRole, "chief");
+    assert.equal(popData.devops?.hqRole, "devops");
+    assert.equal(popData.leads.length, 1);
+    assert.equal(popData.leads[0].id, leadData1.session.id);
+    assert.equal(popData.leads[0].projectId, env.project.id);
+
+    // Standalone Lead guard exposed in tools/list and runtime behavior
+    const leadCtx = {
+      role: "lead",
+      sessionId: leadData1.session.id,
+      turnId: "t-lead-standalone",
+      projectId: env.project.id,
+      nodeId: "vps-1",
+      permissionMode: "plan",
+    };
+    const leadTools = env.mcpServer.getToolDefinitions("lead");
+    const reportTool = leadTools.find((t) => t.name === "hq_report_to_chief");
+    assert.ok(reportTool);
+    assert.match(reportTool.description, /ONLY call when the prompt explicitly provides a Chief HQ taskId/i);
+
+    const boardRes = await env.mcpServer.invokeTool(leadCtx, "hq_get_project_board", {});
+    assert.equal(boardRes.isError, false);
+    const boardData = JSON.parse(boardRes.content[0].text);
+    assert.equal(boardData.project.id, env.project.id);
+
+    const standaloneReport = await env.mcpServer.invokeTool(leadCtx, "hq_report_to_chief", {
+      headline: "Direct owner reply",
+      needsDeploy: false,
+    });
+    assert.equal(standaloneReport.isError, true);
+  } finally {
+    env.cleanup();
+  }
+});
+
 test("HqMcpServer hq_schedule_restart guards mode/project, deduplicates pending restarts, drains controller, and reports via hq_check_deploy_safety", async () => {
   let activeTurns = 1;
   const env = makeTempEnv({ getActiveTurnCount: () => activeTurns });

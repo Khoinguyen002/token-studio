@@ -402,3 +402,12 @@ export interface HqDevOpsSessionResponse {
     compactTokenThreshold: number;
   };
 }
+
+export type HqLeadSessionResponse = HqDevOpsSessionResponse;
+
+export interface HqNodeSessionsResponse {
+  nodeId: string;
+  chief: SessionSummary | null;
+  devops: SessionSummary | null;
+  leads: SessionSummary[];
+}
