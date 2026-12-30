@@ -2758,7 +2758,7 @@ export const ChatComposer = memo(function ChatComposer({
           colorVariant="gold"
           staticColors
           saturation={0.7}
-          brightness={1.5}
+          brightness={1.25}
           strength={composerFocused ? 0.9 : 0.7}
         >
         <div
@@ -2771,7 +2771,7 @@ export const ChatComposer = memo(function ChatComposer({
           className={`p-0.5 sm:p-1 rounded-[20px] sm:rounded-[24px] border-2 transition-[border-color,background-color,box-shadow] duration-300 ${
             dragActive
               ? "border-amber-300/70 bg-amber-300/[0.05] ring-2 ring-amber-300/20 focus-within:ring-agy-accent/40 focus-within:border-amber-200"
-              : "border-[rgba(202,188,165,0.65)] bg-[rgba(202,188,165,0.03)] shadow-[0_0_22px_rgba(202,188,165,0.22)] focus-within:border-[rgba(202,188,165,0.95)] focus-within:bg-[rgba(202,188,165,0.05)] focus-within:shadow-[0_0_34px_rgba(202,188,165,0.38)]"
+              : "border-[rgba(202,188,165,0.55)] bg-[rgba(202,188,165,0.03)] shadow-[0_0_22px_rgba(202,188,165,0.16)] focus-within:border-[rgba(202,188,165,0.85)] focus-within:bg-[rgba(202,188,165,0.05)] focus-within:shadow-[0_0_34px_rgba(202,188,165,0.30)]"
           }`}
         >
           {canSwitchProject && (
