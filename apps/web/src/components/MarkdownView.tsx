@@ -674,7 +674,12 @@ function renderTextBlocks(
           aria-label="Bảng dữ liệu"
           className="my-2.5 overflow-x-auto overscroll-x-contain rounded-xl border border-white/[0.08] bg-agy-code/60"
         >
-          <table className="w-full text-left border-collapse text-[12.5px]">
+          {/* min-width per column: wide tables scroll sideways instead of
+              squeezing cells until inline code breaks per character. */}
+          <table
+            className="w-full text-left border-collapse text-[12.5px]"
+            style={{ minWidth: `${block.headers.length * 112}px` }}
+          >
             <thead>
               <tr className="border-b border-white/[0.08] bg-white/[0.03]">
                 {block.headers.map((h, idx) => (
@@ -688,7 +693,10 @@ function renderTextBlocks(
               {block.rows.map((r, rIdx) => (
                 <tr key={rIdx} className="hover:bg-white/[0.02]">
                   {block.headers.map((_, cIdx) => (
-                    <td key={cIdx} className="px-2.5 py-1.5 text-zinc-300 align-top">
+                    <td
+                      key={cIdx}
+                      className="min-w-[6.5rem] max-w-[18rem] px-2.5 py-1.5 text-zinc-300 align-top [overflow-wrap:break-word]"
+                    >
                       {renderInline(
                         r[cIdx] ?? "",
                         fadePrefix && rIdx === block.rows.length - 1
