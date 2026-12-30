@@ -2745,12 +2745,13 @@ export const ChatComposer = memo(function ChatComposer({
         {/* Always-on halo; pulse-outside (not the travelling beam) so composer
             dropdowns/popovers are never clipped. The 2px coloured shell border
             carries the rim so the glow never reads as a broken thin line. */}
-        {/* Rim colours sampled from the beam's ocean palette (violet-blue
-            rgb(100,80,220) / rgb(60,140,200)) so border, glow and halo read
-            as one surface; focus raises beam strength in step with the rim. */}
+        {/* Rim colours sampled from the primary champagne palette (agy-accent
+            #cabca5 / bronze #b6945f, same family as the send button's metal
+            ring) so border, glow and the gold halo read as one surface;
+            focus raises beam strength in step with the rim. */}
         <BorderBeam
           size="pulse-outside"
-          colorVariant="ocean"
+          colorVariant="gold"
           strength={composerFocused ? 0.9 : 0.7}
         >
         <div
@@ -2763,7 +2764,7 @@ export const ChatComposer = memo(function ChatComposer({
           className={`p-0.5 sm:p-1 rounded-[20px] sm:rounded-[24px] border-2 transition-[border-color,background-color,box-shadow] duration-300 ${
             dragActive
               ? "border-amber-300/70 bg-amber-300/[0.05] ring-2 ring-amber-300/20 focus-within:ring-agy-accent/40 focus-within:border-amber-200"
-              : "border-[rgba(110,110,235,0.35)] bg-[rgba(100,90,230,0.03)] shadow-[0_0_22px_rgba(100,90,230,0.12)] focus-within:border-[rgba(132,122,250,0.75)] focus-within:bg-[rgba(110,100,240,0.05)] focus-within:shadow-[0_0_34px_rgba(105,90,240,0.30)]"
+              : "border-[rgba(182,148,95,0.35)] bg-[rgba(202,188,165,0.03)] shadow-[0_0_22px_rgba(182,148,95,0.12)] focus-within:border-[rgba(202,188,165,0.75)] focus-within:bg-[rgba(202,188,165,0.05)] focus-within:shadow-[0_0_34px_rgba(182,148,95,0.30)]"
           }`}
         >
           {canSwitchProject && (
