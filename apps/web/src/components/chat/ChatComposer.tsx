@@ -73,9 +73,11 @@ import {
   Zap,
 } from "lucide-react";
 import { BorderBeam } from "border-beam";
+import { MetalFx, useMetalBend } from "metal-fx";
 import { ThinkingOrb } from "thinking-orbs";
 import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { DRAFT_SESSION_ID, type PendingUploadFile } from "../../hooks/useStudioSessions";
+import { usePrefersReducedMotion } from "../../hooks/useAmbientEffects";
 import {
   formatClaudeContextShort,
   formatClaudeQuotaAccountSummary,
@@ -559,6 +561,9 @@ export const ChatComposer = memo(function ChatComposer({
   const { accountOrderByProvider } = useAccountOrder();
   const { pinnedModels } = usePinnedModels();
   const [composerFocused, setComposerFocused] = useState(false);
+  const prefersReducedMotion = usePrefersReducedMotion();
+  const sendMetalRef = useRef<HTMLDivElement>(null);
+  useMetalBend(sendMetalRef);
 
   const [subagentTarget, setSubagentTarget] = useState<SubagentModelTarget | null>(null);
   const subagentReturnCaretRef = useRef<number | null>(null);
@@ -6003,66 +6008,90 @@ export const ChatComposer = memo(function ChatComposer({
                   )}
                 </Button>
               </span>
-              {/* One persistent button morphing send <-> stop: the shell colour
-                  transitions and the glyphs crossfade/scale through each other.
-                  While running it shows the Thinking Orb; hover/focus reveals
-                  the stop square so the affordance stays discoverable. */}
-              <Button
-                variant="bare"
-                size="icon-md"
-                disabled={!isRunning && !canSend}
-                onClick={isRunning ? onAbort : handleSubmit}
-                title={isRunning ? "Dừng phản hồi" : "Gửi (Enter)"}
-                aria-label={isRunning ? "Dừng phản hồi" : "Gửi (Enter)"}
-                className={`group relative overflow-hidden border transition-[color,background-color,border-color,box-shadow,filter,transform,opacity] duration-[400ms] ease-[cubic-bezier(0.23,1,0.32,1)] ${
-                  isRunning
-                    ? "border-white/[0.09] bg-white/[0.07] text-rose-400 hover:border-rose-400/30 hover:bg-rose-500/15 hover:text-rose-300"
-                    : "border-transparent bg-agy-accent text-zinc-950 shadow-sm hover:brightness-110 active:brightness-95"
+              {/* One persistent button morphing send <-> stop inside a liquid-metal
+                  ring (metal-fx, gold to match the champagne accent): the glyphs
+                  crossfade/scale through each other, and while running the ring
+                  pauses so the Thinking Orb carries the motion; hover/focus reveals
+                  the stop square so the affordance stays discoverable. MetalFx strips
+                  the child's background/border/box-shadow and paints its own fill, so
+                  the focus ring lives on the outer span and the child's own classes
+                  only matter for the no-WebGL2 fallback (plain ghost disc). The outer
+                  span also dims the whole ring while the draft is empty, since the
+                  canvas ring ignores the button's disabled opacity. */}
+              <span
+                className={`inline-flex shrink-0 rounded-full transition-[opacity,box-shadow] duration-[400ms] ease-[cubic-bezier(0.23,1,0.32,1)] focus-within:ring-2 focus-within:ring-agy-accent/40 ${
+                  !isRunning && !canSend ? "opacity-55" : "opacity-100"
                 }`}
               >
-                <span aria-hidden="true" className="relative grid h-5 w-5 place-items-center">
-                  <span
-                    className={`absolute inset-0 grid place-items-center transition-[opacity,transform,filter] duration-[400ms] ease-[cubic-bezier(0.23,1,0.32,1)] will-change-[opacity,transform,filter] ${
-                      !isRunning && !isSubmitting
-                        ? "scale-100 opacity-100 blur-0"
-                        : "scale-[0.6] opacity-0 blur-[2px]"
-                    }`}
-                  >
-                    <ArrowUp className="h-4.5 w-4.5 stroke-[2.25] sm:h-4 sm:w-4" />
-                  </span>
-                  <span
-                    className={`absolute inset-0 grid place-items-center transition-[opacity,transform,filter] duration-[400ms] ease-[cubic-bezier(0.23,1,0.32,1)] will-change-[opacity,transform,filter] ${
-                      !isRunning && isSubmitting ? "scale-100 opacity-100 blur-0" : "scale-[0.6] opacity-0 blur-[2px]"
-                    }`}
-                  >
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                  </span>
-                  <span
-                    className={`absolute inset-0 grid place-items-center transition-[opacity,transform,filter] duration-[400ms] ease-[cubic-bezier(0.23,1,0.32,1)] will-change-[opacity,transform,filter] ${
+                <MetalFx
+                  ref={sendMetalRef}
+                  variant="circle"
+                  preset="gold"
+                  theme="dark"
+                  innerShadow
+                  strength={0.9}
+                  paused={isRunning || prefersReducedMotion}
+                  disableGlow={prefersReducedMotion}
+                  style={{ background: "var(--color-agy-elevated)" }}
+                >
+                  <Button
+                    variant="bare"
+                    size="icon-md"
+                    disabled={!isRunning && !canSend}
+                    onClick={isRunning ? onAbort : handleSubmit}
+                    title={isRunning ? "Dừng phản hồi" : "Gửi (Enter)"}
+                    aria-label={isRunning ? "Dừng phản hồi" : "Gửi (Enter)"}
+                    className={`group relative overflow-hidden border transition-[color,background-color,border-color,box-shadow,filter,transform,opacity] duration-[400ms] ease-[cubic-bezier(0.23,1,0.32,1)] ${
                       isRunning
-                        ? "scale-100 opacity-100 blur-0 group-hover:scale-75 group-hover:opacity-0 group-hover:blur-[2px] group-focus-visible:scale-75 group-focus-visible:opacity-0 group-focus-visible:blur-[2px]"
-                        : "scale-[0.6] opacity-0 blur-[2px]"
+                        ? "border-white/[0.09] bg-white/[0.07] text-rose-400 hover:border-rose-400/30 hover:bg-rose-500/15 hover:text-rose-300"
+                        : "border-white/[0.09] bg-white/[0.05] text-agy-accent hover:text-amber-100"
                     }`}
                   >
-                    <ThinkingOrb
-                      state="working"
-                      size={20}
-                      theme="dark"
-                      paused={!isRunning}
-                      className="shrink-0"
-                    />
-                  </span>
-                  <span
-                    className={`absolute inset-0 grid place-items-center transition-[opacity,transform,filter] duration-[400ms] ease-[cubic-bezier(0.23,1,0.32,1)] will-change-[opacity,transform,filter] ${
-                      isRunning
-                        ? "scale-[0.6] opacity-0 blur-[2px] group-hover:scale-100 group-hover:opacity-100 group-hover:blur-0 group-focus-visible:scale-100 group-focus-visible:opacity-100 group-focus-visible:blur-0"
-                        : "scale-[0.6] opacity-0 blur-[2px]"
-                    }`}
-                  >
-                    <Square className="h-3 w-3 fill-current sm:h-2.5 sm:w-2.5" />
-                  </span>
-                </span>
-              </Button>
+                    <span aria-hidden="true" className="relative grid h-5 w-5 place-items-center">
+                      <span
+                        className={`absolute inset-0 grid place-items-center transition-[opacity,transform,filter] duration-[400ms] ease-[cubic-bezier(0.23,1,0.32,1)] will-change-[opacity,transform,filter] ${
+                          !isRunning && !isSubmitting
+                            ? "scale-100 opacity-100 blur-0"
+                            : "scale-[0.6] opacity-0 blur-[2px]"
+                        }`}
+                      >
+                        <ArrowUp className="h-4.5 w-4.5 stroke-[2.25] sm:h-4 sm:w-4" />
+                      </span>
+                      <span
+                        className={`absolute inset-0 grid place-items-center transition-[opacity,transform,filter] duration-[400ms] ease-[cubic-bezier(0.23,1,0.32,1)] will-change-[opacity,transform,filter] ${
+                          !isRunning && isSubmitting ? "scale-100 opacity-100 blur-0" : "scale-[0.6] opacity-0 blur-[2px]"
+                        }`}
+                      >
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      </span>
+                      <span
+                        className={`absolute inset-0 grid place-items-center transition-[opacity,transform,filter] duration-[400ms] ease-[cubic-bezier(0.23,1,0.32,1)] will-change-[opacity,transform,filter] ${
+                          isRunning
+                            ? "scale-100 opacity-100 blur-0 group-hover:scale-75 group-hover:opacity-0 group-hover:blur-[2px] group-focus-visible:scale-75 group-focus-visible:opacity-0 group-focus-visible:blur-[2px]"
+                            : "scale-[0.6] opacity-0 blur-[2px]"
+                        }`}
+                      >
+                        <ThinkingOrb
+                          state="working"
+                          size={20}
+                          theme="dark"
+                          paused={!isRunning}
+                          className="shrink-0"
+                        />
+                      </span>
+                      <span
+                        className={`absolute inset-0 grid place-items-center transition-[opacity,transform,filter] duration-[400ms] ease-[cubic-bezier(0.23,1,0.32,1)] will-change-[opacity,transform,filter] ${
+                          isRunning
+                            ? "scale-[0.6] opacity-0 blur-[2px] group-hover:scale-100 group-hover:opacity-100 group-hover:blur-0 group-focus-visible:scale-100 group-focus-visible:opacity-100 group-focus-visible:blur-0"
+                            : "scale-[0.6] opacity-0 blur-[2px]"
+                        }`}
+                      >
+                        <Square className="h-3 w-3 fill-current sm:h-2.5 sm:w-2.5" />
+                      </span>
+                    </span>
+                  </Button>
+                </MetalFx>
+              </span>
             </div>
           </div>
         </div>
