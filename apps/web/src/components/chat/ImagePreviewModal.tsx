@@ -231,7 +231,7 @@ export function ImagePreviewModal({
       ariaLabel={`File preview: ${current.name}`}
       variant="fullscreen"
       zIndexClass="z-[80]"
-      backdropClassName="bg-black/80 sm:backdrop-blur-sm"
+      backdropClassName="bg-black/80"
       panelClassName="relative flex flex-col items-center justify-center gap-2.5 sm:max-w-[95vw] sm:max-h-[92vh]"
     >
       <div

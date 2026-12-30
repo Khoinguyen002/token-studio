@@ -1521,7 +1521,7 @@ export function ChiefHqPage({
       {/* Mobile Live Ops Bottom Sheet */}
       {mobileRailOpen && (
         <div
-          className="md:hidden fixed inset-0 z-40 flex items-end bg-black/60 backdrop-blur-[2px]"
+          className="md:hidden fixed inset-0 z-40 flex items-end bg-black/60 agy-backdrop-in"
           onClick={() => setMobileRailOpen(false)}
           role="dialog"
           aria-modal="true"
@@ -1587,7 +1587,7 @@ export function ChiefHqPage({
       {/* Inline HQ Settings Modal */}
       {settingsOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/65 backdrop-blur-[2px]"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/65 agy-backdrop-in"
           onClick={() => {
             setSettingsOpen(false);
             void loadBootstrap({ nodeId: activeNodeId, silent: true });

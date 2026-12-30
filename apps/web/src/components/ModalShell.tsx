@@ -91,7 +91,7 @@ export function ModalShell({
   variant = "dialog",
   mobileSize = "fit",
   zIndexClass = "z-50",
-  backdropClassName = "bg-black/60 sm:backdrop-blur-sm",
+  backdropClassName = "bg-black/60",
 }: ModalShellProps) {
   const [isDesktop, setIsDesktop] = useState(
     () => typeof window !== "undefined" && window.matchMedia("(min-width: 640px)").matches,
@@ -362,7 +362,17 @@ export function ModalShell({
             sheet ? `${HEADER_SPARE} sm:p-4` : "sm:p-8"
           }`}
         >
+          {/* Animate the blur radius itself (desktop only): a constant
+              backdrop-blur under the parent's opacity fade pops in at
+              full strength instead of ramping. */}
           <motion.div
+            initial={{ backdropFilter: "blur(0px)" }}
+            animate={{ backdropFilter: mobile ? "blur(0px)" : "blur(8px)" }}
+            exit={{
+              backdropFilter: "blur(0px)",
+              transition: { duration: reducedMotion ? 0.01 : mobile ? 0.32 : 0.15, ease: EASE_OUT },
+            }}
+            transition={{ duration: reducedMotion ? 0.01 : 0.2, ease: EASE_OUT }}
             style={{ opacity: dimOpacity }}
             onMouseDown={(e) => {
               if (e.target === e.currentTarget) {

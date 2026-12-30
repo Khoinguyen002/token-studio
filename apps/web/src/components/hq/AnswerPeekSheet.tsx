@@ -96,7 +96,7 @@ export function AnswerPeekSheet({
 
   return createPortal(
     <div
-      className="fixed inset-0 z-50 flex items-end md:items-stretch md:justify-end bg-black/55 backdrop-blur-[2px]"
+      className="fixed inset-0 z-50 flex items-end md:items-stretch md:justify-end bg-black/55 agy-backdrop-in"
       onClick={onClose}
       role="dialog"
       aria-modal="true"
