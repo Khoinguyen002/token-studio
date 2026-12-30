@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -78,6 +79,7 @@ import { HqMcpServer } from "./hq/mcp-server.js";
 import { HqOrchestrator } from "./hq/orchestrator.js";
 import { ProjectWriteLockManager } from "./hq/lock-manager.js";
 import { HqRegistryService } from "./hq/registry.js";
+import { GracefulRestartController } from "./hq/restart-controller.js";
 import { registerHqRoutes } from "./hq/routes.js";
 import { ensureAttachmentsDir } from "./workspace/security.js";
 import { attachWebSocketHandler } from "./ws/handler.js";
@@ -525,6 +527,23 @@ const hqRegistry = new HqRegistryService(repo, {
   },
   loggerBus,
 });
+const hqRestartController = new GracefulRestartController({
+  getActiveTurnCount: () => sessionManager.getTotalActiveTurnCount(),
+  setDrainingForRestart: (draining) => sessionManager.setDrainingForRestart(draining),
+  executeRestart: () =>
+    new Promise<void>((resolve, reject) => {
+      execFile(
+        "systemctl",
+        ["--user", "restart", "--no-block", "token-studio"],
+        { timeout: 10_000 },
+        (err) => (err ? reject(err) : resolve()),
+      );
+    }),
+  loggerBus,
+});
+sessionManager.setOnActiveTurnCountChange((count) =>
+  hqRestartController.onActiveTurnsChanged(count),
+);
 const hqDevOpsRunner = new DevOpsRunner(repo, hqRegistry, hqLockManager, {
   sessionHost: {
     runTurn: (params, opts) => sessionManager.runTurn(params, opts),
@@ -536,6 +555,7 @@ const hqDevOpsRunner = new DevOpsRunner(repo, hqRegistry, hqLockManager, {
   sfClient,
   logStore,
   loggerBus,
+  restartController: hqRestartController,
 });
 const hqApprovalService = new HqApprovalService(repo, hqRegistry, hqDevOpsRunner, hqLockManager, {
   sessionHost: {
@@ -574,6 +594,7 @@ const hqMcpServer = new HqMcpServer({
   approvalService: hqApprovalService,
   orchestrator: hqOrchestrator,
   devOpsRunner: hqDevOpsRunner,
+  restartController: hqRestartController,
   sfClient,
   countActiveTurns: () => sessionManager.getActiveTurnCount(),
 });
@@ -886,6 +907,7 @@ const shutdown = async () => {
   skillsMcpServer.disposeAll();
   hqOrchestrator.disposeAll();
   hqMcpServer.disposeAll();
+  hqRestartController.dispose();
   hqLockManager.disposeAll();
   sfClient.dispose();
   llmProxy.disposeAll();

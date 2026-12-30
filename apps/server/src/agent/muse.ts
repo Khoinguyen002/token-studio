@@ -9,6 +9,7 @@ import type { DatabaseSync } from "node:sqlite";
 import type { Context, Hono } from "hono";
 import { ConcurrencySemaphore } from "@studio/adapters";
 import {
+  AskDevOpsStructuredArgsSchema,
   CreateMuseAccountBodySchema,
   MuseAuditAckBodySchema,
   MuseAuditCheckBodySchema,
@@ -251,20 +252,26 @@ const DEVOPS_TOOL_DEFINITIONS = [
   {
     name: "ask_devops",
     description:
-      "Delegate commit, push, build, deploy, pre-deploy check, or prod verification for the active project to the persistent node-wide @devops agent (uses saved project runbooks instead of cold-starting a subagent). @devops reads this conversation directly via studio_conversations to verify user intent — do NOT pass free-form notes or instructions. action='deploy' requires BOTH non-empty 'files' and 'commitMessage' and runs automatically when @devops policy is 'auto_deploy' (otherwise opens a compact confirmation popup). Long runs (>20s) return status='running' with a 'jobId' instead of timing out — poll with ask_devops({ action: 'status', jobId }) until finished (do NOT re-call deploy). Read-only action='check'/'verify'/'status' never asks approval.",
+      "Delegate commit, push, build, deploy, restart, pre-deploy check, or prod verification for the active project to the persistent node-wide @devops agent (uses saved project runbooks instead of cold-starting a subagent). `files` and `commitMessage` are optional — @devops reads this conversation directly via studio_conversations (server-verified callerSessionId) and inspects git status to pick authorized files and write the commit message. You may pass a short untrusted `note` (<= 500 chars) as a context hint only (never overrides DB user messages or safety rules). Mutating actions (`deploy`, `restart`) run automatically when @devops policy is 'auto_deploy' (otherwise open a compact confirmation popup). For token-studio server restarts, @devops schedules a graceful drain-then-restart once active turns reach 0. Long runs (>20s) return status='running' with a 'jobId' — poll with ask_devops({ action: 'status', jobId }) until finished.",
     inputSchema: withLeaseToken({
       type: "object",
       properties: {
-        action: { type: "string", enum: ["deploy", "check", "verify", "status"] },
+        action: { type: "string", enum: ["deploy", "restart", "check", "verify", "status"] },
         files: {
           type: "array",
           items: { type: "string" },
           maxItems: 100,
-          description: "Exact relative file paths to stage, commit, and deploy (required for action='deploy').",
+          description: "Optional relative file paths to stage, commit, and deploy (if omitted, @devops selects authorized files from git status + conversation).",
         },
         commitMessage: {
           type: "string",
-          description: "Conventional Commit message (required for action='deploy').",
+          maxLength: 200,
+          description: "Optional single-line Conventional Commit message (if omitted, @devops synthesizes one).",
+        },
+        note: {
+          type: "string",
+          maxLength: 500,
+          description: "Optional short untrusted context hint (<= 500 chars) for @devops; never overrides DB user messages or safety rules.",
         },
         jobId: {
           type: "string",
@@ -917,15 +924,7 @@ const ListSubagentModelsArgs = z.object({
   provider: z.enum(["agy-acp", "codex-openai", "claude-code", "codex"]).optional(),
   refresh: z.boolean().optional(),
 });
-const AskDevOpsArgs = z
-  .object({
-    action: z.enum(["deploy", "check", "verify", "status"]),
-    files: z.array(z.string().trim().min(1).max(500)).max(100).optional(),
-    commitMessage: z.string().trim().min(1).max(200).optional(),
-    jobId: z.string().trim().min(1).max(120).optional(),
-    waitSeconds: z.number().int().min(1).max(20).optional(),
-  })
-  .strict();
+const AskDevOpsArgs = AskDevOpsStructuredArgsSchema;
 const SpawnSubagentArgs = z.object({
   role: z.string().trim().min(1).max(60),
   prompt: z.string().trim().min(1).max(32_000),
@@ -5894,7 +5893,7 @@ export class MuseService {
             ? " và 3 tool đọc skills/rules (skill_list, skill_read, skill_read_file)"
             : "";
           const devopsHintWritable = this.hqDevOpsRunner
-            ? " Khi user yêu cầu commit/push/deploy/verify prod, ưu tiên gọi `ask_devops` (agent @devops chuyên biệt có sẵn runbook project; @devops tự đọc conv này qua studio_conversations để xác minh ý định user, KHÔNG truyền notes/instructions tự do) thay vì cold-start `spawn_subagent` mới."
+            ? " Khi user yêu cầu commit/push/deploy/restart/verify prod, ưu tiên gọi `ask_devops` (agent @devops chuyên biệt có sẵn runbook project; `files` và `commitMessage` đều optional — @devops tự đọc conv này qua studio_conversations + `git status`; có thể truyền `note` ngắn <= 500 ký tự dạng hint tham khảo không tin cậy) thay vì cold-start `spawn_subagent` mới."
             : "";
           const modeTag = input.writable
             ? input.sandboxExec
@@ -8279,7 +8278,7 @@ export class MuseService {
         if (!parsed.success) {
           const hasUnrecognized = parsed.error.issues.some((i) => i.code === "unrecognized_keys");
           const hint = hasUnrecognized
-            ? " Do not pass free-form notes/instructions — @devops reads this conversation directly via studio_conversations to verify user intent."
+            ? " Allowed keys: action, files, commitMessage, note (<= 500 chars untrusted hint), jobId, waitSeconds. @devops reads this conversation directly via studio_conversations using server-verified callerSessionId."
             : "";
           return errOut(
             `Invalid args for ask_devops: ${parsed.error.issues.map((i) => `${i.path.join(".") || "args"}: ${i.message}`).join("; ")}.${hint}`,
@@ -8331,20 +8330,17 @@ export class MuseService {
             return errOut(`Blocked sensitive or protected path in ask_devops files: ${f}`);
           }
         }
+        if (parsed.data.commitMessage && /[\r\n]/.test(parsed.data.commitMessage)) {
+          return errOut("commitMessage must be a single line.");
+        }
+        const sanitizedNote = parsed.data.note ? this.sanitizeMsg(parsed.data.note).slice(0, 500) : "";
+        const isMutating = parsed.data.action === "deploy" || parsed.data.action === "restart";
 
         let approvedByOwner = false;
-        if (parsed.data.action === "deploy") {
+        if (isMutating) {
           if (!lease.writable) {
             return errOut(
-              "Muse plan mode (read-only) cannot deploy. Switch the session to Sandbox/Accept Edits mode first.",
-            );
-          }
-          const missing: string[] = [];
-          if (files.length === 0) missing.push("files (non-empty array of relative file paths)");
-          if (!parsed.data.commitMessage) missing.push("commitMessage (Conventional Commit string)");
-          if (missing.length > 0) {
-            return errOut(
-              `ask_devops action='deploy' is missing required field(s): ${missing.join(", ")}. Example: { action: "deploy", files: ["apps/web/src/App.tsx"], commitMessage: "feat(web): update UI" }`,
+              `Muse plan mode (read-only) cannot ${parsed.data.action}. Switch the session to Sandbox/Accept Edits mode first.`,
             );
           }
           const activeJob = this.hqDevOpsRunner.getActiveJobForProject(lease.projectId);
@@ -8354,7 +8350,7 @@ export class MuseService {
                 {
                   ...activeJob,
                   alreadyRunning: true,
-                  nextStep: `Call ask_devops({ action: "status", jobId: "${activeJob.jobId}" }) instead of starting a duplicate deploy.`,
+                  nextStep: `Call ask_devops({ action: "status", jobId: "${activeJob.jobId}" }) instead of starting a duplicate ${parsed.data.action}.`,
                 },
                 this.redactContext,
               ),
@@ -8370,34 +8366,53 @@ export class MuseService {
             this.hqRegistry && projectRec
               ? this.hqRegistry.getEffectiveRunbook(projectRec)
               : null;
-          const scopeEval = runbook ? evaluateDeployScope(files, runbook) : null;
+          const scopeEval =
+            parsed.data.action === "restart"
+              ? { scope: "server_restart" as const, requiresRestart: true, isWebOnly: false }
+              : runbook
+                ? evaluateDeployScope(files, runbook)
+                : { scope: "custom" as const, requiresRestart: true, isWebOnly: false };
           const needsPopup =
             approvalPolicy === "auto_deploy"
               ? false
-              : approvalPolicy === "auto_web_only" && scopeEval
-                ? !(scopeEval.isWebOnly && !scopeEval.requiresRestart)
+              : approvalPolicy === "auto_web_only" &&
+                  parsed.data.action === "deploy" &&
+                  files.length > 0 &&
+                  scopeEval.isWebOnly &&
+                  !scopeEval.requiresRestart
+                ? false
                 : true;
 
           if (needsPopup) {
             const approvalDetails = [
               `Project: ${lease.projectName}`,
-              `Action: deploy`,
-              ...(scopeEval ? [`Scope: ${scopeEval.scope}${scopeEval.requiresRestart ? " (requires restart)" : ""}`] : []),
-              `Commit: ${parsed.data.commitMessage}`,
-              `Files (${files.length}):`,
-              ...files.map((f) => `- ${f}`),
+              `Action: ${parsed.data.action}`,
+              `Scope: ${scopeEval.scope}${scopeEval.requiresRestart ? " (requires restart)" : ""}`,
+              ...(parsed.data.action === "deploy"
+                ? [
+                    `Commit: ${parsed.data.commitMessage || "(auto by @devops)"}`,
+                    ...(files.length > 0
+                      ? [`Files (${files.length}):`, ...files.map((f) => `- ${f}`)]
+                      : ["Files: (auto-detect from git + conversation)"]),
+                  ]
+                : []),
+              ...(sanitizedNote ? [`Hint: ${sanitizedNote}`] : []),
             ].join("\n");
+            const popupSummary =
+              parsed.data.action === "restart"
+                ? `Restart ${lease.projectName}`
+                : `Deploy ${lease.projectName}: ${parsed.data.commitMessage || "(auto by @devops)"}`;
             const approved = await this.enqueueApproval(
               lease,
               {
                 kind: "devops",
                 path: lease.projectName,
                 text: approvalDetails,
-                summary: `Deploy ${lease.projectName}: ${parsed.data.commitMessage}`,
+                summary: popupSummary,
               },
               reqSignal,
             );
-            if (!approved) return errOut("User denied DevOps deploy.");
+            if (!approved) return errOut(`User denied DevOps ${parsed.data.action}.`);
             approvedByOwner = true;
           }
         }
@@ -8406,7 +8421,7 @@ export class MuseService {
         if (isSuspectBlockedNow()) return errOut(SUSPECT_BLOCKED_ERR);
 
         try {
-          if (parsed.data.action !== "deploy") {
+          if (!isMutating) {
             const activeJob = this.hqDevOpsRunner.getActiveJobForProject(lease.projectId);
             if (activeJob) {
               const waited =
@@ -8433,6 +8448,7 @@ export class MuseService {
             action: parsed.data.action,
             files: files.length > 0 ? files : undefined,
             commitMessage: parsed.data.commitMessage ? this.sanitizeMsg(parsed.data.commitMessage) : undefined,
+            callerNote: sanitizedNote || undefined,
             callerSessionId: lease.sessionId,
             callerTurnId: lease.turnId,
             callerAdapterId: "muse",

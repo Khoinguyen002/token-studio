@@ -41,12 +41,12 @@ test("DB migration v26 is idempotent and persists turns.hq_reply_ref_json", () =
   const ctx = makeTempDb();
   try {
     const verRow = ctx.db.prepare("PRAGMA user_version").get();
-    assert.equal(Number(verRow?.user_version), 26);
+    assert.ok(Number(verRow?.user_version) >= 26);
 
     closeStudioDatabase(ctx.db);
     const db2 = openStudioDatabase(ctx.dbPath);
     const repo2 = new StudioRepository(db2);
-    assert.equal(Number(db2.prepare("PRAGMA user_version").get()?.user_version), 26);
+    assert.ok(Number(db2.prepare("PRAGMA user_version").get()?.user_version) >= 26);
 
     const sess = repo2.createSession({
       kind: "conversation",

@@ -18,11 +18,11 @@ export const TOKEN_STUDIO_DEFAULT_RUNBOOK = [
   "- Deploy script: `node scripts/deploy.mjs --files <csv> --msg \"<conventional commit>\"`",
   "- Scope auto-detect:",
   "  - `apps/web/**` only -> typecheck web + build web (no restart; prod serves `apps/web/dist` live).",
-  "  - `apps/server/**` or `packages/**` -> full typecheck + `pnpm build` + check active turns before `systemctl --user restart token-studio`.",
+  "  - `apps/server/**` or `packages/**` -> run deploy script with `--skip-restart`, then call `hq_schedule_restart({ projectId, sha: \"<newSha>\", scope: \"server_restart\", verifyCommands: [\"node scripts/deploy.mjs --verify-only\"] })` so Hub drains active turns to 0 and restarts cleanly (NEVER run raw `systemctl --user restart token-studio` directly).",
   "  - `services/sf/**` -> `pnpm test:sf` + `pnpm build:sf`; do NOT auto-restart tunnels without explicit owner confirmation.",
   "- Never `rsync`/`scp`, never `git add -A`, never `git push --force`, never read secrets/env files.",
   "- Always verify after deploy: `systemctl --user is-active token-studio infisical-agent`, `curl http://127.0.0.1:4310/` == 200, journal contains `Server listening`, and `index.html` points to built bundle.",
-  "- Return concise JSON summary (ok, sha, scope, restarted, verify).",
+  "- Return concise JSON summary (`ok`, `sha`, `scope`, `restarted`, `restartScheduled`, `pendingRestartId`, `verify`).",
 ].join("\n");
 
 export function isTokenStudioProject(project: Pick<ProjectRecord, "name" | "path">): boolean {

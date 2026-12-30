@@ -237,8 +237,38 @@ export interface HqPeekTurnResponse {
   turn: StoredTurn;
 }
 
-export const HqDevOpsActionSchema = z.enum(["deploy", "check", "verify"]);
+export const HqDevOpsActionSchema = z.enum(["deploy", "restart", "check", "verify"]);
 export type HqDevOpsAction = z.infer<typeof HqDevOpsActionSchema>;
+
+export const AskDevOpsActionSchema = z.enum(["deploy", "restart", "check", "verify", "status"]);
+export type AskDevOpsAction = z.infer<typeof AskDevOpsActionSchema>;
+
+export const AskDevOpsStructuredArgsSchema = z
+  .object({
+    action: AskDevOpsActionSchema,
+    files: z.array(z.string().trim().min(1).max(500)).max(100).optional(),
+    commitMessage: z.string().trim().min(1).max(200).optional(),
+    note: z.string().trim().min(1).max(500).optional(),
+    jobId: z.string().trim().min(1).max(120).optional(),
+    waitSeconds: z.number().int().min(1).max(20).optional(),
+  })
+  .strict();
+export type AskDevOpsStructuredArgs = z.infer<typeof AskDevOpsStructuredArgsSchema>;
+
+export const HqRestartDrainStateSchema = z.enum(["idle", "draining", "restarting"]);
+export type HqRestartDrainState = z.infer<typeof HqRestartDrainStateSchema>;
+
+export interface HqRestartDrainStatus {
+  state: HqRestartDrainState;
+  activeTurnsCount: number;
+  pendingRestartId: string | null;
+  sha: string | null;
+  scope: string | null;
+  reason: string | null;
+  requestedAt: number | null;
+  maxWaitMs: number | null;
+  remainingWaitMs: number | null;
+}
 
 export const HqDevOpsDispatchResultSchema = z.object({
   ok: z.boolean(),
@@ -248,6 +278,8 @@ export const HqDevOpsDispatchResultSchema = z.object({
   summary: z.string(),
   sha: z.string().optional(),
   restarted: z.boolean().optional(),
+  restartScheduled: z.boolean().optional(),
+  pendingRestartId: z.string().optional(),
   verify: z.record(z.string(), z.unknown()).optional(),
   lockHolder: HqProjectLockSchema.optional(),
 });

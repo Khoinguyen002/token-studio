@@ -419,7 +419,9 @@ export class HqApprovalService {
       const metricsLine = res.ok
         ? res.restarted
           ? "Đã restart · verified"
-          : "Không cần restart"
+          : res.restartScheduled
+            ? "Đang chờ restart · auto-verify"
+            : "Không cần restart"
         : res.status === "conflict"
           ? "Project đang bị khoá ghi"
           : undefined;

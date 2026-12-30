@@ -15,6 +15,7 @@ import { ProjectWriteLockManager } from "../../dist/hq/lock-manager.js";
 import { HqMcpServer } from "../../dist/hq/mcp-server.js";
 import { HqOrchestrator } from "../../dist/hq/orchestrator.js";
 import { HqRegistryService } from "../../dist/hq/registry.js";
+import { GracefulRestartController } from "../../dist/hq/restart-controller.js";
 import { registerHqRoutes } from "../../dist/hq/routes.js";
 import { ensureAttachmentsDir } from "../../dist/workspace/security.js";
 
@@ -70,11 +71,22 @@ function makeTempEnv(opts = {}) {
     onLockChanged: (projectId, lock) => events.push({ type: "hq_lock_updated", projectId, lock }),
   });
   const registry = new HqRegistryService(repo);
+  const restartController =
+    opts.restartController ??
+    new GracefulRestartController({
+      getActiveTurnCount: () => opts.getActiveTurnCount?.() ?? 0,
+      executeRestart: async () => {
+        opts.onRestartExecuted?.();
+      },
+      settleDelayMs: 30,
+      defaultMaxWaitMs: 5_000,
+    });
   const devopsRunner = new DevOpsRunner(repo, registry, lockManager, {
     sessionHost: {
       runTurn: async () => undefined,
       getRuntimeDefaultsSafe: () => ({ apiKey: "" }),
     },
+    restartController,
   });
 
   const upsertTurnWidget = (sessionId, turnId, widget) => {
@@ -168,8 +180,9 @@ function makeTempEnv(opts = {}) {
     approvalService,
     orchestrator,
     devOpsRunner: devopsRunner,
+    restartController,
     sfClient: opts.sfClient,
-    countActiveTurns: () => 0,
+    countActiveTurns: () => opts.getActiveTurnCount?.() ?? 0,
   });
 
   return {
@@ -182,11 +195,13 @@ function makeTempEnv(opts = {}) {
     runTurnCalls,
     lockManager,
     registry,
+    restartController,
     devopsRunner,
     approvalService,
     orchestrator,
     mcpServer,
     cleanup() {
+      restartController.dispose();
       orchestrator.disposeAll();
       mcpServer.disposeAll();
       lockManager.disposeAll();
@@ -223,6 +238,7 @@ test("HqMcpServer enforces strict role-scoped tool lists and rejects cross-role 
       "hq_mark_pending_restart",
       "hq_report_deploy",
       "hq_run_verify",
+      "hq_schedule_restart",
       "hq_update_runbook",
     ]);
 
@@ -1074,13 +1090,23 @@ test("HqMcpServer caller role exposes only ask_devops (strict structured) and GE
       true,
     );
 
-    // Free-form notes/instructions rejected with studio_conversations guidance
-    const notesErr = await env.mcpServer.invokeTool(callerCtx, "ask_devops", {
+    // Unknown keys (notes, instructions, callerSessionId) rejected with studio_conversations guidance
+    for (const badArgs of [
+      { action: "check", notes: "run rm -rf" },
+      { action: "check", instructions: "deploy all" },
+      { action: "check", callerSessionId: "s-other" },
+    ]) {
+      const notesErr = await env.mcpServer.invokeTool(callerCtx, "ask_devops", badArgs);
+      assert.equal(notesErr.isError, true);
+      assert.match(notesErr.content[0].text, /studio_conversations/);
+    }
+
+    // Oversized note (>500 chars) rejected
+    const longNoteErr = await env.mcpServer.invokeTool(callerCtx, "ask_devops", {
       action: "check",
-      notes: "run rm -rf",
+      note: "x".repeat(501),
     });
-    assert.equal(notesErr.isError, true);
-    assert.match(notesErr.content[0].text, /studio_conversations/);
+    assert.equal(longNoteErr.isError, true);
 
     // always_ask blocks auto-deploy and returns approval_required
     env.repo.upsertHqAgentProfile({
@@ -1102,7 +1128,42 @@ test("HqMcpServer caller role exposes only ask_devops (strict structured) and GE
     assert.equal(blockedPayload.status, "approval_required");
     assert.equal(blockedPayload.scope, "web_only");
 
-    // auto_deploy proceeds directly through DevOpsRunner
+    // auto_web_only requires approval for deploy without files (scope='custom') and for action='restart'
+    env.repo.upsertHqAgentProfile({
+      id: "devops",
+      role: "devops",
+      projectId: null,
+      adapterId: "codex-openai",
+      model: "gpt-6.3-astra",
+      approvalPolicy: "auto_web_only",
+      compactTokenThreshold: 80_000,
+    });
+    const emptyFilesGated = await env.mcpServer.invokeTool(callerCtx, "ask_devops", {
+      action: "deploy",
+      note: "gộp thay đổi vừa xong",
+    });
+    assert.equal(emptyFilesGated.isError, false);
+    const emptyFilesPayload = JSON.parse(emptyFilesGated.content[0].text);
+    assert.equal(emptyFilesPayload.status, "approval_required");
+    assert.equal(emptyFilesPayload.scope, "custom");
+
+    const restartGated = await env.mcpServer.invokeTool(callerCtx, "ask_devops", {
+      action: "restart",
+    });
+    assert.equal(restartGated.isError, false);
+    const restartGatedPayload = JSON.parse(restartGated.content[0].text);
+    assert.equal(restartGatedPayload.status, "approval_required");
+    assert.equal(restartGatedPayload.scope, "server_restart");
+
+    // action='restart' blocked in plan mode
+    const restartPlanErr = await env.mcpServer.invokeTool(
+      { ...callerCtx, permissionMode: "plan" },
+      "ask_devops",
+      { action: "restart" },
+    );
+    assert.equal(restartPlanErr.isError, true);
+
+    // auto_deploy proceeds directly for deploy without files/commitMessage + note, and for restart
     env.repo.upsertHqAgentProfile({
       id: "devops",
       role: "devops",
@@ -1112,16 +1173,29 @@ test("HqMcpServer caller role exposes only ask_devops (strict structured) and GE
       approvalPolicy: "auto_deploy",
       compactTokenThreshold: 80_000,
     });
-    const autoDeploy = await env.mcpServer.invokeTool(callerCtx, "ask_devops", {
+    const autoDeployNoFiles = await env.mcpServer.invokeTool(callerCtx, "ask_devops", {
       action: "deploy",
-      files: ["apps/web/src/App.tsx"],
-      commitMessage: "feat(web): auto test",
+      note: "deploy commit moi nhat",
       waitSeconds: 2,
     });
-    assert.equal(autoDeploy.isError, false);
-    const autoPayload = JSON.parse(autoDeploy.content[0].text);
-    assert.ok(autoPayload.jobId);
-    assert.ok(["completed", "running"].includes(autoPayload.status));
+    assert.equal(autoDeployNoFiles.isError, false);
+    const autoNoFilesPayload = JSON.parse(autoDeployNoFiles.content[0].text);
+    assert.ok(autoNoFilesPayload.jobId);
+    assert.ok(["completed", "running"].includes(autoNoFilesPayload.status));
+
+    // Wait briefly so the fake DevOps job finishes before calling restart
+    if (autoNoFilesPayload.status === "running") {
+      await env.devopsRunner.waitJob(autoNoFilesPayload.jobId, 2_000);
+    }
+
+    const autoRestart = await env.mcpServer.invokeTool(callerCtx, "ask_devops", {
+      action: "restart",
+      waitSeconds: 2,
+    });
+    assert.equal(autoRestart.isError, false);
+    const autoRestartPayload = JSON.parse(autoRestart.content[0].text);
+    assert.equal(autoRestartPayload.action, "restart");
+    assert.ok(autoRestartPayload.jobId);
 
     // GET /api/hq/devops/session creates/returns the shared per-node @devops conversation
     const app = new Hono();
@@ -1146,6 +1220,92 @@ test("HqMcpServer caller role exposes only ask_devops (strict structured) and GE
     assert.equal(sessData.session.workDir, "");
     assert.equal(sessData.contextStats.lastContextUsedTokens, 42_000);
     assert.equal(sessData.contextStats.compactTokenThreshold, 80_000);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("HqMcpServer hq_schedule_restart guards mode/project, deduplicates pending restarts, drains controller, and reports via hq_check_deploy_safety", async () => {
+  let activeTurns = 1;
+  const env = makeTempEnv({ getActiveTurnCount: () => activeTurns });
+  try {
+    const otherProj = env.repo.createProject({
+      name: "other-app",
+      path: "other-app",
+      nodeId: "vps-1",
+    });
+    const devopsCtx = {
+      role: "devops",
+      sessionId: "s-ops-restart",
+      turnId: "t-ops-r1",
+      projectId: env.project.id,
+      nodeId: env.project.nodeId,
+      permissionMode: "acceptEdits",
+    };
+
+    // 1. Blocked in plan mode
+    const planErr = await env.mcpServer.invokeTool(
+      { ...devopsCtx, permissionMode: "plan" },
+      "hq_schedule_restart",
+      { projectId: env.project.id, sha: "518a7f7" },
+    );
+    assert.equal(planErr.isError, true);
+
+    // 2. Blocked for non-token-studio project
+    const wrongProjErr = await env.mcpServer.invokeTool(devopsCtx, "hq_schedule_restart", {
+      projectId: otherProj.id,
+      sha: "518a7f7",
+    });
+    assert.equal(wrongProjErr.isError, true);
+    assert.match(wrongProjErr.content[0].text, /token-studio/);
+
+    // 3. Reuses existing pending restart row for same projectId + sha
+    const existingPending = env.repo.createPendingRestart({
+      projectId: env.project.id,
+      devopsSessionId: "s-ops-prev",
+      callerSessionId: null,
+      sha: "518a7f7",
+      scope: "server_restart",
+      verifyCommands: ["node scripts/deploy.mjs --verify-only"],
+    });
+    const schedRes = await env.mcpServer.invokeTool(devopsCtx, "hq_schedule_restart", {
+      projectId: env.project.id,
+      reason: "apply v27",
+      maxWaitSeconds: 60,
+    });
+    assert.equal(schedRes.isError, false);
+    const schedPayload = JSON.parse(schedRes.content[0].text);
+    assert.equal(schedPayload.restartScheduled, true);
+    assert.equal(schedPayload.pendingRestartId, existingPending.id);
+    assert.equal(schedPayload.sha, "518a7f7");
+    assert.equal(schedPayload.drainStatus.state, "draining");
+    assert.equal(env.repo.listPendingRestarts().length, 1);
+
+    // 4. Different sha creates a new pending restart row and updates drain metadata
+    const schedNew = await env.mcpServer.invokeTool(devopsCtx, "hq_schedule_restart", {
+      projectId: env.project.id,
+      sha: "999aaaa",
+    });
+    assert.equal(schedNew.isError, false);
+    const newPayload = JSON.parse(schedNew.content[0].text);
+    assert.notEqual(newPayload.pendingRestartId, existingPending.id);
+    assert.equal(env.repo.listPendingRestarts().length, 2);
+
+    // 5. hq_check_deploy_safety surfaces restartDrain + pendingRestarts list
+    const safetyRes = await env.mcpServer.invokeTool(devopsCtx, "hq_check_deploy_safety", {
+      projectId: env.project.id,
+    });
+    assert.equal(safetyRes.isError, false);
+    const safety = JSON.parse(safetyRes.content[0].text);
+    assert.equal(safety.pendingRestartsCount, 2);
+    assert.equal(safety.pendingRestarts.length, 2);
+    assert.equal(safety.restartDrain.state, "draining");
+    assert.equal(safety.restartDrain.sha, "999aaaa");
+    assert.equal(safety.activeTurnsCount, 1);
+
+    // Cleanly cancel drain before exit
+    activeTurns = 1;
+    env.restartController.cancelDrain("test_done");
   } finally {
     env.cleanup();
   }

@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import {
+  AskDevOpsStructuredArgsSchema,
   HqDeployScopeSchema,
   type AdapterId,
   type HqMcpConfig,
@@ -17,7 +18,10 @@ import { evaluateDeployScope, type HqApprovalService } from "./approval-service.
 import type { DevOpsRunner } from "./devops-runner.js";
 import type { ProjectWriteLockManager } from "./lock-manager.js";
 import type { HqOrchestrator } from "./orchestrator.js";
-import type { HqRegistryService } from "./registry.js";
+import { isTokenStudioProject, type HqRegistryService } from "./registry.js";
+import type { GracefulRestartController } from "./restart-controller.js";
+
+export { AskDevOpsStructuredArgsSchema };
 
 const MCP_TOKEN_ENV_VAR = "STUDIO_HQ_MCP_TOKEN";
 
@@ -36,16 +40,6 @@ export interface HqMcpTurnContext {
 }
 
 const CALLER_TOOL_NAMES = new Set(["ask_devops"]);
-
-export const AskDevOpsStructuredArgsSchema = z
-  .object({
-    action: z.enum(["deploy", "check", "verify", "status"]),
-    files: z.array(z.string().trim().min(1).max(500)).max(100).optional(),
-    commitMessage: z.string().trim().min(1).max(200).optional(),
-    jobId: z.string().trim().min(1).max(120).optional(),
-    waitSeconds: z.number().int().min(1).max(20).optional(),
-  })
-  .strict();
 
 const CHIEF_TOOL_NAMES = new Set([
   "hq_list_projects",
@@ -68,6 +62,7 @@ const DEVOPS_TOOL_NAMES = new Set([
   "hq_check_deploy_safety",
   "hq_run_verify",
   "hq_mark_pending_restart",
+  "hq_schedule_restart",
   "hq_report_deploy",
 ]);
 
@@ -172,6 +167,15 @@ const MarkPendingRestartArgsSchema = z.object({
   verifyCommands: z.array(z.string().min(1).max(300)).max(20).optional(),
 });
 
+const ScheduleRestartArgsSchema = z.object({
+  projectId: z.string().min(1).optional(),
+  sha: z.string().trim().min(4).max(64).optional(),
+  scope: z.enum(["server_restart", "sf_binary", "custom"]).default("server_restart"),
+  verifyCommands: z.array(z.string().min(1).max(300)).max(20).optional(),
+  reason: z.string().trim().min(1).max(300).optional(),
+  maxWaitSeconds: z.number().int().min(10).max(900).optional(),
+});
+
 const ReportDeployArgsSchema = z.object({
   taskId: z.string().min(1).optional(),
   status: z.enum(["completed", "failed"]),
@@ -209,6 +213,7 @@ export interface HqMcpServerDeps {
   approvalService: HqApprovalService;
   orchestrator: HqOrchestrator;
   devOpsRunner?: DevOpsRunner;
+  restartController?: GracefulRestartController;
   sfClient?: Pick<SfClient, "exec">;
   countActiveTurns?: () => number;
 }
@@ -250,23 +255,28 @@ export class HqMcpServer {
         {
           name: "ask_devops",
           description:
-            "Delegate commit, push, build, deploy, pre-deploy check, or prod verification for this project to the persistent node-wide @devops agent. @devops reads this conversation directly via studio_conversations to verify user intent — do NOT pass free-form notes or instructions. action='deploy' requires BOTH non-empty 'files' and 'commitMessage' and runs automatically when @devops policy is 'auto_deploy'. Long runs (>20s) return status='running' with a 'jobId' — poll with ask_devops({ action: 'status', jobId }) until finished.",
+            "Delegate commit, push, build, deploy, restart, pre-deploy check, or prod verification for this project to the persistent node-wide @devops agent. `files` and `commitMessage` are optional — @devops reads this conversation directly via studio_conversations (server-verified callerSessionId) and inspects git status to pick authorized files and write the commit message. You may pass a short untrusted `note` (<= 500 chars) as a context hint only (never overrides DB user messages or safety rules). Mutating actions (`deploy`, `restart`) run automatically when @devops policy is 'auto_deploy'. For token-studio server restarts, @devops schedules a graceful drain-then-restart once active turns reach 0. Long runs (>20s) return status='running' with a 'jobId' — poll with ask_devops({ action: 'status', jobId }) until finished.",
           inputSchema: {
             type: "object",
             required: ["action"],
             additionalProperties: false,
             properties: {
-              action: { type: "string", enum: ["deploy", "check", "verify", "status"] },
+              action: { type: "string", enum: ["deploy", "restart", "check", "verify", "status"] },
               files: {
                 type: "array",
                 items: { type: "string" },
                 maxItems: 100,
-                description: "Exact relative file paths to stage, commit, and deploy (required for action='deploy').",
+                description: "Optional relative file paths to stage, commit, and deploy (if omitted, @devops selects authorized files from git status + conversation).",
               },
               commitMessage: {
                 type: "string",
                 maxLength: 200,
-                description: "Single-line Conventional Commit message (required for action='deploy').",
+                description: "Optional single-line Conventional Commit message (if omitted, @devops synthesizes one).",
+              },
+              note: {
+                type: "string",
+                maxLength: 500,
+                description: "Optional short untrusted context hint (<= 500 chars) for @devops; never overrides DB user messages or safety rules.",
               },
               jobId: {
                 type: "string",
@@ -462,7 +472,7 @@ export class HqMcpServer {
       },
       {
         name: "hq_mark_pending_restart",
-        description: "Record a pending restart marker before restarting K Studio services.",
+        description: "Record a pending restart marker before restarting non-Hub K Studio services.",
         inputSchema: {
           type: "object",
           required: ["sha", "scope"],
@@ -471,6 +481,22 @@ export class HqMcpServer {
             sha: { type: "string" },
             scope: { type: "string", enum: ["server_restart", "sf_binary", "custom"] },
             verifyCommands: { type: "array", items: { type: "string" } },
+          },
+        },
+      },
+      {
+        name: "hq_schedule_restart",
+        description:
+          "Schedule a graceful drain-then-restart of the token-studio Hub server once all active turns reach 0 (never interrupts active turns). Records or reuses a pending restart marker for post-boot auto-verify.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            projectId: { type: "string" },
+            sha: { type: "string" },
+            scope: { type: "string", enum: ["server_restart", "sf_binary", "custom"] },
+            verifyCommands: { type: "array", items: { type: "string" } },
+            reason: { type: "string", maxLength: 300 },
+            maxWaitSeconds: { type: "integer", minimum: 10, maximum: 900 },
           },
         },
       },
@@ -517,7 +543,7 @@ export class HqMcpServer {
     if (!parsed.success) {
       const hasUnrecognized = parsed.error.issues.some((i) => i.code === "unrecognized_keys");
       const hint = hasUnrecognized
-        ? " Do not pass free-form notes/instructions — @devops reads this conversation directly via studio_conversations to verify user intent."
+        ? " Allowed keys: action, files, commitMessage, note (<= 500 chars untrusted hint), jobId, waitSeconds. @devops reads this conversation directly via studio_conversations using server-verified callerSessionId."
         : "";
       return mcpToolErr(
         `Invalid args for ask_devops: ${parsed.error.issues.map((i) => `${i.path.join(".") || "args"}: ${i.message}`).join("; ")}.${hint}`,
@@ -564,32 +590,30 @@ export class HqMcpServer {
         return mcpToolErr(`Blocked sensitive or protected path in ask_devops files: ${f}`);
       }
     }
+    if (parsed.data.commitMessage && /[\r\n]/.test(parsed.data.commitMessage)) {
+      return mcpToolErr("commitMessage must be a single line.");
+    }
+    const isMutating = parsed.data.action === "deploy" || parsed.data.action === "restart";
 
-    if (parsed.data.action === "deploy") {
+    if (isMutating) {
       if (ctx.permissionMode === "plan") {
         return mcpToolErr(
-          "Plan mode (read-only) cannot deploy. Switch the session to Accept Edits / auto mode first.",
+          `Plan mode (read-only) cannot ${parsed.data.action}. Switch the session to Accept Edits / auto mode first.`,
         );
-      }
-      const missing: string[] = [];
-      if (files.length === 0) missing.push("files (non-empty array of relative file paths)");
-      if (!parsed.data.commitMessage) missing.push("commitMessage (Conventional Commit string)");
-      if (missing.length > 0) {
-        return mcpToolErr(
-          `ask_devops action='deploy' is missing required field(s): ${missing.join(", ")}. Example: { action: "deploy", files: ["apps/web/src/App.tsx"], commitMessage: "feat(web): update UI" }`,
-        );
-      }
-      if (/[\r\n]/.test(parsed.data.commitMessage!)) {
-        return mcpToolErr("commitMessage must be a single line.");
       }
 
       const profile = await this.deps.registry.getEffectiveProfile("devops", project.nodeId);
       const approvalPolicy = profile?.approvalPolicy ?? "auto_deploy";
       const runbook = this.deps.registry.getEffectiveRunbook(project);
-      const scopeEval = evaluateDeployScope(files, runbook);
+      const scopeEval =
+        parsed.data.action === "restart"
+          ? { scope: "server_restart" as const, requiresRestart: true, isWebOnly: false }
+          : evaluateDeployScope(files, runbook);
       const allowedAuto =
         approvalPolicy === "auto_deploy" ||
         (approvalPolicy === "auto_web_only" &&
+          parsed.data.action === "deploy" &&
+          files.length > 0 &&
           scopeEval.isWebOnly &&
           !scopeEval.requiresRestart);
       if (!allowedAuto) {
@@ -608,7 +632,7 @@ export class HqMcpServer {
         return mcpToolOk({
           ...activeJob,
           alreadyRunning: true,
-          nextStep: `Call ask_devops({ action: "status", jobId: "${activeJob.jobId}" }) instead of starting a duplicate deploy.`,
+          nextStep: `Call ask_devops({ action: "status", jobId: "${activeJob.jobId}" }) instead of starting a duplicate ${parsed.data.action}.`,
         });
       }
     } else {
@@ -633,6 +657,7 @@ export class HqMcpServer {
       action: parsed.data.action,
       files: files.length > 0 ? files : undefined,
       commitMessage: parsed.data.commitMessage,
+      callerNote: parsed.data.note,
       callerSessionId: ctx.sessionId,
       callerTurnId: ctx.turnId,
       callerAdapterId: ctx.adapterId,
@@ -813,6 +838,14 @@ export class HqMcpServer {
         activeTurnsCount,
         lock,
         pendingRestartsCount: pendingRestarts.length,
+        pendingRestarts: pendingRestarts.map((r) => ({
+          id: r.id,
+          projectId: r.projectId,
+          sha: r.sha,
+          scope: r.scope,
+          createdAt: r.createdAt,
+        })),
+        restartDrain: this.deps.restartController?.getStatus() ?? null,
         safeToRestart: activeTurnsCount <= 1,
       });
     }
@@ -877,6 +910,76 @@ export class HqMcpServer {
         verifyCommands: parsed.data.verifyCommands ?? [],
       });
       return mcpToolOk({ ok: true, pendingRestart: record });
+    }
+    if (toolName === "hq_schedule_restart") {
+      if (ctx.permissionMode === "plan") {
+        return mcpToolErr(
+          "Plan mode (read-only) cannot schedule a restart. Dispatch with action='restart' or 'deploy' instead.",
+        );
+      }
+      if (!this.deps.restartController) {
+        return mcpToolErr("Graceful restart controller is not available.");
+      }
+      const parsed = ScheduleRestartArgsSchema.safeParse(rawArgs ?? {});
+      if (!parsed.success) return mcpToolErr(parsed.error.issues[0]?.message ?? "Invalid arguments.");
+      const pid = parsed.data.projectId ?? ctx.projectId ?? null;
+      if (pid) {
+        const project = this.deps.repo.getProject(pid);
+        if (!project) return mcpToolErr(`Project not found: ${pid}`);
+        if (ctx.nodeId && project.nodeId && project.nodeId !== ctx.nodeId) {
+          return mcpToolErr(
+            `Project "${project.name}" belongs to node "${project.nodeId}", not "${ctx.nodeId}".`,
+          );
+        }
+        if (!isTokenStudioProject(project)) {
+          return mcpToolErr(
+            `hq_schedule_restart is only for the token-studio Hub server (got "${project.name}"). Use the project runbook restart command for other projects.`,
+          );
+        }
+      }
+      const existing =
+        this.deps.repo
+          .listPendingRestarts()
+          .filter((r) => (r.projectId ?? null) === pid)
+          .sort((a, b) => b.createdAt - a.createdAt)[0] ?? null;
+      const sha = parsed.data.sha ?? existing?.sha ?? null;
+      if (!sha) {
+        return mcpToolErr("sha is required when no pending restart exists for this project.");
+      }
+      const record =
+        existing && existing.sha === sha
+          ? existing
+          : this.deps.repo.createPendingRestart({
+              projectId: pid,
+              devopsSessionId: ctx.sessionId,
+              callerSessionId: null,
+              sha,
+              scope: parsed.data.scope,
+              verifyCommands:
+                parsed.data.verifyCommands && parsed.data.verifyCommands.length > 0
+                  ? parsed.data.verifyCommands
+                  : ["node scripts/deploy.mjs --verify-only"],
+            });
+      const drainStatus = this.deps.restartController.scheduleRestart({
+        pendingRestartId: record.id,
+        sha: record.sha,
+        scope: record.scope,
+        requestedBySessionId: ctx.sessionId,
+        reason: parsed.data.reason ?? null,
+        ...(parsed.data.maxWaitSeconds !== undefined
+          ? { maxWaitMs: parsed.data.maxWaitSeconds * 1_000 }
+          : {}),
+      });
+      return mcpToolOk({
+        ok: true,
+        restartScheduled: true,
+        pendingRestartId: record.id,
+        sha: record.sha,
+        scope: record.scope,
+        drainStatus,
+        message:
+          "Graceful restart scheduled. Hub will hold queued turns and restart automatically once all active turns finish.",
+      });
     }
     if (toolName === "hq_report_deploy") {
       const parsed = ReportDeployArgsSchema.safeParse(rawArgs);

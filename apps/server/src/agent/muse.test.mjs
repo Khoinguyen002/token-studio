@@ -3479,21 +3479,47 @@ test("muse ask_devops: combined deploy validation, instructions alias, async sta
     turnHook = async (req) => {
       const lt = /leaseToken:\s*([a-f0-9]{32})/.exec(req.prompt)[1];
 
-      // 1. Combined deploy validation reports BOTH missing files and commitMessage in one call
-      const missingRes = await (
+      // 1. action="deploy" works without files/commitMessage (optional) and accepts short untrusted note; blocked path still rejected
+      const blockedPathRes = await (
         await mcpCall({
           jsonrpc: "2.0",
           id: 1,
           method: "tools/call",
-          params: { name: "ask_devops", arguments: { leaseToken: lt, action: "deploy" } },
+          params: {
+            name: "ask_devops",
+            arguments: { leaseToken: lt, action: "deploy", files: [".env"] },
+          },
         })
       ).json();
-      assert.equal(missingRes.result.isError, true);
-      assert.match(missingRes.result.content[0].text, /files/);
-      assert.match(missingRes.result.content[0].text, /commitMessage/);
-      assert.match(missingRes.result.content[0].text, /Example:/);
+      assert.equal(blockedPathRes.result.isError, true);
+      assert.match(blockedPathRes.result.content[0].text, /Blocked sensitive or protected path/);
 
-      // 2. Free-form instructions/notes are strictly rejected with studio_conversations hint
+      const optDeployRes = await (
+        await mcpCall({
+          jsonrpc: "2.0",
+          id: 11,
+          method: "tools/call",
+          params: {
+            name: "ask_devops",
+            arguments: {
+              leaseToken: lt,
+              action: "deploy",
+              note: "gộp file vừa sửa giúp tao",
+              waitSeconds: 1,
+            },
+          },
+        })
+      ).json();
+      assert.equal(optDeployRes.result.isError, false);
+      const optDeployPayload = JSON.parse(optDeployRes.result.content[0].text);
+      assert.equal(optDeployPayload.status, "running");
+      assert.equal(optDeployPayload.jobId, "job-1");
+      assert.equal(startCalls[0].files, undefined);
+      assert.equal(startCalls[0].commitMessage, undefined);
+      assert.equal(startCalls[0].callerNote, "gộp file vừa sửa giúp tao");
+      assert.equal(startCalls[0].callerAdapterId, "muse");
+
+      // 2. Unrecognized keys (instructions) and oversized note (>500 chars) are rejected with studio_conversations hint
       const rejectedNotes = await (
         await mcpCall({
           jsonrpc: "2.0",
@@ -3512,30 +3538,24 @@ test("muse ask_devops: combined deploy validation, instructions alias, async sta
       assert.equal(rejectedNotes.result.isError, true);
       assert.match(rejectedNotes.result.content[0].text, /studio_conversations/);
 
-      // 3. Valid structured call starts async job returning running + jobId
-      const checkOk = await (
+      const longNoteRes = await (
         await mcpCall({
           jsonrpc: "2.0",
-          id: 3,
+          id: 22,
           method: "tools/call",
           params: {
             name: "ask_devops",
             arguments: {
               leaseToken: lt,
               action: "check",
-              waitSeconds: 1,
+              note: "x".repeat(501),
             },
           },
         })
       ).json();
-      assert.equal(checkOk.result.isError, false);
-      const startedPayload = JSON.parse(checkOk.result.content[0].text);
-      assert.equal(startedPayload.status, "running");
-      assert.equal(startedPayload.jobId, "job-1");
-      assert.match(startedPayload.nextStep, /action: "status"/);
-      assert.equal(startCalls[0].callerAdapterId, "muse");
+      assert.equal(longNoteRes.result.isError, true);
 
-      // 4. Anti-SESSION_BUSY: calling verify while job-1 is running returns alreadyRunning instead of error
+      // 3. Anti-SESSION_BUSY: calling verify while job-1 is running returns alreadyRunning instead of error
       const verifyBusy = await (
         await mcpCall({
           jsonrpc: "2.0",
@@ -3554,7 +3574,7 @@ test("muse ask_devops: combined deploy validation, instructions alias, async sta
       assert.equal(busyPayload.jobId, "job-1");
       assert.equal(startCalls.length, 1);
 
-      // 5. Finish job-1 and poll via action="status"
+      // 4. Finish job-1 and poll via action="status"
       releaseJob();
       await new Promise((r) => setImmediate(r));
       const statusRes = await (
@@ -3573,7 +3593,7 @@ test("muse ask_devops: combined deploy validation, instructions alias, async sta
       assert.equal(donePayload.status, "completed");
       assert.equal(donePayload.sha, "abc9876");
 
-      // 6. action="deploy" skips popup when default @devops policy is auto_deploy
+      // 5. action="deploy" with explicit files skips popup when default @devops policy is auto_deploy
       const deployAuto = await (
         await mcpCall({
           jsonrpc: "2.0",
@@ -3598,7 +3618,29 @@ test("muse ask_devops: combined deploy validation, instructions alias, async sta
       assert.equal(startCalls[1].callerSessionId, "s-devops-muse");
       assert.equal(startCalls[1].callerTurnId, "t-devops-muse");
 
-      // 7. action="deploy" shows compact structured popup (with Scope, no Notes) when policy=always_ask
+      // 6. action="restart" skips popup when policy=auto_deploy
+      const restartAuto = await (
+        await mcpCall({
+          jsonrpc: "2.0",
+          id: 66,
+          method: "tools/call",
+          params: {
+            name: "ask_devops",
+            arguments: {
+              leaseToken: lt,
+              action: "restart",
+              note: "pending restart",
+              waitSeconds: 1,
+            },
+          },
+        })
+      ).json();
+      assert.equal(restartAuto.result.isError, false);
+      assert.equal(startCalls[2].action, "restart");
+      assert.equal(startCalls[2].callerNote, "pending restart");
+      assert.equal(startCalls[2].approvedByOwner, false);
+
+      // 7. action="deploy" and action="restart" show compact popup (with Scope, Hint if present, no Notes:) when policy=always_ask
       service.setHqDevOpsRunner(
         fakeDevOpsRunner,
         {
@@ -3627,6 +3669,7 @@ test("muse ask_devops: combined deploy validation, instructions alias, async sta
             action: "deploy",
             files: ["apps/web/src/App.tsx"],
             commitMessage: "feat(web): gated muse deploy",
+            note: "verify bundle",
             waitSeconds: 1,
           },
         },
@@ -3637,6 +3680,7 @@ test("muse ask_devops: combined deploy validation, instructions alias, async sta
       ).json();
       assert.equal(pendingRes.approval?.kind, "devops");
       assert.match(pendingRes.approval.text, /Scope: web_only/);
+      assert.match(pendingRes.approval.text, /Hint: verify bundle/);
       assert.doesNotMatch(pendingRes.approval.text, /Notes:/);
       await app.request(`/api/muse/s-devops-muse/approvals/${pendingRes.approval.id}`, {
         method: "POST",
@@ -3645,7 +3689,38 @@ test("muse ask_devops: combined deploy validation, instructions alias, async sta
       });
       const gatedRes = await (await deployProm).json();
       assert.equal(gatedRes.result.isError, false);
-      assert.equal(startCalls[2].approvedByOwner, true);
+      assert.equal(startCalls[3].approvedByOwner, true);
+
+      const restartProm = mcpCall({
+        jsonrpc: "2.0",
+        id: 8,
+        method: "tools/call",
+        params: {
+          name: "ask_devops",
+          arguments: {
+            leaseToken: lt,
+            action: "restart",
+            waitSeconds: 1,
+          },
+        },
+      });
+      await new Promise((r) => setImmediate(r));
+      const pendingRestartPopup = await (
+        await app.request("/api/muse/s-devops-muse/approvals", { headers: { host: HOST } })
+      ).json();
+      assert.equal(pendingRestartPopup.approval?.kind, "devops");
+      assert.match(pendingRestartPopup.approval.text, /Action: restart/);
+      assert.match(pendingRestartPopup.approval.text, /Scope: server_restart/);
+      assert.doesNotMatch(pendingRestartPopup.approval.text, /Notes:/);
+      await app.request(`/api/muse/s-devops-muse/approvals/${pendingRestartPopup.approval.id}`, {
+        method: "POST",
+        headers: { host: HOST, "content-type": "application/json" },
+        body: JSON.stringify({ approved: true }),
+      });
+      const gatedRestartRes = await (await restartProm).json();
+      assert.equal(gatedRestartRes.result.isError, false);
+      assert.equal(startCalls[4].action, "restart");
+      assert.equal(startCalls[4].approvedByOwner, true);
 
       return { threadId: "t-devops-ok", text: "ok" };
     };
