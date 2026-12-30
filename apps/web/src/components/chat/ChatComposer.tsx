@@ -2748,10 +2748,15 @@ export const ChatComposer = memo(function ChatComposer({
         {/* Rim colours sampled from the primary champagne palette (agy-accent
             #cabca5 / bronze #b6945f, same family as the send button's metal
             ring) so border, glow and the gold halo read as one surface;
-            focus raises beam strength in step with the rim. */}
+            focus raises beam strength in step with the rim. staticColors is
+            load-bearing: pulse types cycle hue a full circle, which turned
+            the gold halo multi-coloured; frozen + desaturated it stays a
+            single champagne-gold. */}
         <BorderBeam
           size="pulse-outside"
           colorVariant="gold"
+          staticColors
+          saturation={0.85}
           strength={composerFocused ? 0.9 : 0.7}
         >
         <div
