@@ -303,6 +303,8 @@ export const StudioEventSchema = z.discriminatedUnion("type", [
     sessionId: z.string(),
     turnId: z.string(),
     message: z.string(),
+    kind: z.enum(["info", "approval_needed"]).optional(),
+    approvalKey: z.string().optional(),
     eventSeq: z.number().int().positive().optional(),
   }),
   z.object({

@@ -3742,3 +3742,29 @@ test("muse ask_devops: combined deploy validation, instructions alias, async sta
     await service.closeAll();
   }
 });
+
+test("muse: onStatus suppresses generic info status, forwards & redacts approval_needed, and clears once", async () => {
+  const { runTurn, setTurnHook, events } = createTestHarness();
+  setTurnHook(async (_req, cb) => {
+    cb.onStatus?.("is working");
+    cb.onStatus?.("Muse đang chạy tác vụ nền...", { kind: "info" });
+    cb.onStatus?.(
+      "Muse đang chờ duyệt trên Chrome (VNC): token sk-proj-1234567890abcdefghij",
+      { kind: "approval_needed", approvalKey: "in-12345678" },
+    );
+    // Clearing triggers a single empty info status
+    cb.onStatus?.("", { kind: "info" });
+    // Subsequent info status does not emit duplicate clear
+    cb.onStatus?.("is working");
+    return { threadId: "t-appr-status", text: "ok" };
+  });
+
+  await runTurn();
+  const statusEvents = events.filter((e) => e.type === "status");
+  assert.equal(statusEvents.length, 2);
+  assert.equal(statusEvents[0].kind, "approval_needed");
+  assert.equal(statusEvents[0].approvalKey, "in-12345678");
+  assert.doesNotMatch(statusEvents[0].message, /sk-proj-/);
+  assert.equal(statusEvents[1].kind, "info");
+  assert.equal(statusEvents[1].message, "");
+});

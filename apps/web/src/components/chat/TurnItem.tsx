@@ -575,16 +575,33 @@ export const TurnItem = memo(function TurnItem({
         })()}
 
         {/* Initial Working indicator before first segment arrives */}
-        <SmoothCollapse open={isLive && segments.length === 0 && widgets.length === 0}>
-          <div className="py-1 pb-2 min-h-[28px] flex items-center gap-2">
-            <ActivityOrb state={turn.status === "queued" ? "breathing" : "working"} />
-            <span className="agy-shimmer-text text-[13.5px] font-medium tracking-[-0.01em]">
-              {turn.status === "queued"
-                ? "Waiting for available slot"
-                : "Working"}
-            </span>
-          </div>
-        </SmoothCollapse>
+        {(() => {
+          const statusNoteText = isLive ? turn.statusNote?.trim() || "" : "";
+          const isWarningStatusNote =
+            statusNoteText.length > 0 && /chờ duyệt|cảnh báo|needs approval/i.test(statusNoteText);
+          return (
+            <>
+              <SmoothCollapse open={isWarningStatusNote}>
+                <div className="mb-2 flex items-start gap-2 rounded-lg border border-amber-400/30 bg-agy-surface px-3 py-2 text-[12.5px] leading-relaxed text-amber-200">
+                  <AlertCircle aria-hidden="true" className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                  <span className="min-w-0 break-words">{statusNoteText}</span>
+                </div>
+              </SmoothCollapse>
+              <SmoothCollapse open={isLive && segments.length === 0 && widgets.length === 0}>
+                <div className="py-1 pb-2 min-h-[28px] flex items-center gap-2">
+                  <ActivityOrb state={turn.status === "queued" ? "breathing" : "working"} />
+                  <span className="agy-shimmer-text text-[13.5px] font-medium tracking-[-0.01em]">
+                    {statusNoteText && !isWarningStatusNote
+                      ? statusNoteText
+                      : turn.status === "queued"
+                        ? "Waiting for available slot"
+                        : "Working"}
+                  </span>
+                </div>
+              </SmoothCollapse>
+            </>
+          );
+        })()}
 
         <TurnWidgetList
           turnId={turn.id}
@@ -708,29 +725,44 @@ export const TurnItem = memo(function TurnItem({
               {turn.thinkingLevel ? ` · ${turn.thinkingLevel}` : ""}
             </span>
           </span>
-          {segments.length > 0 && (
-            <span
-              aria-hidden={turn.status !== "queued" && turn.status !== "running"}
-              className="inline-flex items-center gap-1.5 overflow-hidden whitespace-nowrap transition-[max-width,margin,opacity] duration-300 ease-out"
-              style={{
-                maxWidth:
-                  turn.status === "queued" || turn.status === "running" ? 120 : 0,
-                marginRight:
-                  turn.status === "queued" || turn.status === "running" ? 0 : -10,
-                opacity:
-                  turn.status === "queued" || turn.status === "running" ? 1 : 0,
-              }}
-            >
-              <ActivityOrb
-                state={turn.status === "queued" ? "breathing" : "working"}
-                visible={turn.status === "queued" || turn.status === "running"}
-                gap={6}
-              />
-              <span className="agy-shimmer-text font-medium">
-                {turn.status === "queued" ? "Queued" : "Working"}
+          {segments.length > 0 && (() => {
+            const statusNoteText = isLive ? turn.statusNote?.trim() || "" : "";
+            const isWarningStatusNote =
+              statusNoteText.length > 0 && /chờ duyệt|cảnh báo|needs approval/i.test(statusNoteText);
+            const liveLabel =
+              statusNoteText && !isWarningStatusNote
+                ? statusNoteText
+                : turn.status === "queued"
+                  ? "Queued"
+                  : "Working";
+            return (
+              <span
+                aria-hidden={turn.status !== "queued" && turn.status !== "running"}
+                className="inline-flex items-center gap-1.5 overflow-hidden whitespace-nowrap transition-[max-width,margin,opacity] duration-300 ease-out"
+                style={{
+                  maxWidth:
+                    turn.status === "queued" || turn.status === "running"
+                      ? statusNoteText && !isWarningStatusNote
+                        ? 260
+                        : 120
+                      : 0,
+                  marginRight:
+                    turn.status === "queued" || turn.status === "running" ? 0 : -10,
+                  opacity:
+                    turn.status === "queued" || turn.status === "running" ? 1 : 0,
+                }}
+              >
+                <ActivityOrb
+                  state={turn.status === "queued" ? "breathing" : "working"}
+                  visible={turn.status === "queued" || turn.status === "running"}
+                  gap={6}
+                />
+                <span className="agy-shimmer-text font-medium truncate" title={liveLabel}>
+                  {liveLabel}
+                </span>
               </span>
-            </span>
-          )}
+            );
+          })()}
           {turn.durationMs !== undefined && !isLive && (
             <>
               <span className="text-zinc-700">·</span>

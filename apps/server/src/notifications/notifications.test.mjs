@@ -245,3 +245,68 @@ test("turn_updated notifies with preview & per-turn tag, coalesces, and skips su
   assert.equal(sent[1].tag, "turn-s1-t2");
 });
 
+test("status approval_needed pushes force=true with per-approval dedup, ignores info status", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "notif-appr-"));
+  const db = new DatabaseSync(":memory:");
+  const sent = [];
+  const svc = new NotificationService(db, {
+    configDir: dir,
+    repo: {
+      getSession: () => ({ title: "Đánh giá làm tiếp", sessionType: "main", nodeId: "vps-1" }),
+      getSessionWithTurns: () => ({ turns: [] }),
+    },
+    sfClient: { listNodes: async () => ({ nodes: [] }) },
+    loggerBus: { warn: () => {}, info: () => {} },
+    hasQueuedMessages: () => false,
+    approvalPushCooldownMs: 60_000,
+  });
+  svc.notify = async (p) => (sent.push(p), { sent: 0 });
+
+  // Regular info status (with or without explicit kind) does NOT push
+  svc.handleStudioEvent({
+    type: "status",
+    sessionId: "s-m",
+    turnId: "t-m",
+    message: "Đang gọi công cụ K Studio...",
+  });
+  svc.handleStudioEvent({
+    type: "status",
+    sessionId: "s-m",
+    turnId: "t-m",
+    kind: "info",
+    message: "Muse đang chạy tác vụ nền...",
+  });
+  assert.equal(sent.length, 0);
+
+  // First approval_needed pushes with force=true, title, body, url, tag
+  const apprEv = {
+    type: "status",
+    sessionId: "s-m",
+    turnId: "t-m",
+    kind: "approval_needed",
+    approvalKey: "in-abcd1234",
+    message: "Muse đang chờ duyệt trên Chrome (VNC): Allow Muse to share information with realx.pro.vn? [Allow once / Deny]",
+  };
+  svc.handleStudioEvent(apprEv);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].kind, "turn");
+  assert.equal(sent[0].force, true);
+  assert.equal(sent[0].title, "Muse cần duyệt · Đánh giá làm tiếp");
+  assert.match(sent[0].body, /Allow Muse to share information with realx\.pro\.vn\?/);
+  assert.equal(sent[0].url, "/node/vps-1?session=s-m");
+  assert.equal(sent[0].tag, "muse-approval-s-m-in-abcd1234");
+
+  // Same (turnId, approvalKey) within cooldown is coalesced
+  svc.handleStudioEvent({ ...apprEv });
+  assert.equal(sent.length, 1);
+
+  // Different approvalKey on same turn fires immediately
+  svc.handleStudioEvent({
+    ...apprEv,
+    approvalKey: "in-efgh5678",
+    message: "Muse đang chờ duyệt trên Chrome (VNC): Confirm deploy [Allow once / Deny]",
+  });
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].tag, "muse-approval-s-m-in-efgh5678");
+});
+

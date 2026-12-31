@@ -97,6 +97,8 @@ export class NotificationService {
   private readonly securityPushCooldownMs: number;
   private readonly lastTurnUpdatePushAt = new Map<string, number>();
   private readonly turnUpdateCooldownMs: number;
+  private readonly lastApprovalPushAt = new Map<string, number>();
+  private readonly approvalPushCooldownMs: number;
   private readonly knownIps = new Set<string>();
   private nodeState = new Map<string, { online: boolean; name: string; pending?: boolean }>();
   private nodeTimer: NodeJS.Timeout | null = null;
@@ -114,11 +116,13 @@ export class NotificationService {
       hasActiveTurn?: (sessionId: string) => boolean;
       securityPushCooldownMs?: number;
       turnUpdateCooldownMs?: number;
+      approvalPushCooldownMs?: number;
     },
   ) {
     this.db = db;
     this.securityPushCooldownMs = Math.max(0, deps.securityPushCooldownMs ?? 60_000);
     this.turnUpdateCooldownMs = Math.max(0, deps.turnUpdateCooldownMs ?? 15_000);
+    this.approvalPushCooldownMs = Math.max(0, deps.approvalPushCooldownMs ?? 60_000);
     ensureTables(db);
     this.fcm = new FcmClient(path.join(deps.configDir, "fcm-service-account.json"));
     const vapid = this.loadOrCreateVapid();
@@ -376,6 +380,41 @@ export class NotificationService {
           ? `/node/${encodeURIComponent(session.nodeId)}?session=${encodeURIComponent(event.sessionId)}`
           : "/",
         tag: `turn-${event.sessionId}-${event.turnId}`,
+      });
+      return;
+    }
+    if (event.type === "status" && event.kind === "approval_needed") {
+      const now = Date.now();
+      const dedupKey = `${event.turnId}:${event.approvalKey ?? event.message.slice(0, 64)}`;
+      const lastAt = this.lastApprovalPushAt.get(dedupKey) ?? 0;
+      if (this.approvalPushCooldownMs > 0 && now - lastAt < this.approvalPushCooldownMs) {
+        return;
+      }
+      if (this.lastApprovalPushAt.size >= 200) {
+        for (const [k, ts] of this.lastApprovalPushAt) {
+          if (now - ts > 600_000) this.lastApprovalPushAt.delete(k);
+        }
+        while (this.lastApprovalPushAt.size >= 200) {
+          const oldest = this.lastApprovalPushAt.keys().next().value;
+          if (oldest === undefined) break;
+          this.lastApprovalPushAt.delete(oldest);
+        }
+      }
+      this.lastApprovalPushAt.set(dedupKey, now);
+      const session = this.deps.repo.getSession(event.sessionId);
+      const sessionTitle = clip(session?.title?.trim() || "Muse", 50);
+      const body =
+        collapseForNotification(event.message, 160) ||
+        "Muse đang chờ duyệt thao tác trên Chrome (VNC).";
+      this.fire({
+        kind: "turn",
+        title: `Muse cần duyệt · ${sessionTitle}`,
+        body,
+        url: session?.nodeId
+          ? `/node/${encodeURIComponent(session.nodeId)}?session=${encodeURIComponent(event.sessionId)}`
+          : "/",
+        tag: `muse-approval-${event.sessionId}-${event.approvalKey ?? event.turnId}`,
+        force: true,
       });
       return;
     }

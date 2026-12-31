@@ -53,6 +53,7 @@ import {
   type MuseChromeForeignActivityEvent,
   type MuseLateAssistantSyncPayload,
   type MuseLateAssistantSyncResult,
+  type MusePendingApprovalInfo,
   type MuseTurnAnchorCandidate,
   type SettledMuseTurnAnchor,
 } from "./muse-chrome-transport.js";
@@ -1344,7 +1345,11 @@ export interface MuseTurnTransportCallbacks {
     vmId?: string | null;
     confirmed?: boolean;
   }) => void;
-  onStatus?: (text: string) => void;
+  onStatus?: (
+    text: string,
+    meta?: { kind?: "info" | "approval_needed"; approvalKey?: string },
+  ) => void;
+  onApprovalNeeded?: (approval: MusePendingApprovalInfo | null) => void;
   onDelta?: (delta: string) => void;
   onWidget?: (widget: TurnWidget) => void;
   onMedia?: (item: MuseMediaItem) => void;
@@ -6046,6 +6051,7 @@ export class MuseService {
 
           this.assertNotQuarantined(targetAcc.id, targetAcc.label);
           input.onSendStarted?.();
+          let emittedApprovalStatus = false;
           const res = await transport.runTurn(
             {
               threadId: input.externalSessionId ?? null,
@@ -6059,6 +6065,48 @@ export class MuseService {
                 inFlight: lease.inFlightMcpCalls,
                 lastFinishedAt: lease.lastMcpCallFinishedAt,
               }),
+              onStatus: (rawStatus, meta) => {
+                if (leaseSignal.aborted) return;
+                if (meta?.kind === "approval_needed") {
+                  const clean = rawStatus
+                    ? redactMuseText(rawStatus, this.redactContext).text.trim().slice(0, 260)
+                    : "";
+                  if (!clean) return;
+                  emittedApprovalStatus = true;
+                  this.loggerBus?.info(
+                    "agent",
+                    "muse.approval_needed",
+                    `Muse waiting for inline approval on session ${input.sessionId}: ${clean}`,
+                    {
+                      sessionId: input.sessionId,
+                      turnId: input.turnId,
+                      data: {
+                        accountId: targetAcc.id,
+                        approvalKey: meta.approvalKey ?? null,
+                      },
+                    },
+                  );
+                  input.emit({
+                    sessionId: input.sessionId,
+                    turnId: input.turnId,
+                    type: "status",
+                    message: clean,
+                    kind: "approval_needed",
+                    ...(meta.approvalKey ? { approvalKey: meta.approvalKey } : {}),
+                  });
+                  return;
+                }
+                if (emittedApprovalStatus) {
+                  emittedApprovalStatus = false;
+                  input.emit({
+                    sessionId: input.sessionId,
+                    turnId: input.turnId,
+                    type: "status",
+                    message: "",
+                    kind: "info",
+                  });
+                }
+              },
               onThread: (tid, vmId) => {
                 resolvedThreadId = tid;
                 lease.resolvedThreadId = tid;

@@ -16,6 +16,7 @@ import {
   computeStableDelta,
   detectSidebarIntrusion,
   evaluateMuseTransportReadiness,
+  formatMuseApprovalStatusText,
   hasNewPostAnchorMessage,
   isMuseConnStatusUnhealthy,
   parseMuseSubscriptionActionResponse,
@@ -12290,6 +12291,579 @@ test("hasBrowserBanner ignores empty wrapper shell and exiting motion banners wh
   );
   assert.ok(rActive.res.text.includes("Final answer"));
   assert.equal(rActive.res.unfinishedBgWork, false);
+});
+
+test("inline approval card detection, status emission, timeout guard, and baseline filtering", async () => {
+  // Capture real bridge script emitted by ChromeCdpMuseTransport
+  let bridgeScript = "";
+  const capSrv = await createFakeCdpServer({
+    getUrl: () => "https://muse.ai/thread/new",
+    onCommand: (method, params) => {
+      if (method === "Runtime.evaluate") {
+        const expr = params.expression || "";
+        if (
+          expr.includes("__kstudio_muse_bridge_cleanup") &&
+          !expr.includes("if (typeof window.__kstudio_muse_bridge_cleanup === 'function')")
+        ) {
+          bridgeScript = expr;
+          return { result: { value: null } };
+        }
+        if (expr.includes("shellReady") && expr.includes("hasComposeBtn")) {
+          return {
+            result: {
+              value: {
+                url: "https://muse.ai/thread/new",
+                path: "/thread/new",
+                hasLogin: false,
+                shellReady: true,
+                hasTextarea: true,
+                hasComposeBtn: false,
+                routeKey: "draft",
+                msgCount: 0,
+                hasStop: false,
+              },
+            },
+          };
+        }
+      }
+      return { result: { value: true } };
+    },
+  });
+  const capTransport = new ChromeCdpMuseTransport({
+    cdpUrl: capSrv.cdpUrl,
+    accountId: "acc-appr-cap",
+    postDispatchAckTimeoutMs: 500,
+  });
+  try {
+    await capTransport
+      .runTurn({ threadId: null, prompt: "hi", signal: AbortSignal.timeout(400) }, {})
+      .catch(() => {});
+  } finally {
+    await capTransport.close();
+    await capSrv.close();
+  }
+  assert.ok(bridgeScript.includes("collectPendingApproval"));
+  assert.ok(bridgeScript.includes("hatch-inline-approval-card"));
+
+  const matchesSel = (el, sel) => {
+    const parts = sel.split(",").map((s) => s.trim()).filter(Boolean);
+    for (const s of parts) {
+      if (s === "button" && el.tagName === "BUTTON") return true;
+      if (s === "[inert]" && (el.hasAttribute("inert") || el.inert === true)) return true;
+      if (s === "[hidden]" && (el.hasAttribute("hidden") || el.hidden === true)) return true;
+      if (s === "[data-copy-exclude]" && el.hasAttribute("data-copy-exclude")) return true;
+      const attrEq = s.match(/^\[([a-zA-Z0-9-]+)="([^"]*)"\]$/);
+      if (attrEq && el.getAttribute(attrEq[1]) === attrEq[2]) return true;
+    }
+    return false;
+  };
+  const txt = (s) => ({ nodeType: 3, nodeValue: s, textContent: s });
+  const mkEl = (tag, attrs = {}, children = [], textVal = "", innerTextVal = undefined) => {
+    const node = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      attrs: { ...attrs },
+      childNodes: children,
+      children: children.filter((c) => c.nodeType === 1),
+      parentElement: null,
+      hasAttribute(k) {
+        return k in this.attrs;
+      },
+      getAttribute(k) {
+        return k in this.attrs ? this.attrs[k] : null;
+      },
+      setAttribute(k, v) {
+        this.attrs[k] = String(v);
+      },
+      get innerText() {
+        if (innerTextVal !== undefined) return innerTextVal;
+        return this.textContent;
+      },
+      get textContent() {
+        return textVal || this.childNodes.map((c) => c.textContent ?? c.nodeValue ?? "").join("");
+      },
+      remove() {
+        if (!this.parentElement) return;
+        this.parentElement.childNodes = this.parentElement.childNodes.filter((ch) => ch !== this);
+        this.parentElement.children = this.parentElement.childNodes.filter((ch) => ch.nodeType === 1);
+      },
+      cloneNode() {
+        return mkEl(
+          tag,
+          { ...this.attrs },
+          this.childNodes.map((c) => (c.nodeType === 3 ? txt(c.nodeValue) : c.cloneNode())),
+          textVal,
+          innerTextVal,
+        );
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (n) => {
+          for (const c of n.children || []) {
+            if (matchesSel(c, sel)) out.push(c);
+            walk(c);
+          }
+        };
+        walk(this);
+        return out;
+      },
+      querySelector(sel) {
+        if (sel === '[data-hatch-assistant-message-body="true"]') {
+          return this.querySelectorAll('[data-hatch-assistant-message-body="true"]')[0] ?? null;
+        }
+        return this.querySelectorAll(sel)[0] ?? null;
+      },
+    };
+    for (let i = 0; i < node.children.length; i++) {
+      node.children[i].parentElement = node;
+      node.children[i].previousElementSibling = node.children[i - 1] ?? null;
+      node.children[i].nextElementSibling = node.children[i + 1] ?? null;
+    }
+    return node;
+  };
+
+  const makeLiveInlineCard = (extraAttrs = {}) =>
+    mkEl(
+      "div",
+      {
+        "data-testid": "hatch-inline-approval-card",
+        "aria-label": "Approval request for Shell command",
+        ...extraAttrs,
+      },
+      [
+        mkEl("button", {}, [], "See details"),
+        mkEl("button", {}, [], "Allow once"),
+        mkEl("button", {}, [], "Always allow this site"),
+        mkEl("button", {}, [], "Deny"),
+      ],
+      "",
+      'Allow Muse to share information with realx.pro.vn?\n\n"Always allow" covers realx.pro.vn and all its subdomains, not just this page.\n\nMuse muốn kiểm tra tài khoản admin trên dev.\n\nSee details\nAllow once\nAlways allow this site\nDeny',
+    );
+
+  const makeBgCard = () =>
+    mkEl(
+      "div",
+      {
+        "data-testid": "hatch-inline-approval-card",
+        "data-hatch-background-approval-surface": "true",
+      },
+      [mkEl("button", {}, [], "Review")],
+      "",
+      "Background task needs approval\nReview",
+    );
+
+  const evalCards = (cards) => {
+    const win = { __kstudio_dom_event: () => {} };
+    const doc = {
+      body: mkEl("body", {}, cards),
+      querySelector: () => null,
+      querySelectorAll: (sel) => (sel === MUSE_DOM_SELECTORS.inlineApprovalCard ? cards : []),
+    };
+    return vm.runInNewContext(bridgeScript, {
+      window: win,
+      document: doc,
+      location: { href: "https://muse.ai/thread/new", origin: "https://muse.ai", pathname: "/thread/new" },
+      MutationObserver: class {
+        observe() {}
+        disconnect() {}
+      },
+      setTimeout,
+      clearTimeout,
+      URL,
+    });
+  };
+
+  // Part A: VM DOM bridge extraction
+  assert.equal(evalCards([]).pendingApproval, null, "no approval card");
+  assert.equal(
+    evalCards([mkEl("div", { "data-testid": "hatch-inline-approval-card" }, [])]).pendingApproval,
+    null,
+    "empty approval card ignored",
+  );
+  assert.equal(
+    evalCards([makeLiveInlineCard({ "aria-hidden": "true" })]).pendingApproval,
+    null,
+    "aria-hidden approval card ignored",
+  );
+  assert.equal(
+    evalCards([makeLiveInlineCard({ inert: "" })]).pendingApproval,
+    null,
+    "inert approval card ignored",
+  );
+
+  const inlineSnap = evalCards([makeLiveInlineCard()]);
+  assert.ok(inlineSnap.pendingApproval, "active inline card detected");
+  assert.equal(inlineSnap.pendingApproval.isBackgroundSurface, false);
+  assert.equal(inlineSnap.pendingApproval.ariaLabel, "Approval request for Shell command");
+  assert.equal(inlineSnap.pendingApproval.title, "Allow Muse to share information with realx.pro.vn?");
+  assert.deepEqual(Array.from(inlineSnap.pendingApproval.actions), [
+    "Allow once",
+    "Always allow this site",
+    "Deny",
+  ]);
+  assert.match(inlineSnap.pendingApproval.key, /^in-[0-9a-f]{8}$/);
+  assert.ok(
+    formatMuseApprovalStatusText(inlineSnap.pendingApproval).includes(
+      "Muse đang chờ duyệt trên Chrome (VNC): Allow Muse to share information with realx.pro.vn?",
+    ),
+  );
+
+  const bgOnlySnap = evalCards([makeBgCard()]);
+  assert.ok(bgOnlySnap.pendingApproval, "background card detected");
+  assert.equal(bgOnlySnap.pendingApproval.isBackgroundSurface, true);
+  assert.deepEqual(Array.from(bgOnlySnap.pendingApproval.actions), ["Review"]);
+  assert.match(bgOnlySnap.pendingApproval.key, /^bg-[0-9a-f]{8}$/);
+
+  const bothSnap = evalCards([makeBgCard(), makeLiveInlineCard()]);
+  assert.equal(bothSnap.pendingApproval?.isBackgroundSurface, false, "inline card beats background card");
+
+  // Part B1: Mid-turn inline approval card emits status + onApprovalNeeded once, blocks timeout/settle, then clears cleanly
+  const tid = "11111111-2222-4333-8444-555555555521";
+  const curUrl = `https://muse.ai/thread/${tid}`;
+  let bridgeToken = "";
+  let emitFn = null;
+  let latestSnap = null;
+  let mousePressed = false;
+  let settled = false;
+  const statuses = [];
+  const approvalEvents = [];
+
+  const mkTurnSnap = (over = {}) => ({
+    bridgeToken,
+    url: curUrl,
+    path: `/thread/${tid}`,
+    threadId: tid,
+    routeKey: "thread",
+    slotState: "closed",
+    hasStop: false,
+    hasLogin: false,
+    connStatus: "",
+    unreadCount: 0,
+    statusPanelOpen: true,
+    activeGoalKeys: [],
+    activeGoalProgressSig: "",
+    hasBrowserBanner: false,
+    pendingApproval: null,
+    userItems: [],
+    assistantItems: [],
+    ...over,
+  });
+
+  const srv = await createFakeCdpServer({
+    getUrl: () => curUrl,
+    onCommand: (method, params, { emit }) => {
+      emitFn = emit;
+      if (method === "Runtime.evaluate") {
+        const expr = params.expression || "";
+        if (expr.includes("shellReady") && expr.includes("hasComposeBtn")) {
+          return {
+            result: {
+              value: {
+                url: curUrl,
+                path: `/thread/${tid}`,
+                hasLogin: false,
+                shellReady: true,
+                hasTextarea: true,
+                hasComposeBtn: false,
+                routeKey: "thread",
+                msgCount: 0,
+                hasStop: false,
+                connStatus: "",
+              },
+            },
+          };
+        }
+        if (
+          expr.includes("__kstudio_muse_bridge_cleanup") &&
+          !expr.includes("if (typeof window.__kstudio_muse_bridge_cleanup === 'function')")
+        ) {
+          const m = expr.match(/"bridgeToken":"([^"]+)"/);
+          if (m) bridgeToken = m[1];
+          latestSnap = mkTurnSnap();
+          return { result: { value: latestSnap } };
+        }
+        if (expr.includes("HTMLTextAreaElement.prototype")) {
+          return { result: { value: { ok: true, msgCount: 0, msgIds: [] } } };
+        }
+        if (expr.includes("__kstudio_wait_send_ready")) return { result: { value: true } };
+        if (expr.includes("__kstudio_check_send_accepted")) {
+          if (!mousePressed) {
+            return {
+              result: {
+                value: {
+                  status: "pending",
+                  taMissing: false,
+                  msgCount: 0,
+                  msgIds: [],
+                  msgCountIncreased: false,
+                  slotOpen: true,
+                  sendEnabled: true,
+                  draftMatches: true,
+                  hasRect: true,
+                  x: 100,
+                  y: 100,
+                },
+              },
+            };
+          }
+          return {
+            result: {
+              value: {
+                status: "accepted",
+                taMissing: false,
+                msgCount: 1,
+                msgIds: ["u-ap-1"],
+                msgCountIncreased: true,
+                slotOpen: false,
+                sendEnabled: false,
+                draftMatches: false,
+                hasRect: false,
+                x: 0,
+                y: 0,
+              },
+            },
+          };
+        }
+        if (expr.includes("__kstudio_muse_snapshot")) {
+          return { result: { value: latestSnap } };
+        }
+        return { result: { value: false } };
+      }
+      if (method === "Input.dispatchMouseEvent" && params.type === "mousePressed") {
+        mousePressed = true;
+        setTimeout(() => {
+          const u = makeTestUserBubble("u-ap-1", "check dev login", 0);
+          latestSnap = mkTurnSnap({
+            activeGoalKeys: ["dom-stop-task:0"],
+            pendingApproval: inlineSnap.pendingApproval,
+            userItems: [u],
+            assistantItems: [
+              { id: "a-ap-1", turnId: "mt-ap", busy: false, streaming: false, domIndex: 1, markdown: "Checking login", imageSrcs: [] },
+            ],
+          });
+          emitFn("Runtime.bindingCalled", { name: "__kstudio_dom_event", payload: JSON.stringify(latestSnap) });
+          // Repeat identical snapshot to verify no duplicate callback spam
+          setTimeout(() => {
+            emitFn("Runtime.bindingCalled", { name: "__kstudio_dom_event", payload: JSON.stringify(latestSnap) });
+          }, 40);
+          // Wait past goalActivityMaxWaitMs (180ms): must NOT timeout or settle early
+          setTimeout(() => {
+            assert.equal(settled, false, "turn must stay held while approval card is active");
+            // Dismiss card and clear goal
+            latestSnap = mkTurnSnap({
+              activeGoalKeys: [],
+              pendingApproval: null,
+              userItems: [u],
+              assistantItems: [
+                { id: "a-ap-1", turnId: "mt-ap", busy: false, streaming: false, domIndex: 1, markdown: "Checking login", imageSrcs: [] },
+              ],
+            });
+            emitFn("Runtime.bindingCalled", { name: "__kstudio_dom_event", payload: JSON.stringify(latestSnap) });
+            setTimeout(() => {
+              latestSnap = mkTurnSnap({
+                activeGoalKeys: [],
+                pendingApproval: null,
+                userItems: [u],
+                assistantItems: [
+                  { id: "a-ap-1", turnId: "mt-ap", busy: false, streaming: false, domIndex: 1, markdown: "Checking login", imageSrcs: [] },
+                  { id: "a-ap-2", turnId: "mt-ap", busy: false, streaming: false, domIndex: 2, markdown: "Approved and verified", imageSrcs: [] },
+                ],
+              });
+              emitFn("Runtime.bindingCalled", { name: "__kstudio_dom_event", payload: JSON.stringify(latestSnap) });
+            }, 35);
+          }, 260);
+        }, 20);
+        return {};
+      }
+      return {};
+    },
+  });
+
+  const t1 = new ChromeCdpMuseTransport({
+    cdpUrl: srv.cdpUrl,
+    accountId: "acc-appr-e2e",
+    settleQuietMs: 40,
+    bgTaskPostCooldownMs: 120,
+    bgTaskDiscoveryGraceMs: 0,
+    existingThreadHydrateMs: 0,
+    goalActivityMaxWaitMs: 180,
+  });
+  try {
+    const res = await t1.runTurn(
+      { threadId: tid, prompt: "check dev login", signal: AbortSignal.timeout(4_500) },
+      {
+        onStatus: (text, meta) => statuses.push({ text, meta }),
+        onApprovalNeeded: (info) => approvalEvents.push(info),
+      },
+    );
+    settled = true;
+    assert.ok(res.text.includes("Approved and verified"));
+    assert.equal(res.unfinishedBgWork, false);
+    assert.equal(approvalEvents.length, 2, "expected single approval open + single clear");
+    assert.equal(approvalEvents[0]?.key, inlineSnap.pendingApproval.key);
+    assert.equal(approvalEvents[1], null);
+    const apprStatuses = statuses.filter((s) => s.meta?.kind === "approval_needed");
+    assert.equal(apprStatuses.length, 1);
+    assert.equal(apprStatuses[0].meta?.approvalKey, inlineSnap.pendingApproval.key);
+    assert.match(apprStatuses[0].text, /Muse đang chờ duyệt trên Chrome \(VNC\)/);
+    assert.deepEqual(statuses[statuses.length - 1], { text: "", meta: { kind: "info" } });
+  } finally {
+    await t1.close();
+    await srv.close();
+  }
+
+  // Part B2: Pre-existing baseline background approval card is ignored
+  let bgBridgeToken = "";
+  let bgEmitFn = null;
+  let bgLatestSnap = null;
+  let bgMousePressed = false;
+  const bgStatuses = [];
+  const bgApprovals = [];
+  const bgTid = "11111111-2222-4333-8444-555555555522";
+  const bgUrl = `https://muse.ai/thread/${bgTid}`;
+  const mkBgSnap = (over = {}) => ({
+    bridgeToken: bgBridgeToken,
+    url: bgUrl,
+    path: `/thread/${bgTid}`,
+    threadId: bgTid,
+    routeKey: "thread",
+    slotState: "closed",
+    hasStop: false,
+    hasLogin: false,
+    connStatus: "",
+    unreadCount: 0,
+    statusPanelOpen: true,
+    activeGoalKeys: [],
+    activeGoalProgressSig: "",
+    hasBrowserBanner: false,
+    pendingApproval: bgOnlySnap.pendingApproval,
+    userItems: [],
+    assistantItems: [],
+    ...over,
+  });
+
+  const bgSrv = await createFakeCdpServer({
+    getUrl: () => bgUrl,
+    onCommand: (method, params, { emit }) => {
+      bgEmitFn = emit;
+      if (method === "Runtime.evaluate") {
+        const expr = params.expression || "";
+        if (expr.includes("shellReady") && expr.includes("hasComposeBtn")) {
+          return {
+            result: {
+              value: {
+                url: bgUrl,
+                path: `/thread/${bgTid}`,
+                hasLogin: false,
+                shellReady: true,
+                hasTextarea: true,
+                hasComposeBtn: false,
+                routeKey: "thread",
+                msgCount: 0,
+                hasStop: false,
+                connStatus: "",
+              },
+            },
+          };
+        }
+        if (
+          expr.includes("__kstudio_muse_bridge_cleanup") &&
+          !expr.includes("if (typeof window.__kstudio_muse_bridge_cleanup === 'function')")
+        ) {
+          const m = expr.match(/"bridgeToken":"([^"]+)"/);
+          if (m) bgBridgeToken = m[1];
+          bgLatestSnap = mkBgSnap();
+          return { result: { value: bgLatestSnap } };
+        }
+        if (expr.includes("HTMLTextAreaElement.prototype")) {
+          return { result: { value: { ok: true, msgCount: 0, msgIds: [] } } };
+        }
+        if (expr.includes("__kstudio_wait_send_ready")) return { result: { value: true } };
+        if (expr.includes("__kstudio_check_send_accepted")) {
+          if (!bgMousePressed) {
+            return {
+              result: {
+                value: {
+                  status: "pending",
+                  taMissing: false,
+                  msgCount: 0,
+                  msgIds: [],
+                  msgCountIncreased: false,
+                  slotOpen: true,
+                  sendEnabled: true,
+                  draftMatches: true,
+                  hasRect: true,
+                  x: 100,
+                  y: 100,
+                },
+              },
+            };
+          }
+          return {
+            result: {
+              value: {
+                status: "accepted",
+                taMissing: false,
+                msgCount: 1,
+                msgIds: ["u-bg-1"],
+                msgCountIncreased: true,
+                slotOpen: false,
+                sendEnabled: false,
+                draftMatches: false,
+                hasRect: false,
+                x: 0,
+                y: 0,
+              },
+            },
+          };
+        }
+        if (expr.includes("__kstudio_muse_snapshot")) {
+          return { result: { value: bgLatestSnap } };
+        }
+        return { result: { value: false } };
+      }
+      if (method === "Input.dispatchMouseEvent" && params.type === "mousePressed") {
+        bgMousePressed = true;
+        setTimeout(() => {
+          const u = makeTestUserBubble("u-bg-1", "quick question", 0);
+          bgLatestSnap = mkBgSnap({
+            userItems: [u],
+            assistantItems: [
+              { id: "a-bg-1", turnId: "mt-bg", busy: false, streaming: false, domIndex: 1, markdown: "Quick answer", imageSrcs: [] },
+            ],
+          });
+          bgEmitFn("Runtime.bindingCalled", { name: "__kstudio_dom_event", payload: JSON.stringify(bgLatestSnap) });
+        }, 20);
+        return {};
+      }
+      return {};
+    },
+  });
+
+  const t2 = new ChromeCdpMuseTransport({
+    cdpUrl: bgSrv.cdpUrl,
+    accountId: "acc-appr-bg",
+    settleQuietMs: 40,
+    bgTaskDiscoveryGraceMs: 0,
+    existingThreadHydrateMs: 0,
+    goalActivityMaxWaitMs: 2_000,
+  });
+  try {
+    const r = await t2.runTurn(
+      { threadId: bgTid, prompt: "quick question", signal: AbortSignal.timeout(3_000) },
+      {
+        onStatus: (text, meta) => bgStatuses.push({ text, meta }),
+        onApprovalNeeded: (info) => bgApprovals.push(info),
+      },
+    );
+    assert.equal(r.text, "Quick answer");
+    assert.equal(r.unfinishedBgWork, false);
+    assert.equal(bgApprovals.length, 0);
+    assert.equal(bgStatuses.filter((s) => s.meta?.kind === "approval_needed").length, 0);
+  } finally {
+    await t2.close();
+    await bgSrv.close();
+  }
 });
 
 

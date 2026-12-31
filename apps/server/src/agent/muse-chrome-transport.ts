@@ -92,6 +92,7 @@ export const MUSE_DOM_SELECTORS = {
   statusPanel: '[data-testid="hatch-status-panel-sliding-surface"]',
   browserTaskBannerHost: '[data-testid="hatch-browser-task-banner-host"]',
   browserTaskBannerMotion: '[data-testid="hatch-browser-task-banner-motion"]',
+  inlineApprovalCard: '[data-testid="hatch-inline-approval-card"]',
 } as const;
 
 export class MuseChromeCheckpointError extends Error {
@@ -264,6 +265,25 @@ interface DomAssistantItem {
   imageSrcs: string[];
 }
 
+export interface MusePendingApprovalInfo {
+  key: string;
+  ariaLabel: string | null;
+  title: string;
+  detail: string | null;
+  isBackgroundSurface: boolean;
+  actions: string[];
+}
+
+export function formatMuseApprovalStatusText(approval: MusePendingApprovalInfo): string {
+  const subject = (approval.title || approval.ariaLabel || "").replace(/\s+/g, " ").trim();
+  const actionHint =
+    approval.actions.length > 0 ? ` [${approval.actions.slice(0, 4).join(" / ")}]` : "";
+  const base = subject
+    ? `Muse đang chờ duyệt trên Chrome (VNC): ${subject}${actionHint}`
+    : `Muse đang chờ duyệt thao tác trên Chrome (VNC)${actionHint}.`;
+  return base.length <= 240 ? base : `${base.slice(0, 239).trimEnd()}…`;
+}
+
 export interface MuseDomSnapshot {
   bridgeToken?: string;
   url: string;
@@ -281,6 +301,7 @@ export interface MuseDomSnapshot {
   activeGoalKeys?: string[];
   activeGoalProgressSig?: string;
   hasBrowserBanner?: boolean;
+  pendingApproval?: MusePendingApprovalInfo | null;
   userItems: DomUserItem[];
   assistantItems: DomAssistantItem[];
 }
@@ -500,6 +521,40 @@ function parseAndValidateDomSnapshot(
     typeof o.activeGoalProgressSig === "string"
       ? o.activeGoalProgressSig.slice(0, 200)
       : undefined;
+  let pendingApproval: MusePendingApprovalInfo | null | undefined = undefined;
+  if (o.pendingApproval === null) {
+    pendingApproval = null;
+  } else if (o.pendingApproval && typeof o.pendingApproval === "object") {
+    const p = o.pendingApproval as Record<string, unknown>;
+    const key = typeof p.key === "string" ? p.key.trim().slice(0, 64) : "";
+    const ariaLabel =
+      typeof p.ariaLabel === "string" && p.ariaLabel.trim()
+        ? p.ariaLabel.trim().slice(0, 160)
+        : null;
+    const title = typeof p.title === "string" ? p.title.trim().slice(0, 200) : "";
+    const detail =
+      typeof p.detail === "string" && p.detail.trim()
+        ? p.detail.trim().slice(0, 240)
+        : null;
+    const actions = Array.isArray(p.actions)
+      ? p.actions
+          .filter((a): a is string => typeof a === "string" && a.trim().length > 0)
+          .map((a) => a.trim().slice(0, 60))
+          .slice(0, 8)
+      : [];
+    if (key && (title.length > 0 || ariaLabel !== null || actions.length > 0)) {
+      pendingApproval = {
+        key,
+        ariaLabel,
+        title,
+        detail,
+        isBackgroundSurface: Boolean(p.isBackgroundSurface),
+        actions,
+      };
+    } else {
+      pendingApproval = null;
+    }
+  }
   return {
     bridgeToken: typeof o.bridgeToken === "string" ? o.bridgeToken : undefined,
     url: o.url,
@@ -517,6 +572,7 @@ function parseAndValidateDomSnapshot(
     ...(activeGoalKeys !== undefined ? { activeGoalKeys } : {}),
     ...(activeGoalProgressSig !== undefined ? { activeGoalProgressSig } : {}),
     ...(typeof o.hasBrowserBanner === "boolean" ? { hasBrowserBanner: o.hasBrowserBanner } : {}),
+    ...(pendingApproval !== undefined ? { pendingApproval } : {}),
     userItems,
     assistantItems,
   };
@@ -1050,6 +1106,75 @@ function buildDomSharedHelpersJs(): string {
       return true;
     };
 
+    const collectPendingApproval = () => {
+      try {
+        const cards = Array.from(document.querySelectorAll(SEL.inlineApprovalCard));
+        if (cards.length === 0) return null;
+        const parsed = [];
+        for (let i = 0; i < cards.length; i++) {
+          const card = cards[i];
+          if (!card || isSelfHiddenOrInert(card)) continue;
+          const bgAttr = card.getAttribute?.("data-hatch-background-approval-surface");
+          const isBackgroundSurface =
+            Boolean(card.hasAttribute?.("data-hatch-background-approval-surface")) &&
+            bgAttr !== "false";
+          const rawAria = String(card.getAttribute?.("aria-label") || "")
+            .replace(/\\s+/g, " ")
+            .trim()
+            .slice(0, 160);
+          const ariaLabel = rawAria || null;
+          const actions = [];
+          const seenAct = new Set();
+          const btnEls =
+            typeof card.querySelectorAll === "function"
+              ? Array.from(card.querySelectorAll("button"))
+              : [];
+          for (let j = 0; j < btnEls.length; j++) {
+            const b = btnEls[j];
+            if (!b || isDescendantHiddenOrInert(b, card)) continue;
+            if (b.disabled === true || b.hasAttribute?.("disabled")) continue;
+            const label = String(b.innerText || b.textContent || "")
+              .replace(/\\s+/g, " ")
+              .trim()
+              .slice(0, 60);
+            if (!label || /^(see|hide|show)\\s+details$/i.test(label)) continue;
+            if (!seenAct.has(label) && actions.length < 8) {
+              seenAct.add(label);
+              actions.push(label);
+            }
+          }
+          const rawText = String(card.innerText || card.textContent || "");
+          const lines = rawText
+            .split(/\\r?\\n/)
+            .map((l) => l.replace(/\\s+/g, " ").trim())
+            .filter(
+              (l) =>
+                l.length > 0 &&
+                !seenAct.has(l) &&
+                !/^(see|hide|show)\\s+details$/i.test(l),
+            );
+          if (lines.length === 0 && !ariaLabel && actions.length === 0) continue;
+          const title = (lines[0] || ariaLabel || "Muse cần xác nhận").slice(0, 200);
+          const detailLines = lines
+            .slice(1)
+            .filter((l) => !/^"?always allow"?\\s+covers\\s+/i.test(l));
+          const detail = detailLines.join(" · ").slice(0, 240) || null;
+          const rawKey = (isBackgroundSurface ? "bg:" : "in:") + (ariaLabel || "") + "|" + title + "|" + actions.join(",");
+          let h = 2166136261;
+          for (let k = 0; k < rawKey.length; k++) {
+            h ^= rawKey.charCodeAt(k);
+            h = Math.imul(h, 16777619);
+          }
+          const key = (isBackgroundSurface ? "bg-" : "in-") + (h >>> 0).toString(16).padStart(8, "0");
+          parsed.push({ key, ariaLabel, title, detail, isBackgroundSurface, actions });
+        }
+        if (parsed.length === 0) return null;
+        return parsed.find((p) => !p.isBackgroundSurface) || parsed[0];
+      } catch {
+        return null;
+      }
+    };
+
     const collectActiveGoals = () => {
       const panel = document.querySelector(SEL.statusPanel);
       const bannerHost = document.querySelector(SEL.browserTaskBannerHost);
@@ -1293,6 +1418,7 @@ function buildBridgeInstallScript(bindingName: string, bridgeToken: string): str
       }));
       const switcherUnread = Boolean(document.querySelector('[data-testid="hatch-chat-switcher-unread-indicator"]'));
       const goalInfo = collectActiveGoals();
+      const pendingApproval = collectPendingApproval();
       return {
         bridgeToken: CFG.bridgeToken,
         url: location.href,
@@ -1310,6 +1436,7 @@ function buildBridgeInstallScript(bindingName: string, bridgeToken: string): str
         activeGoalKeys: goalInfo.activeGoalKeys,
         activeGoalProgressSig: goalInfo.activeGoalProgressSig,
         hasBrowserBanner: goalInfo.hasBrowserBanner,
+        pendingApproval,
         userItems,
         assistantItems,
       };
@@ -6073,6 +6200,9 @@ export class ChromeCdpMuseTransport implements MuseTransport {
     let preSendReconcilePromise: Promise<void> | null = null;
     const baselineGoalKeys = new Set<string>();
     let baselineHasBrowserBanner = false;
+    const baselineBackgroundApprovalKeys = new Set<string>();
+    let activeApprovalKey: string | null = null;
+    const notifiedApprovalKeys = new Set<string>();
 
     await client.send("Runtime.addBinding", { name: DOM_BINDING_NAME });
     const turnReqId = crypto.randomBytes(6).toString("hex");
@@ -6220,6 +6350,9 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       }
       if (snap.hasBrowserBanner) {
         baselineHasBrowserBanner = true;
+      }
+      if (snap.pendingApproval?.isBackgroundSurface) {
+        baselineBackgroundApprovalKeys.add(snap.pendingApproval.key);
       }
     };
 
@@ -7246,6 +7379,25 @@ export class ChromeCdpMuseTransport implements MuseTransport {
 
       const anyBusy = newUsers.some((u) => u.busy) || newAssistants.some((a) => a.busy);
       const anyStreaming = newAssistants.some((a) => a.streaming);
+      const activePendingApproval =
+        snap.pendingApproval &&
+        !(
+          snap.pendingApproval.isBackgroundSurface &&
+          baselineBackgroundApprovalKeys.has(snap.pendingApproval.key)
+        )
+          ? snap.pendingApproval
+          : null;
+
+      if (activePendingApproval) {
+        activeApprovalKey = activePendingApproval.key;
+        if (!notifiedApprovalKeys.has(activePendingApproval.key)) {
+          notifiedApprovalKeys.add(activePendingApproval.key);
+          cb.onApprovalNeeded?.(activePendingApproval);
+        }
+      } else if (activeApprovalKey !== null) {
+        activeApprovalKey = null;
+        cb.onApprovalNeeded?.(null);
+      }
 
       const sig = JSON.stringify({
         p: snap.path,
@@ -7255,6 +7407,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
         ag: newActiveGoalKeys,
         agp: snap.activeGoalProgressSig ?? "",
         bb: anyBannerBusy,
+        ap: activePendingApproval?.key ?? "",
         ch: sha256Short(combined),
       });
       if (sig !== lastSig) {
@@ -7264,6 +7417,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
 
       const mcpActivity = cb.getMcpActivity?.() ?? { inFlight: 0, lastFinishedAt: 0 };
       if (
+        !activePendingApproval &&
         anyBgTaskBusy &&
         !hasCurrentAssistant &&
         mcpActivity.inFlight === 0 &&
@@ -7273,6 +7427,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
         return;
       }
       if (
+        !activePendingApproval &&
         (anyGoalBusy || anyBannerBusy) &&
         !hasCurrentAssistant &&
         mcpActivity.inFlight === 0 &&
@@ -7285,15 +7440,24 @@ export class ChromeCdpMuseTransport implements MuseTransport {
         return;
       }
 
-      const statusText =
-        mcpActivity.inFlight > 0
+      const statusText = activePendingApproval
+        ? formatMuseApprovalStatusText(activePendingApproval)
+        : mcpActivity.inFlight > 0
           ? "Đang gọi công cụ K Studio..."
           : anyAsyncWorkBusy
             ? "Muse đang chạy tác vụ nền..."
             : snap.connStatus || "";
-      if (statusText && statusText !== lastStatusKey) {
-        lastStatusKey = statusText;
-        cb.onStatus?.(statusText);
+      const statusMeta: { kind: "info" | "approval_needed"; approvalKey?: string } =
+        activePendingApproval
+          ? { kind: "approval_needed", approvalKey: activePendingApproval.key }
+          : { kind: "info" };
+      const statusKey = `${statusMeta.kind}:${statusMeta.approvalKey ?? ""}:${statusText}`;
+      if (statusKey !== lastStatusKey) {
+        const hadPrevious = lastStatusKey !== "";
+        lastStatusKey = statusKey;
+        if (statusText || hadPrevious) {
+          cb.onStatus?.(statusText, statusMeta);
+        }
       }
 
       const mcpSettled =
@@ -7314,6 +7478,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
         goalWorkStartedAt > 0 &&
         now - goalWorkStartedAt >= this.goalActivityHardCapMs;
       const goalFallbackAllowed =
+        !activePendingApproval &&
         (idleGoalFallback || hardCapGoalFallback) &&
         !snap.hasStop &&
         !anyBusy &&
@@ -7344,6 +7509,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
 
       const readyToSettle =
         allowSettle &&
+        !activePendingApproval &&
         resolvedThreadId !== null &&
         (hasCurrentAssistant ||
           sawTerminalBgTaskAfterCooldown ||

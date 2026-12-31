@@ -3058,7 +3058,7 @@ export class AgentSessionManager {
           this.scheduleFlush(rt, true);
           break;
         case "status":
-          rt.statusNote = stamped.message;
+          rt.statusNote = stamped.message.trim() ? stamped.message : undefined;
           break;
         case "thinking_status":
           rt.blocks = applyThinkingStatus(rt.blocks, stamped);

@@ -147,7 +147,11 @@ export function applyEventToTurn(turn: StoredTurn, event: StudioEvent): StoredTu
         liveEventSeq: nextSeq,
       };
     case "status":
-      return { ...turn, statusNote: event.message, liveEventSeq: nextSeq };
+      return {
+        ...turn,
+        statusNote: event.message.trim() ? event.message : undefined,
+        liveEventSeq: nextSeq,
+      };
     case "thinking_status":
       return { ...turn, blocks: applyThinkingStatus(turn.blocks ?? [], event), liveEventSeq: nextSeq };
     case "thinking_delta":
