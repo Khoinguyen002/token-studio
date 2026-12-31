@@ -25,6 +25,8 @@ import { AgyAcpRuntimeManager } from "../../dist/agy/runtime-manager.js";
 import { AgentSessionManager, SessionCompactionError } from "../../dist/agent/sessions.js";
 import { closeStudioDatabase, openStudioDatabase } from "../../dist/db/database.js";
 import { StudioRepository } from "../../dist/db/repository.js";
+import { ScheduleManager } from "../../dist/tasks/schedule-manager.js";
+import { WakeupDispatcher } from "../../dist/tasks/wakeup-dispatcher.js";
 
 /**
  * Create an in-memory mock ACP JSON-RPC 2.0 server stream compatible with `AcpStreamSpawner`.
@@ -2645,6 +2647,131 @@ test("abort regression: closes non-Hub slot on turnAborted so late post-cancel n
   } finally {
     if (lateTimer) clearTimeout(lateTimer);
     await mgr.shutdownAll();
+  }
+});
+
+test("AgentSessionManager thin-client agy-acp user turn absorbs pending wakeup and resets loop guard", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ts-agy-wakeup-"));
+  const dbPath = path.join(tmpDir, "studio.db");
+  const db = openStudioDatabase(dbPath);
+  const repo = new StudioRepository(db);
+  const receivedPrompts = [];
+
+  const { spawner } = createMockAcpHarness((msg, srv) => {
+    if (msg.method === "initialize") {
+      srv.sendResponse(msg.id, { protocolVersion: 1, agentCapabilities: {} });
+    } else if (msg.method === "session/new") {
+      srv.sendResponse(msg.id, { sessionId: "acp-wakeup-1", configOptions: [] });
+    } else if (msg.method === "session/prompt") {
+      receivedPrompts.push(msg.params?.prompt ?? []);
+      srv.sendNotification("session/update", {
+        sessionId: "acp-wakeup-1",
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Thin AGY ok" },
+        },
+      });
+      srv.sendResponse(msg.id, { stopReason: "end_turn" });
+    } else if (msg.method === "session/close") {
+      srv.sendResponse(msg.id, {});
+    }
+  });
+
+  const agyManager = new AgyAcpRuntimeManager({
+    spawner,
+    isNodeOnline: async () => ({ online: true, platform: "linux" }),
+    resolveNodeAbsCwd: async () => "/home/dev/app",
+  });
+  const registry = new AdapterRegistry({
+    maxConcurrentAgents: 4,
+    opencode: { serverUrl: "" },
+    acp: { command: "" },
+  });
+  const manager = new AgentSessionManager(
+    registry,
+    repo,
+    undefined,
+    undefined,
+    () => ({ apiKey: "", globalSystemPrompt: "" }),
+  );
+  const sm = new ScheduleManager({ repo });
+  const wd = new WakeupDispatcher({
+    repo,
+    scheduleManager: sm,
+    coalesceMs: 60_000,
+    maxAutoWakeups: 1,
+    host: {
+      isSessionBusy: (sid) => manager.isSessionActive(sid),
+      isQueuePaused: (sid) => manager.isQueuePaused(sid),
+      clearQueuePaused: (sid) => manager.clearQueuePaused(sid),
+      hasQueuedMessages: (sid) => manager.hasQueuedMessages(sid),
+      getRuntimeDefaultsSafe: () => manager.getRuntimeDefaultsSafe(),
+      requiresGlobalApiKey: (adapterId) => adapterId !== "agy-acp",
+      runWakeupTurn: (p) => manager.runTurn(p),
+      broadcast: () => {},
+    },
+  });
+  manager.setTaskServices({ agyManager, wakeupDispatcher: wd, scheduleManager: sm });
+
+  try {
+    const session = repo.createSession({
+      kind: "conversation",
+      projectId: null,
+      workDir: "",
+      isScratch: true,
+      title: "Thin AGY Wakeup",
+      nodeId: "node-pc",
+      adapterId: "agy-acp",
+      model: "gemini-3.1-pro",
+      thinkingLevel: "high",
+      permissionMode: "default",
+    });
+
+    wd.enqueueTaskFinished(
+      {
+        id: "task_thin_1",
+        sessionId: session.id,
+        kind: "command",
+        summary: "Thin task",
+        command: "echo done",
+        cwd: tmpDir,
+        tty: false,
+        status: "completed",
+        exitCode: 0,
+        wakeOnExit: true,
+        patternMatched: false,
+        logBytes: 4,
+        startedAt: Date.now() - 100,
+        finishedAt: Date.now(),
+      },
+      "thin-out",
+    );
+
+    await manager.runTurn({
+      sessionId: session.id,
+      prompt: "hello thin agy",
+      trigger: "user",
+      adapterId: "agy-acp",
+      model: "gemini-3.1-pro",
+      thinkingLevel: "high",
+      permissionMode: "default",
+      apiKey: "",
+    });
+
+    assert.equal(receivedPrompts.length, 1);
+    const promptText = receivedPrompts[0].map((b) => (b.type === "text" ? b.text : "")).join("\n");
+    assert.match(promptText, /task_thin_1/);
+    assert.match(promptText, /hello thin agy/);
+
+    const detail = repo.getSessionWithTurns(session.id);
+    assert.equal(detail?.turns[0]?.prompt, "hello thin agy");
+    assert.equal(wd.notifyUserTurn(session.id), null);
+  } finally {
+    wd.disposeAll();
+    sm.shutdownAll();
+    await agyManager.shutdownAll();
+    closeStudioDatabase(db);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 

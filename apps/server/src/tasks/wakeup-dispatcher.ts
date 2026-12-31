@@ -621,6 +621,15 @@ export class WakeupDispatcher {
     const state: WakeupPausedState = { reason, pendingCount };
     this.pausedBySession.set(sessionId, state);
     if (!prev || prev.reason !== reason || prev.pendingCount !== pendingCount) {
+      this.bus?.warn("agent", "wakeup.paused", `${reason} (pending=${pendingCount})`, {
+        sessionId,
+        data: {
+          reason,
+          pendingCount,
+          consecutive: this.consecutiveCounts.get(sessionId) ?? 0,
+          maxAutoWakeups: this.maxAutoWakeups,
+        },
+      });
       this.host.broadcast({
         type: "wakeup_paused",
         sessionId,

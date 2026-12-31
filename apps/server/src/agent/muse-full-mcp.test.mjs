@@ -12,6 +12,8 @@ import { ConversationsMcpServer } from "../../dist/conversations/mcp-server.js";
 import { TodoMcpServer } from "../../dist/todos/mcp-server.js";
 import { WidgetMcpServer } from "../../dist/widgets/mcp-server.js";
 import { TaskMcpServer } from "../../dist/tasks/mcp-server.js";
+import { ScheduleManager } from "../../dist/tasks/schedule-manager.js";
+import { WakeupDispatcher } from "../../dist/tasks/wakeup-dispatcher.js";
 import { ExtMcpProxy } from "../../dist/extensions/mcp-proxy.js";
 import {
   clearProjectExtensionsCache,
@@ -20,6 +22,7 @@ import {
   resolveTurnExtensions,
 } from "../../dist/extensions/manager.js";
 import {
+  assertPromptNoSecrets,
   isWriteProtectedMusePath,
   redactMuseText,
   redactObjectDeep,
@@ -2701,6 +2704,266 @@ test("C1 unfinishedBgWork cross-thread block, H6 closed-turn secret redaction & 
     assert.ok(!svc.getActiveEphemeralSecrets().some((e) => e.value === closedToken));
     await svc.closeAll();
   } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AgentSessionManager Muse user turns call wakeupDispatcher.notifyUserTurn safely (reset loop guard, redact/budget, abort preserves pending)", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "ts-muse-wakeup-"));
+  const db = openStudioDatabase(path.join(dir, "studio.db"));
+  const repo = new StudioRepository(db);
+  const broadcasts = [];
+  const warnLogs = [];
+  const recordedCalls = [];
+  let getNodeHook = null;
+
+  const project = repo.createProject({ path: "demo", name: "demo", nodeId: "node-1" });
+  const session = repo.createSession({
+    kind: "project",
+    projectId: project.id,
+    workDir: dir,
+    isScratch: false,
+    title: "Muse Wakeup Test",
+    adapterId: "muse",
+    accountId: "acc-a",
+    model: "muse-web",
+    permissionMode: "acceptEdits",
+    nodeId: "node-1",
+  });
+  const sub = repo.createSession({
+    kind: "project",
+    projectId: project.id,
+    workDir: dir,
+    isScratch: false,
+    title: "Worker Sub",
+    adapterId: "codex-openai",
+    model: "gpt-6.3-astra",
+    permissionMode: "acceptEdits",
+    nodeId: "node-1",
+    sessionType: "sub",
+    parentSessionId: session.id,
+    subagentRole: "Worker",
+  });
+
+  const fakeMuseSvc = {
+    getDefaultAccountId: () => "acc-a",
+    resolveAccountIdStrict: (id) => id || "acc-a",
+    isConfigured: () => true,
+    isBusy: () => false,
+    slotStats: () => ({ active: 0, queued: 0, max: 1 }),
+    hasWidgetMcp: () => false,
+    hasTodoMcp: () => false,
+    hasConversationsMcp: () => false,
+    hasTaskMcp: () => false,
+    hasExtMcpProxy: () => false,
+    async runTurn(input) {
+      if (!input.redactPromptInsteadOfThrow) {
+        assertPromptNoSecrets(input.prompt);
+      }
+      recordedCalls.push({
+        prompt: input.prompt,
+        redactPromptInsteadOfThrow: input.redactPromptInsteadOfThrow,
+      });
+      return {
+        threadId: input.externalSessionId || "tid-wakeup-1",
+        modeInstructionFingerprint: "fp-sbx",
+      };
+    },
+  };
+  const fakeSf = {
+    getNode: async () => {
+      if (getNodeHook) await getNodeHook();
+      return { id: "node-1", name: "node-1", os: "linux", platform: "linux/amd64" };
+    },
+    fsRequest: async () => ({ id: "fs-ok", ok: true, entries: [] }),
+  };
+  const fakeRegistry = {
+    semaphore: {
+      setOnChange: () => {},
+      acquire: async () => () => {},
+      snapshot: () => ({ active: 0, queued: 0, max: 2 }),
+      getStats: () => ({ active: 0, queued: 0, max: 2 }),
+    },
+    get: () => ({
+      id: "muse",
+      label: "Muse",
+      description: "Fake Muse",
+      protocol: "fake",
+      supportsResume: true,
+      checkAvailability: async () => ({ available: true }),
+    }),
+    list: () => [],
+    has: () => true,
+  };
+
+  const mgr = new AgentSessionManager(
+    fakeRegistry,
+    repo,
+    undefined,
+    undefined,
+    () => ({ apiKey: "", globalSystemPrompt: "" }),
+  );
+  const sm = new ScheduleManager({ repo });
+  const mockBus = {
+    info: () => {},
+    warn: (subsystem, event, summary, meta) => {
+      warnLogs.push({ subsystem, event, summary, meta });
+    },
+    error: () => {},
+  };
+  const wd = new WakeupDispatcher({
+    repo,
+    scheduleManager: sm,
+    bus: mockBus,
+    coalesceMs: 10,
+    maxAutoWakeups: 2,
+    host: {
+      isSessionBusy: (sid) => mgr.isSessionActive(sid),
+      isQueuePaused: (sid) => mgr.isQueuePaused(sid),
+      clearQueuePaused: (sid) => mgr.clearQueuePaused(sid),
+      hasQueuedMessages: (sid) => mgr.hasQueuedMessages(sid),
+      getRuntimeDefaultsSafe: () => mgr.getRuntimeDefaultsSafe(),
+      requiresGlobalApiKey: (adapterId) => adapterId !== "muse",
+      runWakeupTurn: (p) => mgr.runTurn(p),
+      broadcast: (ev) => broadcasts.push(ev),
+    },
+  });
+  mgr.setTaskServices({
+    sfClient: fakeSf,
+    museService: fakeMuseSvc,
+    wakeupDispatcher: wd,
+    scheduleManager: sm,
+  });
+
+  const enqueueSubFinish = (text) => {
+    const turn = repo.createTurn({
+      id: `sub-turn-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+      sessionId: sub.id,
+      trigger: "subagent",
+      syncSessionPrefs: false,
+      prompt: "do work",
+      adapterId: "codex-openai",
+      model: "gpt-6.3-astra",
+      permissionMode: "acceptEdits",
+      status: "completed",
+      startedAt: Date.now(),
+    });
+    wd.enqueueSubagentFinished({
+      parentSessionId: session.id,
+      subagentId: sub.id,
+      role: "Worker",
+      title: "Worker Sub",
+      adapterId: "codex-openai",
+      model: "gpt-6.3-astra",
+      turnSeq: turn.seq,
+      status: "completed",
+      text,
+      durationMs: 100,
+    });
+    return turn.seq;
+  };
+
+  try {
+    // Scenario A: 2 consecutive auto-wakeups succeed, 3rd hits loop guard and logs wakeup.paused
+    enqueueSubFinish("sub turn 1 ok");
+    await waitFor(() => recordedCalls.length === 1 && !mgr.isSessionActive(session.id));
+    enqueueSubFinish("sub turn 2 ok");
+    await waitFor(() => recordedCalls.length === 2 && !mgr.isSessionActive(session.id));
+
+    enqueueSubFinish("result with sk-proj-1234567890abcdefghijklmnop done");
+    await waitFor(() => wd.getPausedState(session.id) !== null);
+    assert.equal(recordedCalls.length, 2);
+    assert.ok(
+      warnLogs.some((w) => w.event === "wakeup.paused" && w.meta?.sessionId === session.id),
+      "expected wakeup.paused warning log when loop guard pauses auto-wakeup",
+    );
+
+    // User turn resets loop guard, absorbs & redacts pending wakeup, and leaves DB turn.prompt raw
+    await mgr.runTurn({
+      sessionId: session.id,
+      prompt: "tiếp tục đi",
+      trigger: "user",
+      adapterId: "muse",
+      accountId: "acc-a",
+      model: "muse-web",
+      permissionMode: "acceptEdits",
+      apiKey: "",
+    });
+    assert.equal(wd.getPausedState(session.id), null);
+    assert.equal(recordedCalls.length, 3);
+    assert.equal(recordedCalls[2].redactPromptInsteadOfThrow, false);
+    assert.match(recordedCalls[2].prompt, /\[SUBAGENT NOTIFICATION\]/);
+    assert.match(recordedCalls[2].prompt, /\[REDACTED_SECRET\]/);
+    assert.ok(!recordedCalls[2].prompt.includes("sk-proj-1234567890abcdefghijklmnop"));
+    assert.match(recordedCalls[2].prompt, /tiếp tục đi/);
+    const detailAfterUser = repo.getSessionWithTurns(session.id);
+    assert.equal(detailAfterUser?.turns[detailAfterUser.turns.length - 1]?.prompt, "tiếp tục đi");
+
+    // 4th subagent finish auto-wakes again, proving consecutiveCounts was reset to 0
+    enqueueSubFinish("sub turn 4 after user reset");
+    await waitFor(() => recordedCalls.length === 4 && !mgr.isSessionActive(session.id));
+    assert.match(recordedCalls[3].prompt, /sub turn 4 after user reset/);
+
+    // Scenario B: Large pending wakeup + 25k user prompt stays within Muse's 32,000 char limit
+    mgr.pauseQueue(session.id);
+    enqueueSubFinish("X".repeat(10_000));
+    await waitFor(() => wd.getPausedState(session.id) !== null);
+    const longUserPrompt = "Y".repeat(25_000);
+    await mgr.runTurn({
+      sessionId: session.id,
+      prompt: longUserPrompt,
+      trigger: "user",
+      adapterId: "muse",
+      accountId: "acc-a",
+      model: "muse-web",
+      permissionMode: "acceptEdits",
+      apiKey: "",
+    });
+    assert.equal(recordedCalls.length, 5);
+    assert.ok(
+      recordedCalls[4].prompt.length <= 32_000,
+      `expected merged prompt <= 32000 chars, got ${recordedCalls[4].prompt.length}`,
+    );
+    assert.ok(recordedCalls[4].prompt.endsWith(longUserPrompt));
+    assert.match(recordedCalls[4].prompt, /truncated/);
+
+    // Scenario C: Aborting a Muse user turn before dispatch does NOT consume pending wakeups
+    let markGetNodeStarted;
+    let releaseGetNode;
+    const getNodeStarted = new Promise((r) => { markGetNodeStarted = r; });
+    const getNodeGate = new Promise((r) => { releaseGetNode = r; });
+    getNodeHook = async () => {
+      markGetNodeStarted();
+      await getNodeGate;
+    };
+
+    const abortedTurnPromise = mgr.runTurn({
+      sessionId: session.id,
+      prompt: "abort me",
+      trigger: "user",
+      adapterId: "muse",
+      accountId: "acc-a",
+      model: "muse-web",
+      permissionMode: "acceptEdits",
+      apiKey: "",
+    });
+    await getNodeStarted;
+    enqueueSubFinish("preserved wakeup after abort");
+    assert.equal(mgr.abortTurn(session.id), true);
+    releaseGetNode();
+    await abortedTurnPromise;
+    getNodeHook = null;
+
+    const detailAfterAbort = repo.getSessionWithTurns(session.id);
+    assert.equal(detailAfterAbort?.turns[detailAfterAbort.turns.length - 1]?.status, "aborted");
+    assert.equal(recordedCalls.length, 5, "aborted turn before dispatch must not call Muse");
+    const preserved = wd.notifyUserTurn(session.id);
+    assert.ok(preserved, "aborted turn before dispatch must not drop pending wakeup");
+    assert.match(preserved, /preserved wakeup after abort/);
+  } finally {
+    wd.disposeAll();
+    sm.shutdownAll();
     db.close();
     rmSync(dir, { recursive: true, force: true });
   }

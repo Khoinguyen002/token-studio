@@ -2414,3 +2414,91 @@ test("WakeupDispatcher: prunePendingForJob and notifyTaskTerminal clean cancelle
     env.cleanup();
   }
 });
+
+test("WakeupDispatcher.setPaused logs deduped wakeup.paused warning via bus", async () => {
+  const env = createTestEnv();
+  const broadcasts = [];
+  const warnLogs = [];
+  const wakeupTurns = [];
+  const sm = new ScheduleManager({ repo: env.repo });
+  const mockBus = {
+    info: () => {},
+    warn: (subsystem, event, summary, meta) => {
+      warnLogs.push({ subsystem, event, summary, meta });
+    },
+    error: () => {},
+  };
+  const wd = new WakeupDispatcher({
+    repo: env.repo,
+    scheduleManager: sm,
+    bus: mockBus,
+    coalesceMs: 10,
+    maxAutoWakeups: 1,
+    host: {
+      isSessionBusy: () => false,
+      isQueuePaused: () => false,
+      clearQueuePaused: () => {},
+      hasQueuedMessages: () => false,
+      getRuntimeDefaultsSafe: () => ({ apiKey: "sk-sp-test-key" }),
+      runWakeupTurn: async (p) => {
+        wakeupTurns.push(p);
+      },
+      broadcast: (ev) => broadcasts.push(ev),
+    },
+  });
+
+  const sid = env.session.id;
+  const mkTask = (id) => ({
+    id,
+    sessionId: sid,
+    kind: "command",
+    summary: `Task ${id}`,
+    command: "echo ok",
+    cwd: env.workDir,
+    tty: false,
+    status: "completed",
+    exitCode: 0,
+    wakeOnExit: true,
+    patternMatched: false,
+    logBytes: 2,
+    startedAt: Date.now() - 100,
+    finishedAt: Date.now(),
+  });
+
+  try {
+    wd.enqueueTaskFinished(mkTask("task_wp_1"), "ok-1");
+    await waitUntil(() => wakeupTurns.length === 1, 3000);
+    assert.equal(warnLogs.length, 0);
+
+    wd.enqueueTaskFinished(mkTask("task_wp_2"), "ok-2");
+    await waitUntil(
+      () => broadcasts.some((b) => b.type === "wakeup_paused" && b.pendingCount === 1),
+      3000,
+    );
+    assert.equal(wakeupTurns.length, 1);
+    assert.equal(warnLogs.length, 1);
+    assert.equal(warnLogs[0].subsystem, "agent");
+    assert.equal(warnLogs[0].event, "wakeup.paused");
+    assert.equal(warnLogs[0].meta?.sessionId, sid);
+    assert.equal(warnLogs[0].meta?.data?.pendingCount, 1);
+    assert.equal(warnLogs[0].meta?.data?.consecutive, 1);
+    assert.equal(warnLogs[0].meta?.data?.maxAutoWakeups, 1);
+    assert.match(warnLogs[0].summary, /Auto-wakeup paused.*pending=1/);
+
+    // Flushing again with identical paused state must not emit a duplicate warning log.
+    const flushedAgain = await wd.flushSession(sid);
+    assert.equal(flushedAgain, false);
+    assert.equal(warnLogs.length, 1);
+
+    // Increasing pendingCount updates paused state and emits a fresh warning log.
+    wd.enqueueTaskFinished(mkTask("task_wp_3"), "ok-3");
+    await waitUntil(() => wd.getPausedState(sid)?.pendingCount === 2, 3000);
+    assert.equal(warnLogs.length, 2);
+    assert.equal(warnLogs[1].event, "wakeup.paused");
+    assert.equal(warnLogs[1].meta?.data?.pendingCount, 2);
+  } finally {
+    wd.disposeAll();
+    sm.shutdownAll();
+    env.cleanup();
+  }
+});

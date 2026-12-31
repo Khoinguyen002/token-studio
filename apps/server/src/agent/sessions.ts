@@ -50,6 +50,7 @@ import { fetchNoRedirect } from "../claude-code/providers/shared.js";
 import { loadStoredConfig } from "../config.js";
 import type { StudioRepository } from "../db/repository.js";
 import type { MuseTurnAnchorCandidate } from "./muse-chrome-transport.js";
+import { redactMuseText } from "./muse-guard.js";
 import {
   isBuiltinMcpEnabled,
   resolveMuseMcpContext,
@@ -3581,6 +3582,11 @@ export class AgentSessionManager {
         this.taskServices?.agyManager?.forgetSession(session.id);
       }
 
+      const consumeUserTurnWakeup = (): string | null =>
+        trigger === "user" && this.taskServices?.wakeupDispatcher
+          ? this.taskServices.wakeupDispatcher.notifyUserTurn(session.id)
+          : null;
+
       if (params.adapterId === "muse") {
         const project = session.projectId ? this.repo.getProject(session.projectId) : null;
         const sf = this.taskServices?.sfClient;
@@ -3768,6 +3774,29 @@ export class AgentSessionManager {
         let sentMcpContext = false;
         let sentSystemPrompt = false;
         let museSendAttempted = false;
+        const absorbedWakeup = abortController.signal.aborted
+          ? null
+          : consumeUserTurnWakeup();
+        let musePrompt = params.prompt;
+        if (absorbedWakeup) {
+          const userBody = params.prompt.trim()
+            ? params.prompt
+            : params.attachedContext && params.attachedContext.length > 0
+              ? "Phân tích các tệp đính kèm giúp mình."
+              : "";
+          if (userBody) {
+            const safeWakeup = redactMuseText(absorbedWakeup, this.obs?.redactContext).text.trim();
+            const truncSuffix = "\n…(truncated — call read_subagent for full output)";
+            const maxWakeupBudget = Math.min(12_000, Math.max(0, 32_000 - userBody.length - 64));
+            if (safeWakeup && maxWakeupBudget >= 120) {
+              const clippedWakeup =
+                safeWakeup.length > maxWakeupBudget
+                  ? `${safeWakeup.slice(0, Math.max(0, maxWakeupBudget - truncSuffix.length))}${truncSuffix}`
+                  : safeWakeup;
+              musePrompt = `${clippedWakeup}\n\n${userBody}`;
+            }
+          }
+        }
         const invokeMuse = (threadId: string | undefined, handover: string | undefined) => {
           const forceThisInvoke = Boolean(forceResync && threadId);
           const effectiveSystemPromptBlock =
@@ -3832,7 +3861,7 @@ export class AgentSessionManager {
             turnId,
             turnSeq: storedTurn.seq,
             accountId: resolvedAccountId,
-            prompt: params.prompt,
+            prompt: musePrompt,
             handoverContext: handover,
             attachedContext: params.attachedContext,
             base: project.path,
@@ -3925,6 +3954,9 @@ export class AgentSessionManager {
               unfinishedBgWork?: boolean;
             }
           | undefined;
+        if (abortController.signal.aborted) {
+          aborted = true;
+        } else {
         try {
           museRes = await invokeMuse(initialMuseThreadId, museHandoverContext);
         } catch (err) {
@@ -4062,6 +4094,7 @@ export class AgentSessionManager {
         }
         if (museRes?.threadId) nextExternalSessionId = museRes.threadId;
         if (museRes?.anchorCandidate) museAnchorCandidate = museRes.anchorCandidate;
+        }
       } else if (isNodeThinClientAgy) {
         const agyManager = this.taskServices?.agyManager;
         if (!agyManager) {
@@ -4070,24 +4103,29 @@ export class AgentSessionManager {
         const project = session.projectId ? this.repo.getProject(session.projectId) : null;
         const nodeProjectPath =
           session.nodeId && project && project.nodeId === session.nodeId ? project.path : "";
-        const thinCompaction = this.repo.getSessionCompactionState(session.id);
-        let thinPrompt = params.prompt;
-        if (!externalSessionId && thinCompaction?.summary) {
-          usedPendingCompaction = true;
-          const isSwitchHandover = thinCompaction.handoverKind === "switch";
-          const isRevertHandover = thinCompaction.handoverKind === "revert";
-          const header = isSwitchHandover
-            ? "[CONVERSATION CONTEXT HANDOVER AFTER PROVIDER SWITCH]"
-            : isRevertHandover
-              ? "[CONVERSATION CONTEXT HANDOVER AFTER REVERT]"
-              : "[COMPACTED CONTEXT HANDOVER FROM PREVIOUS TURNS]";
-          thinPrompt = [header, thinCompaction.summary.trim(), "", "[NEW USER MESSAGE]", params.prompt].join(
-            "\n",
-          );
-        }
         if (abortController.signal.aborted) {
           aborted = true;
         } else {
+          const absorbedWakeup = consumeUserTurnWakeup();
+          const thinCompaction = this.repo.getSessionCompactionState(session.id);
+          let thinPrompt = absorbedWakeup
+            ? params.prompt.trim()
+              ? `${absorbedWakeup}\n\n${params.prompt}`
+              : absorbedWakeup
+            : params.prompt;
+          if (!externalSessionId && thinCompaction?.summary) {
+            usedPendingCompaction = true;
+            const isSwitchHandover = thinCompaction.handoverKind === "switch";
+            const isRevertHandover = thinCompaction.handoverKind === "revert";
+            const header = isSwitchHandover
+              ? "[CONVERSATION CONTEXT HANDOVER AFTER PROVIDER SWITCH]"
+              : isRevertHandover
+                ? "[CONVERSATION CONTEXT HANDOVER AFTER REVERT]"
+                : "[COMPACTED CONTEXT HANDOVER FROM PREVIOUS TURNS]";
+            thinPrompt = [header, thinCompaction.summary.trim(), "", "[NEW USER MESSAGE]", thinPrompt].join(
+              "\n",
+            );
+          }
           const result = await agyManager.runTurn({
             sessionId: session.id,
             turnId,
@@ -4633,10 +4671,7 @@ export class AgentSessionManager {
         );
       }
 
-      const absorbedWakeup =
-        trigger === "user" && this.taskServices?.wakeupDispatcher
-          ? this.taskServices.wakeupDispatcher.notifyUserTurn(session.id)
-          : null;
+      const absorbedWakeup = consumeUserTurnWakeup();
 
       const compaction = this.repo.getSessionCompactionState(session.id);
       const turnExtensionPrefix = resolvedExt.turnPromptPrefix.trim();
