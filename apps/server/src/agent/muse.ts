@@ -299,8 +299,8 @@ const ALL_TOOL_DEFINITIONS = [
       type: "object",
       properties: {
         path: { type: "string" },
-        maxDepth: { type: "integer", minimum: 1, maximum: 8 },
-        maxEntries: { type: "integer", minimum: 1, maximum: 1500 },
+        maxDepth: { type: "integer", minimum: 1, maximum: 8, description: "Default 4; values above 8 are clamped to 8." },
+        maxEntries: { type: "integer", minimum: 1, maximum: 1500, description: "Default 400; values above 1500 are clamped to 1500." },
       },
       additionalProperties: false,
     }),
@@ -322,7 +322,7 @@ const ALL_TOOL_DEFINITIONS = [
       properties: {
         pattern: { type: "string" },
         path: { type: "string" },
-        maxResults: { type: "integer", minimum: 1, maximum: 300 },
+        maxResults: { type: "integer", minimum: 1, maximum: 300, description: "Default 100; values above 300 are clamped to 300." },
       },
       required: ["pattern"],
       additionalProperties: false,
@@ -339,7 +339,7 @@ const ALL_TOOL_DEFINITIONS = [
         glob: { type: "string" },
         caseSensitive: { type: "boolean" },
         regex: { type: "boolean" },
-        maxResults: { type: "integer", minimum: 1, maximum: 200 },
+        maxResults: { type: "integer", minimum: 1, maximum: 200, description: "Default 80; values above 200 are clamped to 200." },
       },
       required: ["pattern"],
       additionalProperties: false,
@@ -855,15 +855,15 @@ const STUDIO_CONTEXT_TOOL_DEFINITIONS = [
 
 const TreeArgs = z.object({
   path: z.string().max(4096).optional(),
-  maxDepth: z.number().int().min(1).max(8).optional(),
-  maxEntries: z.number().int().min(1).max(1500).optional(),
+  maxDepth: z.number().int().min(1).optional(),
+  maxEntries: z.number().int().min(1).optional(),
 });
 const OptionalPathArgs = z.object({ path: z.string().max(4096).optional() });
 const PathArgs = z.object({ path: z.string().min(1).max(4096) });
 const GlobArgs = z.object({
   pattern: z.string().min(1).max(500),
   path: z.string().max(4096).optional(),
-  maxResults: z.number().int().min(1).max(300).optional(),
+  maxResults: z.number().int().min(1).optional(),
 });
 const GrepArgs = z.object({
   pattern: z.string().min(1).max(500),
@@ -871,7 +871,7 @@ const GrepArgs = z.object({
   glob: z.string().max(256).optional(),
   caseSensitive: z.boolean().optional(),
   regex: z.boolean().optional(),
-  maxResults: z.number().int().min(1).max(200).optional(),
+  maxResults: z.number().int().min(1).optional(),
 });
 const ReadArgs = z.object({
   path: z.string().min(1).max(4096),
@@ -890,13 +890,13 @@ const GitDiffArgs = z.object({
   staged: z.boolean().optional(),
   paths: z.array(z.string().trim().min(1).max(4096)).max(50).optional(),
   statOnly: z.boolean().optional(),
-  contextLines: z.number().int().min(0).max(20).optional(),
-  maxChars: z.number().int().min(500).max(120_000).optional(),
+  contextLines: z.number().int().min(0).optional(),
+  maxChars: z.number().int().min(1).optional(),
   offset: z.number().int().min(0).optional(),
 });
 const GitLogArgs = z.object({
   cwd: z.string().max(4096).optional(),
-  limit: z.number().int().min(1).max(50).optional(),
+  limit: z.number().int().min(1).optional(),
   path: z.string().trim().min(1).max(4096).optional(),
 });
 const EditArgs = z.object({
@@ -983,6 +983,15 @@ function clamp(n: number | undefined, min: number, max: number, fallback: number
   return Math.max(min, Math.min(max, Math.floor(n)));
 }
 
+function formatZodToolArgsError(toolName: string, error: z.ZodError, hint = ""): string {
+  const details = error.issues
+    .slice(0, 5)
+    .map((i) => `${i.path.map(String).join(".") || "args"}: ${i.message}`)
+    .join("; ");
+  const more = error.issues.length > 5 ? `; (+${error.issues.length - 5} more)` : "";
+  return `Invalid args for ${toolName}: ${details || error.message}${more}.${hint}`;
+}
+
 function toProjectRelPath(projectPath: string, rawPath: string): string {
   let norm = rawPath.replace(/\\/g, "/");
   const base = projectPath.replace(/\\/g, "/").replace(/\/+$/, "");
@@ -991,6 +1000,36 @@ function toProjectRelPath(projectPath: string, rawPath: string): string {
   if (base && norm.startsWith(`${base}/`)) norm = norm.slice(base.length + 1);
   while (norm.startsWith("./")) norm = norm.slice(2);
   return norm;
+}
+
+function normalizeScopedChildPath(
+  projectPath: string,
+  scoped: { nodePath: string; displayPath: string },
+  rawPath: string,
+): string {
+  let norm = rawPath.replace(/\\/g, "/").trim();
+  while (norm.startsWith("./")) norm = norm.slice(2);
+  if (!norm || norm === "." || norm.startsWith("/")) return "";
+
+  const projBase = projectPath.replace(/\\/g, "/").replace(/\/+$/, "");
+  const scopedNodeBase = scoped.nodePath.replace(/\\/g, "/").replace(/\/+$/, "");
+  const scopedDisplay = scoped.displayPath.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+
+  // Already prefixed with scoped.nodePath under a non-empty projectPath (legacy mocks / full node paths)
+  if (projBase && scopedNodeBase && (norm === scopedNodeBase || norm.startsWith(`${scopedNodeBase}/`))) {
+    return toProjectRelPath(projectPath, norm);
+  }
+
+  // Searching at project root
+  if (!scopedDisplay) {
+    return toProjectRelPath(projectPath, norm);
+  }
+
+  // Real ssh-fleet returns paths relative to scoped.nodePath (target dir); reject traversal segments
+  if (norm.split("/").some((seg) => !seg || seg === "." || seg === "..")) {
+    return "";
+  }
+  return `${scopedDisplay}/${norm}`;
 }
 
 function isBlockedScopedPath(scoped: { nodePath: string; displayPath: string }): boolean {
@@ -7118,7 +7157,7 @@ export class MuseService {
     switch (name) {
       case "node_tree": {
         const parsed = TreeArgs.safeParse(rawArgs);
-        if (!parsed.success) return errOut("Invalid args for node_tree");
+        if (!parsed.success) return errOut(formatZodToolArgsError("node_tree", parsed.error));
         const scoped = resolveNodeScopedPath(lease.projectPath, parsed.data.path ?? "", true);
         if (!scoped.ok) return errOut(scoped.error);
         if (isBlockedScopedPath(scoped)) {
@@ -7138,18 +7177,20 @@ export class MuseService {
         );
         if (!r.ok) return errOut(r.error || "node_tree failed");
         const entries = (r.entries ?? [])
-          .filter((e) => {
-            const rel = toProjectRelPath(lease.projectPath, e.path);
-            return (
+          .map((e) => ({
+            entry: e,
+            rel: normalizeScopedChildPath(lease.projectPath, scoped, e.path),
+          }))
+          .filter(
+            ({ entry: e, rel }) =>
               rel &&
               !isBlockedMusePath(rel) &&
               !isBlockedMuseNodePath(e.path) &&
-              !isNoisyMuseBuildPath(rel, allowNoisy)
-            );
-          })
-          .map((e) => ({
+              !isNoisyMuseBuildPath(rel, allowNoisy),
+          )
+          .map(({ entry: e, rel }) => ({
             name: e.name,
-            path: toProjectRelPath(lease.projectPath, e.path),
+            path: rel,
             type: e.type,
             size: e.size,
           }));
@@ -7158,7 +7199,7 @@ export class MuseService {
 
       case "node_list": {
         const parsed = OptionalPathArgs.safeParse(rawArgs);
-        if (!parsed.success) return errOut("Invalid args for node_list");
+        if (!parsed.success) return errOut(formatZodToolArgsError("node_list", parsed.error));
         const scoped = resolveNodeScopedPath(lease.projectPath, parsed.data.path ?? "", true);
         if (!scoped.ok) return errOut(scoped.error);
         if (isBlockedScopedPath(scoped)) {
@@ -7172,13 +7213,15 @@ export class MuseService {
         );
         if (!r.ok) return errOut(r.error || "node_list failed");
         const entries = (r.entries ?? [])
-          .filter((e) => {
-            const rel = toProjectRelPath(lease.projectPath, e.path);
-            return rel && !isBlockedMusePath(rel) && !isBlockedMuseNodePath(e.path);
-          })
           .map((e) => ({
+            entry: e,
+            rawPath: e.path || e.name,
+            rel: normalizeScopedChildPath(lease.projectPath, scoped, e.path || e.name),
+          }))
+          .filter(({ rawPath, rel }) => rel && !isBlockedMusePath(rel) && !isBlockedMuseNodePath(rawPath))
+          .map(({ entry: e, rel }) => ({
             name: e.name,
-            path: toProjectRelPath(lease.projectPath, e.path),
+            path: rel,
             type: e.type,
             size: e.size,
           }));
@@ -7187,7 +7230,7 @@ export class MuseService {
 
       case "node_glob": {
         const parsed = GlobArgs.safeParse(rawArgs);
-        if (!parsed.success) return errOut("Invalid args for node_glob");
+        if (!parsed.success) return errOut(formatZodToolArgsError("node_glob", parsed.error));
         const scoped = resolveNodeScopedPath(lease.projectPath, parsed.data.path ?? "", true);
         if (!scoped.ok) return errOut(scoped.error);
         if (isBlockedScopedPath(scoped)) {
@@ -7208,14 +7251,14 @@ export class MuseService {
         if (!r.ok) return errOut(r.error || "node_glob failed");
         const matches = (r.matches ?? [])
           .filter((m) => !isBlockedMuseNodePath(m))
-          .map((m) => toProjectRelPath(lease.projectPath, m))
+          .map((m) => normalizeScopedChildPath(lease.projectPath, scoped, m))
           .filter((m) => m && !isBlockedMusePath(m) && !isNoisyMuseBuildPath(m, allowNoisy));
         return mcpToolOk({ matches, truncated: Boolean(r.truncated) });
       }
 
       case "node_grep": {
         const parsed = GrepArgs.safeParse(rawArgs);
-        if (!parsed.success) return errOut("Invalid args for node_grep");
+        if (!parsed.success) return errOut(formatZodToolArgsError("node_grep", parsed.error));
         const scoped = resolveNodeScopedPath(lease.projectPath, parsed.data.path ?? "", true);
         if (!scoped.ok) return errOut(scoped.error);
         if (isBlockedScopedPath(scoped)) {
@@ -7260,19 +7303,47 @@ export class MuseService {
           }
         }
 
-        const rawMatches = (r.grep ?? [])
-          .map((m) => ({
-            rawPath: m.path,
-            path: toProjectRelPath(lease.projectPath, m.path),
-            line: m.line,
-          }))
-          .filter(
-            (m) =>
-              m.path &&
-              !isBlockedMusePath(m.path) &&
-              !isBlockedMuseNodePath(m.rawPath) &&
-              !isNoisyMuseBuildPath(m.path, allowNoisy),
-          );
+        const scopedDisplay = scoped.displayPath.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+        const scopedBaseName = scopedDisplay
+          ? scopedDisplay.includes("/")
+            ? scopedDisplay.slice(scopedDisplay.lastIndexOf("/") + 1)
+            : scopedDisplay
+          : "";
+        const rawGrepList = r.grep ?? [];
+        const maybeSingleFileTarget =
+          Boolean(scopedDisplay) &&
+          rawGrepList.length > 0 &&
+          rawGrepList.every((m) => {
+            let n = m.path.replace(/\\/g, "/").trim();
+            while (n.startsWith("./")) n = n.slice(2);
+            return n === scopedBaseName && !n.includes("/");
+          });
+
+        const rawMatches = rawGrepList
+          .map((m) => {
+            const primaryPath = maybeSingleFileTarget
+              ? scopedDisplay
+              : normalizeScopedChildPath(lease.projectPath, scoped, m.path);
+            const fallbackCandidate = maybeSingleFileTarget
+              ? normalizeScopedChildPath(lease.projectPath, scoped, m.path)
+              : "";
+            const fallbackPath = fallbackCandidate && fallbackCandidate !== primaryPath ? fallbackCandidate : null;
+            return {
+              rawPath: m.path,
+              path: primaryPath,
+              fallbackPath,
+              line: m.line,
+            };
+          })
+          .filter((m) => {
+            if (!m.path || isBlockedMuseNodePath(m.rawPath)) return false;
+            const primaryAllowed = !isBlockedMusePath(m.path) && !isNoisyMuseBuildPath(m.path, allowNoisy);
+            const fallbackAllowed =
+              m.fallbackPath !== null &&
+              !isBlockedMusePath(m.fallbackPath) &&
+              !isNoisyMuseBuildPath(m.fallbackPath, allowNoisy);
+            return primaryAllowed || fallbackAllowed;
+          });
 
         let grepRegex: RegExp | null = null;
         if (effectiveRegex) {
@@ -7291,51 +7362,59 @@ export class MuseService {
           return haystack.includes(needle);
         };
 
-        const fileCache = new Map<string, { lines: string[]; redactedLines: Set<number> } | null>();
+        type CachedGrepFile = { resolvedPath: string; lines: string[]; redactedLines: Set<number> };
+        const fileCache = new Map<string, CachedGrepFile | null>();
         let verifiedFileCount = 0;
         let cappedTruncated = false;
         const matches: Array<{ path: string; line: number; text: string }> = [];
 
+        const tryLoadVerifiedFile = async (candidatePath: string): Promise<CachedGrepFile | null> => {
+          if (!candidatePath || isBlockedMusePath(candidatePath) || isNoisyMuseBuildPath(candidatePath, allowNoisy)) {
+            return null;
+          }
+          if (verifiedFileCount >= MAX_GREP_VERIFY_FILES) {
+            cappedTruncated = true;
+            return null;
+          }
+          const fileScoped = resolveNodeScopedPath(lease.projectPath, candidatePath, false);
+          if (!fileScoped.ok || isBlockedScopedPath(fileScoped)) {
+            return null;
+          }
+          verifiedFileCount += 1;
+          const fr = await lease.sf.fsRequest(
+            lease.nodeId,
+            { op: "read", path: fileScoped.nodePath },
+            FS_TIMEOUT_MS,
+            combinedSignal,
+          );
+          if (!fr.ok) {
+            return null;
+          }
+          const buf = Buffer.from(fr.content_b64 ?? "", "base64");
+          if (isLikelyBinaryBuffer(buf)) {
+            return null;
+          }
+          let fullText: string;
+          try {
+            fullText = new TextDecoder("utf-8", { fatal: true }).decode(buf);
+          } catch {
+            return null;
+          }
+          const redactedFull = redactMuseText(fullText, this.redactContext);
+          return {
+            resolvedPath: candidatePath,
+            lines: redactedFull.text.split("\n"),
+            redactedLines: new Set(redactedFull.redactedLines),
+          };
+        };
+
         for (const m of rawMatches) {
           let entry = fileCache.get(m.path);
           if (entry === undefined) {
-            if (verifiedFileCount >= MAX_GREP_VERIFY_FILES) {
-              cappedTruncated = true;
-              continue;
+            entry = await tryLoadVerifiedFile(m.path);
+            if (!entry && m.fallbackPath) {
+              entry = await tryLoadVerifiedFile(m.fallbackPath);
             }
-            const fileScoped = resolveNodeScopedPath(lease.projectPath, m.path, false);
-            if (!fileScoped.ok || isBlockedScopedPath(fileScoped)) {
-              fileCache.set(m.path, null);
-              continue;
-            }
-            verifiedFileCount += 1;
-            const fr = await lease.sf.fsRequest(
-              lease.nodeId,
-              { op: "read", path: fileScoped.nodePath },
-              FS_TIMEOUT_MS,
-              combinedSignal,
-            );
-            if (!fr.ok) {
-              fileCache.set(m.path, null);
-              continue;
-            }
-            const buf = Buffer.from(fr.content_b64 ?? "", "base64");
-            if (isLikelyBinaryBuffer(buf)) {
-              fileCache.set(m.path, null);
-              continue;
-            }
-            let fullText: string;
-            try {
-              fullText = new TextDecoder("utf-8", { fatal: true }).decode(buf);
-            } catch {
-              fileCache.set(m.path, null);
-              continue;
-            }
-            const redactedFull = redactMuseText(fullText, this.redactContext);
-            entry = {
-              lines: redactedFull.text.split("\n"),
-              redactedLines: new Set(redactedFull.redactedLines),
-            };
             fileCache.set(m.path, entry);
           }
 
@@ -7344,7 +7423,7 @@ export class MuseService {
           if (entry.redactedLines.has(m.line) && !stillMatchesAfterRedaction(redactedLine)) {
             continue;
           }
-          matches.push({ path: m.path, line: m.line, text: redactedLine });
+          matches.push({ path: entry.resolvedPath, line: m.line, text: redactedLine });
         }
 
         const slicedTruncated = matches.length > requestedMax;
@@ -7358,7 +7437,7 @@ export class MuseService {
 
       case "node_read": {
         const parsed = ReadArgs.safeParse(rawArgs);
-        if (!parsed.success) return errOut("Invalid args for node_read");
+        if (!parsed.success) return errOut(formatZodToolArgsError("node_read", parsed.error));
         const scoped = resolveNodeScopedPath(lease.projectPath, parsed.data.path, false);
         if (!scoped.ok) return errOut(scoped.error);
         if (isBlockedScopedPath(scoped)) {
@@ -7444,7 +7523,7 @@ export class MuseService {
 
       case "node_pull_attachment": {
         const parsed = PullAttachmentArgs.safeParse(rawArgs);
-        if (!parsed.success) return errOut("Invalid args for node_pull_attachment");
+        if (!parsed.success) return errOut(formatZodToolArgsError("node_pull_attachment", parsed.error));
         const scoped = resolveNodeScopedPath(lease.projectPath, parsed.data.path, false);
         if (!scoped.ok) return errOut(scoped.error);
         if (isBlockedScopedPath(scoped)) {
@@ -7545,7 +7624,7 @@ export class MuseService {
 
       case "node_git_status": {
         const parsed = GitStatusArgs.safeParse(rawArgs);
-        if (!parsed.success) return errOut("Invalid args for node_git_status");
+        if (!parsed.success) return errOut(formatZodToolArgsError("node_git_status", parsed.error));
         const scoped = resolveNodeScopedPath(lease.projectPath, parsed.data.cwd ?? "", true);
         if (!scoped.ok) return errOut(scoped.error);
         if (isBlockedScopedPath(scoped)) {
@@ -7581,7 +7660,7 @@ export class MuseService {
 
       case "node_git_diff": {
         const parsed = GitDiffArgs.safeParse(rawArgs);
-        if (!parsed.success) return errOut("Invalid args for node_git_diff");
+        if (!parsed.success) return errOut(formatZodToolArgsError("node_git_diff", parsed.error));
         const scoped = resolveNodeScopedPath(lease.projectPath, parsed.data.cwd ?? "", true);
         if (!scoped.ok) return errOut(scoped.error);
         if (isBlockedScopedPath(scoped)) {
@@ -7699,7 +7778,7 @@ export class MuseService {
 
       case "node_git_log": {
         const parsed = GitLogArgs.safeParse(rawArgs);
-        if (!parsed.success) return errOut("Invalid args for node_git_log");
+        if (!parsed.success) return errOut(formatZodToolArgsError("node_git_log", parsed.error));
         const scoped = resolveNodeScopedPath(lease.projectPath, parsed.data.cwd ?? "", true);
         if (!scoped.ok) return errOut(scoped.error);
         if (isBlockedScopedPath(scoped)) {
@@ -7751,7 +7830,7 @@ export class MuseService {
       case "node_edit": {
         if (!lease.writable) return errOut("plan mode: edits are disabled");
         const parsed = EditArgs.safeParse(rawArgs);
-        if (!parsed.success) return errOut("Invalid args for node_edit");
+        if (!parsed.success) return errOut(formatZodToolArgsError("node_edit", parsed.error));
         const scoped = resolveNodeScopedPath(lease.projectPath, parsed.data.path, false);
         if (!scoped.ok) return errOut(scoped.error);
         if (isBlockedScopedPath(scoped)) {
@@ -7858,7 +7937,7 @@ export class MuseService {
       case "node_edit_batch": {
         if (!lease.writable) return errOut("plan mode: edits are disabled");
         const parsed = EditBatchArgs.safeParse(rawArgs);
-        if (!parsed.success) return errOut("Invalid args for node_edit_batch");
+        if (!parsed.success) return errOut(formatZodToolArgsError("node_edit_batch", parsed.error));
         const scoped = resolveNodeScopedPath(lease.projectPath, parsed.data.path, false);
         if (!scoped.ok) return errOut(scoped.error);
         if (isBlockedScopedPath(scoped)) {
@@ -8040,7 +8119,7 @@ export class MuseService {
       case "node_write": {
         if (!lease.writable) return errOut("plan mode: writes are disabled");
         const parsed = WriteArgs.safeParse(rawArgs);
-        if (!parsed.success) return errOut("Invalid args for node_write");
+        if (!parsed.success) return errOut(formatZodToolArgsError("node_write", parsed.error));
         const scoped = resolveNodeScopedPath(lease.projectPath, parsed.data.path, false);
         if (!scoped.ok) return errOut(scoped.error);
         if (isBlockedScopedPath(scoped)) return errOut("Writing sensitive files is blocked.");
@@ -8132,7 +8211,7 @@ export class MuseService {
       case "node_mkdir": {
         if (!lease.writable) return errOut("plan mode: writes are disabled");
         const parsed = PathArgs.safeParse(rawArgs);
-        if (!parsed.success) return errOut("Invalid args for node_mkdir");
+        if (!parsed.success) return errOut(formatZodToolArgsError("node_mkdir", parsed.error));
         const scoped = resolveNodeScopedPath(lease.projectPath, parsed.data.path, false);
         if (!scoped.ok) return errOut(scoped.error);
         if (isBlockedScopedPath(scoped)) return errOut("Creating sensitive directories is blocked.");
@@ -8164,7 +8243,7 @@ export class MuseService {
       case "node_delete": {
         if (!lease.writable) return errOut("plan mode: deletes are disabled");
         const parsed = PathArgs.safeParse(rawArgs);
-        if (!parsed.success) return errOut("Invalid args for node_delete");
+        if (!parsed.success) return errOut(formatZodToolArgsError("node_delete", parsed.error));
         const scoped = resolveNodeScopedPath(lease.projectPath, parsed.data.path, false);
         if (!scoped.ok) return errOut(scoped.error);
         if (!scoped.displayPath || scoped.displayPath === "." || isBlockedScopedPath(scoped)) {
@@ -8246,7 +8325,7 @@ export class MuseService {
           return errOut("node_sandbox_exec is only available in Muse Sandbox mode on main sessions.");
         }
         const parsed = MuseSandboxExecArgs.safeParse(rawArgs);
-        if (!parsed.success) return errOut("Invalid args for node_sandbox_exec");
+        if (!parsed.success) return errOut(formatZodToolArgsError("node_sandbox_exec", parsed.error));
         const argCheck = validateMuseSandboxArgs(parsed.data.bin, parsed.data.args);
         if (!argCheck.ok) return errOut(argCheck.error);
         const isWindows = await this.resolveIsWindows(lease);
@@ -8300,7 +8379,7 @@ export class MuseService {
         if (lease.isSubagent) return errOut("Muse subagent cannot spawn or manage nested subagents.");
         if (!this.subagentManager) return errOut("Subagent orchestration is not available.");
         const parsed = ListSubagentModelsArgs.safeParse(rawArgs);
-        if (!parsed.success) return errOut("Invalid args for list_subagent_models");
+        if (!parsed.success) return errOut(formatZodToolArgsError("list_subagent_models", parsed.error));
         try {
           const providers = await this.subagentManager.listValidModels({
             provider: parsed.data.provider,
@@ -8329,7 +8408,7 @@ export class MuseService {
             ? " Allowed keys: action, files, commitMessage, note (<= 500 chars untrusted hint), jobId, waitSeconds. @devops reads this conversation directly via studio_conversations using server-verified callerSessionId."
             : "";
           return errOut(
-            `Invalid args for ask_devops: ${parsed.error.issues.map((i) => `${i.path.join(".") || "args"}: ${i.message}`).join("; ")}.${hint}`,
+            formatZodToolArgsError("ask_devops", parsed.error, hint),
           );
         }
         if (lease.signal.aborted) return errOut("Muse lease aborted.");
@@ -8535,7 +8614,7 @@ export class MuseService {
         if (lease.isSubagent) return errOut("Muse subagent cannot spawn or manage nested subagents.");
         if (!this.subagentManager) return errOut("Subagent orchestration is not available.");
         const parsed = SpawnSubagentArgs.safeParse(rawArgs);
-        if (!parsed.success) return errOut("Invalid args for spawn_subagent");
+        if (!parsed.success) return errOut(formatZodToolArgsError("spawn_subagent", parsed.error));
         const adapterLower = parsed.data.adapterId?.trim().toLowerCase();
         if (adapterLower && ["muse", "muse-web", "muse_web", "muse.ai"].includes(adapterLower)) {
           return errOut(
@@ -8586,7 +8665,7 @@ export class MuseService {
         if (lease.isSubagent) return errOut("Muse subagent cannot spawn or manage nested subagents.");
         if (!this.subagentManager) return errOut("Subagent orchestration is not available.");
         const parsed = SendToSubagentArgs.safeParse(rawArgs);
-        if (!parsed.success) return errOut("Invalid args for send_to_subagent");
+        if (!parsed.success) return errOut(formatZodToolArgsError("send_to_subagent", parsed.error));
         if (lease.signal.aborted) return errOut("Muse lease aborted.");
         if (isSuspectBlockedNow()) return errOut(SUSPECT_BLOCKED_ERR);
         const leasePermissionCeiling: PermissionMode = lease.writable ? "acceptEdits" : "plan";
@@ -8614,7 +8693,7 @@ export class MuseService {
         if (lease.isSubagent) return errOut("Muse subagent cannot spawn or manage nested subagents.");
         if (!this.subagentManager) return errOut("Subagent orchestration is not available.");
         const parsed = ListSubagentsArgs.safeParse(rawArgs);
-        if (!parsed.success) return errOut("Invalid args for list_subagents");
+        if (!parsed.success) return errOut(formatZodToolArgsError("list_subagents", parsed.error));
         try {
           return mcpToolOk(
             redactObjectDeep(
@@ -8633,7 +8712,7 @@ export class MuseService {
         if (lease.isSubagent) return errOut("Muse subagent cannot spawn or manage nested subagents.");
         if (!this.subagentManager) return errOut("Subagent orchestration is not available.");
         const parsed = ReadSubagentArgs.safeParse(rawArgs);
-        if (!parsed.success) return errOut("Invalid args for read_subagent");
+        if (!parsed.success) return errOut(formatZodToolArgsError("read_subagent", parsed.error));
         try {
           return mcpToolOk(
             redactObjectDeep(
@@ -8650,7 +8729,7 @@ export class MuseService {
         if (lease.isSubagent) return errOut("Muse subagent cannot spawn or manage nested subagents.");
         if (!this.subagentManager) return errOut("Subagent orchestration is not available.");
         const parsed = SubagentIdArgs.safeParse(rawArgs);
-        if (!parsed.success) return errOut("Invalid args for stop_subagent");
+        if (!parsed.success) return errOut(formatZodToolArgsError("stop_subagent", parsed.error));
         if (isSuspectBlockedNow()) return errOut(SUSPECT_BLOCKED_ERR);
         try {
           return mcpToolOk(
@@ -8668,7 +8747,7 @@ export class MuseService {
         if (lease.isSubagent) return errOut("Muse subagent cannot spawn or manage nested subagents.");
         if (!this.subagentManager) return errOut("Subagent orchestration is not available.");
         const parsed = SubagentIdArgs.safeParse(rawArgs);
-        if (!parsed.success) return errOut("Invalid args for close_subagent");
+        if (!parsed.success) return errOut(formatZodToolArgsError("close_subagent", parsed.error));
         if (isSuspectBlockedNow()) return errOut(SUSPECT_BLOCKED_ERR);
         try {
           return mcpToolOk(

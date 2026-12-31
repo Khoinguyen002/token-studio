@@ -3768,3 +3768,254 @@ test("muse: onStatus suppresses generic info status, forwards & redacts approval
   assert.equal(statusEvents[1].kind, "info");
   assert.equal(statusEvents[1].message, "");
 });
+
+test("muse-mcp: Zod validation errors include issue details and bounded limit args clamp cleanly", async () => {
+  const fsCalls = [];
+  const files = new Map([["demo/README.md", "hello\n"]]);
+  const customSf = {
+    async fsRequest(_node, req) {
+      fsCalls.push(req);
+      if (req.op === "tree") {
+        return { id: "1", ok: true, entries: [{ name: "README.md", path: "README.md", type: "file", size: 6, mtime_ms: 1 }] };
+      }
+      if (req.op === "glob") {
+        return { id: "1", ok: true, matches: ["README.md"] };
+      }
+      if (req.op === "grep") {
+        return { id: "1", ok: true, grep: [{ path: "README.md", line: 1, text: "hello" }] };
+      }
+      if (req.op === "read") {
+        const val = files.get(req.path);
+        if (val === undefined) return { id: "1", ok: false, error: "ENOENT" };
+        return { id: "1", ok: true, content_b64: Buffer.from(val, "utf8").toString("base64") };
+      }
+      return { id: "1", ok: false, error: "unsupported" };
+    },
+    async getNode() {
+      return { id: "n", os: "linux", platform: "linux/amd64" };
+    },
+  };
+
+  const { mcpCall, runTurn, setTurnHook } = createTestHarness();
+  setTurnHook(async (req) => {
+    const lt = /leaseToken:\s*([a-f0-9]{32})/.exec(req.prompt)[1];
+    const call = async (id, name, args) =>
+      (await mcpCall({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: { leaseToken: lt, ...args } } })).json();
+
+    const grepClamped = await call(1, "node_grep", { pattern: "hello", maxResults: 500 });
+    assert.equal(grepClamped.result.isError, false, grepClamped.result.content[0].text);
+    const grepReq = fsCalls.find((c) => c.op === "grep");
+    assert.equal(grepReq.max_results, 200);
+
+    const globClamped = await call(2, "node_glob", { pattern: "*.md", maxResults: 999 });
+    assert.equal(globClamped.result.isError, false, globClamped.result.content[0].text);
+    const globReq = fsCalls.find((c) => c.op === "glob");
+    assert.equal(globReq.max_results, 300);
+
+    const treeClamped = await call(3, "node_tree", { maxDepth: 20, maxEntries: 5000 });
+    assert.equal(treeClamped.result.isError, false, treeClamped.result.content[0].text);
+    const treeReq = fsCalls.find((c) => c.op === "tree");
+    assert.equal(treeReq.max_depth, 8);
+    assert.equal(treeReq.max_results, 1500);
+
+    const badGrep = await call(4, "node_grep", { pattern: "x", maxResults: 0 });
+    assert.equal(badGrep.result.isError, true);
+    assert.match(badGrep.result.content[0].text, /Invalid args for node_grep:/);
+    assert.match(badGrep.result.content[0].text, /maxResults/);
+
+    const badRead = await call(5, "node_read", {});
+    assert.equal(badRead.result.isError, true);
+    assert.match(badRead.result.content[0].text, /Invalid args for node_read:/);
+    assert.match(badRead.result.content[0].text, /path/);
+
+    const badEdit = await call(6, "node_edit", { path: "README.md", oldString: "", newString: "x" });
+    assert.equal(badEdit.result.isError, true);
+    assert.match(badEdit.result.content[0].text, /Invalid args for node_edit:/);
+    assert.match(badEdit.result.content[0].text, /oldString/);
+
+    const badGitLog = await call(7, "node_git_log", { limit: 0 });
+    assert.equal(badGitLog.result.isError, true);
+    assert.match(badGitLog.result.content[0].text, /Invalid args for node_git_log:/);
+    assert.match(badGitLog.result.content[0].text, /limit/);
+
+    return { threadId: "t-zod-clamp", text: "ok" };
+  });
+
+  await runTurn({ sf: customSf });
+});
+
+test("muse-mcp: node_grep, node_glob, node_tree, node_list resolve subdir and single-file relative sf paths without ENOENT or security bypass", async () => {
+  const makeSf = (fileMap) => ({
+    async fsRequest(_node, req) {
+      const reqPath = (req.path || "").replace(/\/+$/, "");
+      const prefix = reqPath ? `${reqPath}/` : "";
+      if (req.op === "list") {
+        if (fileMap.has(reqPath)) return { id: "1", ok: false, error: "not a directory" };
+        const seen = new Map();
+        for (const p of fileMap.keys()) {
+          if (prefix && !p.startsWith(prefix)) continue;
+          const rel = prefix ? p.slice(prefix.length) : p;
+          const seg = rel.split("/")[0];
+          if (!seg) continue;
+          const isDir = rel.includes("/");
+          if (!seen.has(seg)) {
+            seen.set(seg, { name: seg, path: seg, type: isDir ? "directory" : "file", size: isDir ? 0 : fileMap.get(p).length, mtime_ms: 1 });
+          }
+        }
+        return { id: "1", ok: true, entries: [...seen.values()] };
+      }
+      if (req.op === "tree") {
+        if (fileMap.has(reqPath)) return { id: "1", ok: false, error: "not a directory" };
+        const entries = [];
+        const dirs = new Set();
+        for (const [p, content] of fileMap.entries()) {
+          if (prefix && !p.startsWith(prefix)) continue;
+          const rel = prefix ? p.slice(prefix.length) : p;
+          const parts = rel.split("/");
+          for (let i = 1; i < parts.length; i += 1) {
+            const dRel = parts.slice(0, i).join("/");
+            if (!dirs.has(dRel)) {
+              dirs.add(dRel);
+              entries.push({ name: parts[i - 1], path: dRel, type: "directory", size: 0, mtime_ms: 1 });
+            }
+          }
+          entries.push({ name: parts[parts.length - 1], path: rel, type: "file", size: content.length, mtime_ms: 1 });
+        }
+        return { id: "1", ok: true, entries };
+      }
+      if (req.op === "glob") {
+        if (fileMap.has(reqPath)) return { id: "1", ok: false, error: "not a directory" };
+        const suffix = req.pattern.startsWith("**/*.") ? req.pattern.slice(4) : null;
+        const matches = [];
+        for (const p of fileMap.keys()) {
+          if (prefix && !p.startsWith(prefix)) continue;
+          const rel = prefix ? p.slice(prefix.length) : p;
+          if (suffix ? rel.endsWith(suffix) : true) matches.push(rel);
+        }
+        return { id: "1", ok: true, matches: matches.sort() };
+      }
+      if (req.op === "grep") {
+        const grep = [];
+        if (fileMap.has(reqPath)) {
+          const baseName = reqPath.includes("/") ? reqPath.slice(reqPath.lastIndexOf("/") + 1) : reqPath;
+          fileMap.get(reqPath).split("\n").forEach((line, idx) => {
+            if (line.includes(req.pattern)) grep.push({ path: baseName, line: idx + 1, text: line });
+          });
+          return { id: "1", ok: true, grep };
+        }
+        for (const [p, content] of fileMap.entries()) {
+          if (prefix && !p.startsWith(prefix)) continue;
+          const rel = prefix ? p.slice(prefix.length) : p;
+          content.split("\n").forEach((line, idx) => {
+            if (line.includes(req.pattern)) grep.push({ path: rel, line: idx + 1, text: line });
+          });
+        }
+        return { id: "1", ok: true, grep };
+      }
+      if (req.op === "read") {
+        if (fileMap.has(reqPath)) {
+          return { id: "1", ok: true, content_b64: Buffer.from(fileMap.get(reqPath), "utf8").toString("base64") };
+        }
+        if ([...fileMap.keys()].some((k) => k.startsWith(`${reqPath}/`))) {
+          return { id: "1", ok: false, error: "is a directory" };
+        }
+        return { id: "1", ok: false, error: "ENOENT" };
+      }
+      return { id: "1", ok: false, error: "unsupported" };
+    },
+    async getNode() {
+      return { id: "n", os: "linux", platform: "linux/amd64" };
+    },
+  });
+
+  const projectFiles = new Map([
+    ["demo/apps/api/src/services/ai-gateway.ts", "export function embedText() { return 1; }\n"],
+    ["demo/apps/api/src/scripts/backfill.ts", "embedText();\n"],
+    ["demo/apps/api/src/.env", "embedText=SECRET_ENV_VALUE\n"],
+    ["demo/apps/api/src/build/gen.ts", "embedText(); // generated\n"],
+    ["demo/apps/api/src/secret.txt", 'const API_KEY = "real_secret_123456789";\nembedText();\n'],
+    ["demo/apps/foo/foo", "SAME_NAME_NEEDLE\n"],
+    ["demo/README.md", "ROOT_FILE_NEEDLE\n"],
+  ]);
+  const { mcpCall, runTurn, setTurnHook } = createTestHarness();
+  setTurnHook(async (req) => {
+    const lt = /leaseToken:\s*([a-f0-9]{32})/.exec(req.prompt)[1];
+    const callJson = async (id, name, args) => {
+      const res = await (
+        await mcpCall({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: { leaseToken: lt, ...args } } })
+      ).json();
+      assert.equal(res.result.isError, false, `${name}: ${res.result.content[0].text}`);
+      return JSON.parse(res.result.content[0].text);
+    };
+
+    const subGrep = await callJson(1, "node_grep", { path: "apps/api/src", pattern: "embedText" });
+    assert.deepEqual(
+      subGrep.matches.map((m) => m.path).sort(),
+      ["apps/api/src/scripts/backfill.ts", "apps/api/src/secret.txt", "apps/api/src/services/ai-gateway.ts"],
+    );
+
+    const fileGrep = await callJson(2, "node_grep", { path: "apps/api/src/services/ai-gateway.ts", pattern: "embedText" });
+    assert.deepEqual(fileGrep.matches.map((m) => ({ path: m.path, line: m.line })), [
+      { path: "apps/api/src/services/ai-gateway.ts", line: 1 },
+    ]);
+
+    const rootFileGrep = await callJson(3, "node_grep", { path: "README.md", pattern: "ROOT_FILE_NEEDLE" });
+    assert.deepEqual(rootFileGrep.matches.map((m) => ({ path: m.path, line: m.line })), [
+      { path: "README.md", line: 1 },
+    ]);
+
+    const oracleGrep = await callJson(4, "node_grep", { path: "apps/api/src/secret.txt", pattern: "real_secret_123456789" });
+    assert.deepEqual(oracleGrep.matches, []);
+
+    const redactedGrep = await callJson(5, "node_grep", { path: "apps/api/src/secret.txt", pattern: "API_KEY" });
+    assert.equal(redactedGrep.matches.length, 1);
+    assert.equal(redactedGrep.matches[0].path, "apps/api/src/secret.txt");
+    assert.ok(!redactedGrep.matches[0].text.includes("real_secret_123456789"));
+
+    const sameNameGrep = await callJson(6, "node_grep", { path: "apps/foo", pattern: "SAME_NAME_NEEDLE" });
+    assert.deepEqual(sameNameGrep.matches, [{ path: "apps/foo/foo", line: 1, text: "SAME_NAME_NEEDLE" }]);
+
+    const subGlob = await callJson(7, "node_glob", { path: "apps/api/src", pattern: "**/*.ts" });
+    assert.deepEqual(
+      subGlob.matches.sort(),
+      ["apps/api/src/scripts/backfill.ts", "apps/api/src/services/ai-gateway.ts"],
+    );
+
+    const subTree = await callJson(8, "node_tree", { path: "apps/api/src" });
+    const treePaths = subTree.entries.map((e) => e.path);
+    assert.ok(treePaths.includes("apps/api/src/services/ai-gateway.ts"), `got ${JSON.stringify(treePaths)}`);
+    assert.ok(!treePaths.some((p) => p.endsWith(".env")));
+    assert.ok(!treePaths.some((p) => p.includes("/build/")));
+
+    const subList = await callJson(9, "node_list", { path: "apps/api/src" });
+    const listPaths = subList.entries.map((e) => e.path);
+    assert.ok(listPaths.includes("apps/api/src/secret.txt"), `got ${JSON.stringify(listPaths)}`);
+    assert.ok(!listPaths.some((p) => p.endsWith(".env")));
+
+    return { threadId: "t-subdir-paths", text: "ok" };
+  });
+  await runTurn({ sf: makeSf(projectFiles) });
+
+  // Repeated subdir prefix ("apps/apps/x.ts") must keep both segments when searching path: "apps"
+  const nestedFiles = new Map([["demo/apps/apps/x.ts", "NESTED_NEEDLE\n"]]);
+  const nestedHarness = createTestHarness();
+  nestedHarness.setTurnHook(async (req) => {
+    const lt = /leaseToken:\s*([a-f0-9]{32})/.exec(req.prompt)[1];
+    const callJson = async (id, name, args) => {
+      const res = await (
+        await nestedHarness.mcpCall({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: { leaseToken: lt, ...args } } })
+      ).json();
+      assert.equal(res.result.isError, false, `${name}: ${res.result.content[0].text}`);
+      return JSON.parse(res.result.content[0].text);
+    };
+
+    const g = await callJson(1, "node_grep", { path: "apps", pattern: "NESTED_NEEDLE" });
+    assert.deepEqual(g.matches, [{ path: "apps/apps/x.ts", line: 1, text: "NESTED_NEEDLE" }]);
+
+    const gl = await callJson(2, "node_glob", { path: "apps", pattern: "**/*.ts" });
+    assert.deepEqual(gl.matches, ["apps/apps/x.ts"]);
+
+    return { threadId: "t-nested-prefix-paths", text: "ok" };
+  });
+  await nestedHarness.runTurn({ base: "demo", sf: makeSf(nestedFiles) });
+});
