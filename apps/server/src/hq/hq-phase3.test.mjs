@@ -1419,3 +1419,103 @@ test("HqMcpServer hq_schedule_restart guards mode/project, deduplicates pending 
     env.cleanup();
   }
 });
+
+test("DevOpsRunner auto-wakes caller session when async job finishes unobserved, skips when observed or restartScheduled", async () => {
+  const { ScheduleManager } = await import("../../dist/tasks/schedule-manager.js");
+  const { WakeupDispatcher } = await import("../../dist/tasks/wakeup-dispatcher.js");
+  const env = makeTempEnv();
+  const sm = new ScheduleManager({ repo: env.repo });
+  const wakeups = [];
+  const wd = new WakeupDispatcher({
+    repo: env.repo,
+    scheduleManager: sm,
+    coalesceMs: 25,
+    host: {
+      isSessionBusy: () => false,
+      isQueuePaused: () => false,
+      clearQueuePaused: () => {},
+      hasQueuedMessages: () => false,
+      getRuntimeDefaultsSafe: () => ({ apiKey: "" }),
+      requiresGlobalApiKey: () => false,
+      runWakeupTurn: async (p) => { wakeups.push(p); },
+      broadcast: () => {},
+    },
+  });
+  const caller = env.repo.createSession({
+    kind: "project",
+    projectId: env.project.id,
+    nodeId: env.project.nodeId,
+    workDir: env.project.path,
+    isScratch: false,
+    title: "Caller",
+    adapterId: "muse",
+    model: "Muse Web",
+    permissionMode: "acceptEdits",
+  });
+  let finishMode = "completed";
+  let releaseJob = null;
+  const runner = new DevOpsRunner(env.repo, env.registry, env.lockManager, {
+    sessionHost: {
+      runTurn: async (params, opts) => {
+        const tid = `devops-t-${Math.random().toString(16).slice(2, 8)}`;
+        const stored = env.repo.createTurn({
+          id: tid,
+          sessionId: params.sessionId,
+          prompt: params.prompt,
+          adapterId: params.adapterId,
+          model: params.model,
+          permissionMode: params.permissionMode,
+          trigger: params.trigger,
+          status: "running",
+          startedAt: Date.now(),
+        });
+        opts?.onAccepted?.({ turnId: stored.id, seq: stored.seq, status: "running" });
+        await new Promise((resolve) => { releaseJob = resolve; });
+        const body =
+          finishMode === "restart"
+            ? 'Scheduled restart.\n```json\n{"ok":true,"sha":"deadbeef","restartScheduled":true,"pendingRestartId":"pr-1"}\n```'
+            : 'Deployed cleanly.\n```json\n{"ok":true,"sha":"abc1234","restarted":false}\n```';
+        env.repo.finishTurn(stored.id, { thinking: "", text: body, tools: [], blocks: [], permissions: [], status: "completed", finishedAt: Date.now(), durationMs: 50 });
+      },
+      getRuntimeDefaultsSafe: () => ({ apiKey: "" }),
+    },
+    wakeupDispatcher: wd,
+  });
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  try {
+    // 1. Unobserved finish triggers [DEVOPS NOTIFICATION] wakeup
+    const s1 = runner.startJob({ projectId: env.project.id, action: "deploy", callerSessionId: caller.id });
+    await sleep(20);
+    releaseJob();
+    await sleep(120);
+    assert.equal(wakeups.length, 1);
+    assert.equal(wakeups[0].sessionId, caller.id);
+    assert.equal(wakeups[0].trigger, "wakeup");
+    assert.match(wakeups[0].prompt, /\[DEVOPS NOTIFICATION\]/);
+    assert.match(wakeups[0].prompt, new RegExp(s1.job.jobId));
+    assert.match(wakeups[0].prompt, /abc1234/);
+
+    // 2. Observed via waitJob(..., caller.id) suppresses wakeup
+    const s2 = runner.startJob({ projectId: env.project.id, action: "check", callerSessionId: caller.id });
+    const waitProm = runner.waitJob(s2.job.jobId, 2000, caller.id);
+    await sleep(20);
+    releaseJob();
+    const waited = await waitProm;
+    assert.equal(waited.status, "completed");
+    await sleep(120);
+    assert.equal(wakeups.length, 1);
+
+    // 3. restartScheduled suppresses wakeup so graceful drain isn't blocked
+    finishMode = "restart";
+    runner.startJob({ projectId: env.project.id, action: "restart", callerSessionId: caller.id });
+    await sleep(20);
+    releaseJob();
+    await sleep(120);
+    assert.equal(wakeups.length, 1);
+  } finally {
+    wd.disposeAll();
+    sm.shutdownAll();
+    env.cleanup();
+  }
+});

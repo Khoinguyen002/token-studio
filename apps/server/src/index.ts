@@ -556,6 +556,7 @@ const hqDevOpsRunner = new DevOpsRunner(repo, hqRegistry, hqLockManager, {
   logStore,
   loggerBus,
   restartController: hqRestartController,
+  wakeupDispatcher,
 });
 const hqApprovalService = new HqApprovalService(repo, hqRegistry, hqDevOpsRunner, hqLockManager, {
   sessionHost: {

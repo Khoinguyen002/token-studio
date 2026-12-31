@@ -572,13 +572,15 @@ export class HqMcpServer {
           ? (await this.deps.devOpsRunner.waitJob(
               targetJob.jobId,
               Math.min(parsed.data.waitSeconds ?? 15, 20) * 1_000,
+              ctx.sessionId,
             )) ?? targetJob
           : targetJob;
+      if (snap.status !== "running") this.deps.devOpsRunner.markJobObserved(snap.jobId, ctx.sessionId);
       return mcpToolOk(
         snap.status === "running"
           ? {
               ...snap,
-              nextStep: `Call ask_devops({ action: "status", jobId: "${snap.jobId}" }) to keep polling until completion.`,
+              nextStep: `Still running — keep polling with ask_devops({ action: "status", jobId: "${snap.jobId}" }), or end your turn and K Studio will auto-wake you when @devops finishes.`,
             }
           : snap,
       );
@@ -672,13 +674,15 @@ export class HqMcpServer {
           ? (await this.deps.devOpsRunner.waitJob(
               started.job.jobId,
               Math.min(remainingWaitMs, maxInlineWaitMs),
+              ctx.sessionId,
             )) ?? started.job
           : started.job;
+    if (finalSnap.status !== "running") this.deps.devOpsRunner.markJobObserved(finalSnap.jobId, ctx.sessionId);
     return mcpToolOk(
       finalSnap.status === "running"
         ? {
             ...finalSnap,
-            nextStep: `Still running — poll with ask_devops({ action: "status", jobId: "${finalSnap.jobId}" }) instead of re-calling ${parsed.data.action}.`,
+            nextStep: `Still running — poll with ask_devops({ action: "status", jobId: "${finalSnap.jobId}" }) instead of re-calling ${parsed.data.action}, or end your turn and K Studio will auto-wake you when @devops finishes.`,
           }
         : finalSnap,
     );

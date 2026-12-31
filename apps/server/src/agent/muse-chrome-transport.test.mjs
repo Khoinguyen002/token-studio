@@ -4380,7 +4380,7 @@ test("P0-2: MCP enforces MAX_CONCURRENT_MCP_CALLS (4), MAX_MCP_CALLS_PER_TURN (6
       const first4 = await Promise.all(p4);
       assert.ok(first4.every((r) => r.result.isError === false));
 
-      for (let i = 0; i < 56; i++) {
+      for (let i = 0; i < 116; i++) {
         const res = await (
           await mcpCall(tok, { jsonrpc: "2.0", id: 300 + i, method: "tools/call", params: { name: "node_read", arguments: { path: "cap.txt" } } })
         ).json();
@@ -4391,9 +4391,10 @@ test("P0-2: MCP enforces MAX_CONCURRENT_MCP_CALLS (4), MAX_MCP_CALLS_PER_TURN (6
       ).json();
       assert.equal(overTotal.result.isError, true);
       assert.match(overTotal.result.content[0].text, /maximum MCP tool calls/i);
+      assert.match(overTotal.result.content[0].text, /todo_write/);
 
-      // L2: studio_get_context retains reserved recovery budget (+5 = 65 total)
-      for (let i = 0; i < 5; i++) {
+      // Reserved wrap-up budget (+10 = 130 total) allows studio_get_context / wrap-up tools
+      for (let i = 0; i < 10; i++) {
         const ctxRec = await (
           await mcpCall(tok, { jsonrpc: "2.0", id: 410 + i, method: "tools/call", params: { name: "studio_get_context", arguments: {} } })
         ).json();
@@ -4403,7 +4404,7 @@ test("P0-2: MCP enforces MAX_CONCURRENT_MCP_CALLS (4), MAX_MCP_CALLS_PER_TURN (6
         await mcpCall(tok, { jsonrpc: "2.0", id: 420, method: "tools/call", params: { name: "studio_get_context", arguments: {} } })
       ).json();
       assert.equal(overRecovery.result.isError, true);
-      assert.match(overRecovery.result.content[0].text, /65/);
+      assert.match(overRecovery.result.content[0].text, /130/);
       return { threadId: "t-cap", text: "ok" };
     };
 

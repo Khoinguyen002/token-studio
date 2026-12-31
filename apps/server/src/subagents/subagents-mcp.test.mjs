@@ -2531,3 +2531,101 @@ test("listValidModels surfaces cached quotaStatus & cooldownUntil across agy-acp
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("SubagentManager: demotes stale zero-tool cleanup wakeup to passive info message and keeps active wakeups for real results", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ts-sub-stale-"));
+  const db = openStudioDatabase(path.join(root, "studio.db"));
+  const repo = new StudioRepository(db);
+  const parent = repo.createSession({
+    kind: "conversation",
+    projectId: null,
+    workDir: root,
+    isScratch: false,
+    title: "Parent",
+    adapterId: "muse",
+    model: "Muse Web",
+    permissionMode: "acceptEdits",
+  });
+  const sub = repo.createSession({
+    kind: "conversation",
+    projectId: null,
+    workDir: root,
+    isScratch: false,
+    title: "Sub",
+    adapterId: "codex-openai",
+    model: "gpt-6.3-astra",
+    permissionMode: "acceptEdits",
+    sessionType: "sub",
+    parentSessionId: parent.id,
+    subagentRole: "Worker",
+  });
+  const scheduleManager = new ScheduleManager({ repo });
+  const parentWakeups = [];
+  const wd = new WakeupDispatcher({
+    repo,
+    scheduleManager,
+    coalesceMs: 15,
+    host: {
+      isSessionBusy: () => false,
+      isQueuePaused: () => false,
+      clearQueuePaused: () => {},
+      hasQueuedMessages: () => false,
+      getRuntimeDefaultsSafe: () => ({ apiKey: "" }),
+      requiresGlobalApiKey: () => false,
+      runWakeupTurn: async (p) => { parentWakeups.push(p); },
+      broadcast: () => {},
+    },
+  });
+  const sm = new SubagentManager({
+    repo,
+    wakeupDispatcher: wd,
+    sessionHost: {
+      isSessionActive: () => false,
+      getSessionWithLiveState: (sid, opts) => repo.getSessionWithTurns(sid, opts),
+      runTurn: async () => {},
+      abortAndWait: async () => {},
+      enqueueMessage: () => {},
+      broadcast: () => {},
+    },
+  });
+  try {
+    // 1. Stale zero-tool cleanup wakeup -> buffered passively, NO parent wakeup turn
+    sm.onSubagentTurnFinished(sub, {
+      seq: 26,
+      adapterId: "codex-openai",
+      model: "gpt-6.3-astra",
+      status: "completed",
+      text: "Hai tiến trình preview local đã kết thúc thành công.",
+      durationMs: 8000,
+      trigger: "wakeup",
+      toolCount: 0,
+      isStaleCleanupWakeup: true,
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(parentWakeups.length, 0);
+
+    // Next real user turn absorbs the passive info message
+    const absorbed = wd.notifyUserTurn(parent.id);
+    assert.match(absorbed ?? "", /Hai tiến trình preview local/);
+
+    // 2. Wakeup with toolCount > 0 still triggers active parent wakeup
+    sm.onSubagentTurnFinished(sub, {
+      seq: 27,
+      adapterId: "codex-openai",
+      model: "gpt-6.3-astra",
+      status: "completed",
+      text: "Fixed issue after task finished.",
+      durationMs: 4000,
+      trigger: "wakeup",
+      toolCount: 2,
+      isStaleCleanupWakeup: true,
+    });
+    await waitUntil(() => parentWakeups.length === 1, 3000);
+    assert.match(parentWakeups[0].prompt, /Fixed issue after task finished/);
+  } finally {
+    wd.disposeAll();
+    scheduleManager.shutdownAll();
+    closeStudioDatabase(db);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -2305,6 +2305,9 @@ export class SubagentManager {
       text: string;
       error?: string;
       durationMs: number;
+      trigger?: TurnTrigger;
+      toolCount?: number;
+      isStaleCleanupWakeup?: boolean;
     },
   ): void {
     if (subSession.sessionType !== "sub" || !subSession.parentSessionId) return;
@@ -2337,6 +2340,27 @@ export class SubagentManager {
         : result.status === "aborted"
           ? "aborted"
           : "error";
+    const cleanText = redactString(result.text, this.redactContext);
+
+    if (
+      result.trigger === "wakeup" &&
+      notifyStatus === "completed" &&
+      (result.toolCount ?? 0) === 0 &&
+      (Boolean(result.isStaleCleanupWakeup) || result.text.trim().length === 0)
+    ) {
+      if (cleanText.trim().length > 0) {
+        this.wakeupDispatcher.enqueueSubagentMessage({
+          parentSessionId: subSession.parentSessionId,
+          subagentId: subSession.id,
+          role: subSession.subagentRole || "subagent",
+          title: redactString(subSession.title, this.redactContext),
+          message: cleanText,
+          messageKind: "info",
+          turnSeq: result.seq,
+        });
+      }
+      return;
+    }
 
     this.wakeupDispatcher.enqueueSubagentFinished({
       parentSessionId: subSession.parentSessionId,
@@ -2347,7 +2371,7 @@ export class SubagentManager {
       model: result.model,
       turnSeq: result.seq,
       status: notifyStatus,
-      text: redactString(result.text, this.redactContext),
+      text: cleanText,
       error: result.error ? redactString(result.error, this.redactContext) : undefined,
       durationMs: result.durationMs,
     });

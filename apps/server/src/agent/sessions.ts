@@ -2292,6 +2292,7 @@ export class AgentSessionManager {
     globalSystemPrompt?: string;
     attachedContext?: AttachedContext[];
     hqReplyRef?: HqReplyRef | null;
+    isStaleCleanupWakeup?: boolean;
   }, opts?: {
     fromQueue?: boolean;
     onAccepted?: (info: {
@@ -3894,6 +3895,7 @@ export class AgentSessionManager {
             autoApproveWrites: isMuseSandbox,
             sandboxExec: isMuseSandbox,
             isSubagent: session.sessionType === "sub",
+            isAutoWakeup: trigger !== "user",
             redactPromptInsteadOfThrow: trigger === "subagent",
             requestSessionTitle: Boolean(museTitlePlaceholder),
             onSendStarted: () => {
@@ -5459,6 +5461,9 @@ export class AgentSessionManager {
           text: rt.text,
           error: rt.error,
           durationMs,
+          trigger: params.trigger,
+          toolCount: rt.tools.length,
+          isStaleCleanupWakeup: Boolean(params.isStaleCleanupWakeup),
         });
       } else if (launchedFollowup && session.sessionType === "sub") {
         this.taskServices?.subagentManager?.onSubagentStateChanged(session);

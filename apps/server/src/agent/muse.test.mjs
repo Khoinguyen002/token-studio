@@ -3445,6 +3445,7 @@ test("muse ask_devops: combined deploy validation, instructions alias, async sta
       await new Promise((r) => setTimeout(r, Math.min(timeoutMs, 25)));
       return { ...job };
     },
+    markJobObserved() {},
   };
 
   let turnHook = null;
@@ -4018,4 +4019,169 @@ test("muse-mcp: node_grep, node_glob, node_tree, node_list resolve subdir and si
     return { threadId: "t-nested-prefix-paths", text: "ok" };
   });
   await nestedHarness.runTurn({ base: "demo", sf: makeSf(nestedFiles) });
+});
+
+test("muse cleanMessageMode: surfaces open todos on auto-wakeup, unchanged-contextVersion tool call, studio_get_context top/ETag, and reserves wrap-up budget past 120 calls", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "ts-muse-todos-wrap-"));
+  const projDir = path.join(dir, "proj");
+  mkdirSync(projDir, { recursive: true });
+  writeFileSync(path.join(projDir, "a.txt"), "alpha\n", "utf8");
+  const { openStudioDatabase } = await import("../../dist/db/database.js");
+  const db = openStudioDatabase(path.join(dir, "studio.db"));
+
+  let openTodos = 2;
+  const capturedPrompts = [];
+  let turnHook = async () => ({ threadId: "t-cm-1", text: "ok" });
+  const service = new MuseService({
+    configDir: dir,
+    db,
+    token: "legacy_tok_0123456789abcdef0123456789",
+    allowedHostSet: new Set([HOST]),
+    sf: { fsRequest: async () => ({ ok: false, error: "unused" }) },
+    todoMcpServer: {
+      invokeTool: async (_ctx, name) => {
+        if (name === "todo_write") {
+          openTodos = 0;
+          return { isError: false, content: [{ type: "text", text: JSON.stringify({ ok: true, summary: { open: 0, done: 2 } }) }] };
+        }
+        return { isError: false, content: [{ type: "text", text: JSON.stringify({ summary: { open: openTodos } }) }] };
+      },
+    },
+    transportFactory: () => ({
+      isConnected: () => true,
+      async reload() {},
+      async test() { return { ok: true, vmIdPrefix: "chrome-cdp", latencyMs: 1, error: null }; },
+      async runTurn(req, cb) {
+        capturedPrompts.push(req.prompt);
+        return turnHook(req, cb);
+      },
+      close() {},
+    }),
+  });
+  const app = new Hono();
+  service.registerApiRoutes(app);
+  app.all("/muse-mcp", (c) => service.handleMcpRequest(c));
+  const mcpCall = (token, id, name, args = {}) =>
+    app.request("/muse-mcp", {
+      method: "POST",
+      headers: { host: HOST, "content-type": "application/json", authorization: `Bearer ${token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } }),
+    }).then((r) => r.json());
+
+  try {
+    const created = await (
+      await app.request("/api/muse/accounts", {
+        method: "POST",
+        headers: { host: HOST, "content-type": "application/json" },
+        body: JSON.stringify({ label: "CleanTodo", transport: "chrome-cdp", cdpUrl: "http://127.0.0.1:9240" }),
+      })
+    ).json();
+    const accId = created.account.id;
+    const tok = (
+      await (await app.request(`/api/muse/accounts/${accId}/token/reveal`, { method: "POST", headers: { host: HOST } })).json()
+    ).token;
+    const fakeSf = {
+      fsRequest: async (_node, req) => {
+        if (req.op === "read") {
+          return { ok: true, content_b64: readFileSync(path.join(projDir, "a.txt")).toString("base64"), size: 6 };
+        }
+        return { ok: false, error: "unsupported" };
+      },
+    };
+    const todosBlock = '[ACTIVE TODO CHECKLIST (0/2 done, 2 open)]\n- [ ] t1: Finish UI (pending)\nUpdate via `todo_write` on connector `k-studio` (`mode="merge"`, with `leaseToken`).';
+    const baseInput = {
+      sessionId: "s-cm",
+      accountId: accId,
+      node: "vps",
+      base: "proj",
+      projectId: "p-cm",
+      projectName: "CleanProj",
+      fullSystemPromptContext: "SYS",
+      fullWorkspaceSkillsContext: "SKILLS",
+      todosContext: todosBlock,
+      writable: false,
+      sf: fakeSf,
+      emit: () => {},
+      signal: AbortSignal.timeout(5000),
+    };
+
+    // Turn 1 (user): prompt stays 100% clean; studio_get_context puts todos before mode & returns todos on ETag hit
+    let ctxVersion = "";
+    turnHook = async () => {
+      const ctx1 = await mcpCall(tok, 1, "studio_get_context");
+      const rawText = ctx1.result.content[0].text;
+      const parsed = JSON.parse(rawText);
+      ctxVersion = parsed.contextVersion;
+      const keys = Object.keys(parsed);
+      assert.ok(keys.indexOf("todos") > -1 && keys.indexOf("todos") < keys.indexOf("mode"), `expected todos before mode, got ${keys.join(",")}`);
+      const ctxEtag = await mcpCall(tok, 2, "studio_get_context", { ifNoneMatch: ctxVersion });
+      const etagParsed = JSON.parse(ctxEtag.result.content[0].text);
+      assert.equal(etagParsed.changed, false);
+      assert.match(etagParsed.todos, /ACTIVE TODO CHECKLIST/);
+      assert.doesNotMatch(etagParsed.todos, /leaseToken/);
+      return { threadId: "t-cm-1", text: "ok" };
+    };
+    await service.runTurn({ ...baseInput, turnId: "turn-cm-1", prompt: "hello user", isAutoWakeup: false });
+    assert.equal(capturedPrompts[0], "hello user");
+
+    // Turn 2 (user, same contextVersion already read): first non-todo tool appends 1-time todo reminder; 2nd does not
+    turnHook = async () => {
+      const r1 = await mcpCall(tok, 3, "node_read", { path: "a.txt" });
+      assert.equal(r1.result.isError, false);
+      assert.equal(r1.result.content.length, 2);
+      assert.ok(JSON.parse(r1.result.content[0].text).content.includes("alpha"));
+      assert.match(r1.result.content[1].text, /ACTIVE TODO CHECKLIST/);
+      assert.doesNotMatch(r1.result.content[1].text, /leaseToken/);
+      const r2 = await mcpCall(tok, 4, "node_read", { path: "a.txt" });
+      assert.equal(r2.result.content.length, 1);
+      return { threadId: "t-cm-1", text: "ok" };
+    };
+    await service.runTurn({ ...baseInput, turnId: "turn-cm-2", externalSessionId: "t-cm-1", prompt: "follow up", isAutoWakeup: false });
+    assert.equal(capturedPrompts[1], "follow up");
+
+    // Turn 3 (user, todo_write first clears open todos so later tool calls don't get stale reminder)
+    turnHook = async () => {
+      const tw = await mcpCall(tok, 5, "todo_write", { mode: "merge", items: [{ id: "t1", status: "done" }] });
+      assert.equal(tw.result.isError, false);
+      const r3 = await mcpCall(tok, 6, "node_read", { path: "a.txt" });
+      assert.equal(r3.result.content.length, 1);
+      return { threadId: "t-cm-1", text: "ok" };
+    };
+    await service.runTurn({ ...baseInput, turnId: "turn-cm-3", externalSessionId: "t-cm-1", prompt: "close it", isAutoWakeup: false });
+
+    // Turn 4 (auto-wakeup): clean prompt gets clean open todos appended directly (zero leaseToken)
+    turnHook = async () => ({ threadId: "t-cm-1", text: "ok" });
+    await service.runTurn({ ...baseInput, turnId: "turn-cm-4", externalSessionId: "t-cm-1", prompt: "[SUBAGENT NOTIFICATION] Done", isAutoWakeup: true });
+    assert.match(capturedPrompts[3], /\[SUBAGENT NOTIFICATION\] Done/);
+    assert.match(capturedPrompts[3], /ACTIVE TODO CHECKLIST/);
+    assert.doesNotMatch(capturedPrompts[3], /leaseToken/);
+
+    // Turn 5: regular cap 120, reserved +10 wrap-up budget for todo_write / studio_get_context up to 130
+    turnHook = async () => {
+      for (let i = 0; i < 120; i++) {
+        const res = await mcpCall(tok, 100 + i, "node_read", { path: "a.txt" });
+        assert.equal(res.result.isError, false, `regular call ${i + 1} should succeed`);
+      }
+      const blocked = await mcpCall(tok, 300, "node_read", { path: "a.txt" });
+      assert.equal(blocked.result.isError, true);
+      assert.match(blocked.result.content[0].text, /120/);
+      assert.match(blocked.result.content[0].text, /todo_write/);
+
+      const wrapTodo = await mcpCall(tok, 301, "todo_write", { mode: "merge", items: [{ id: "t1", status: "done" }] });
+      assert.equal(wrapTodo.result.isError, false);
+      for (let i = 0; i < 9; i++) {
+        const wrapCtx = await mcpCall(tok, 310 + i, "studio_get_context");
+        assert.equal(wrapCtx.result.isError, false, `wrap-up call ${i + 2} should succeed`);
+      }
+      const overAll = await mcpCall(tok, 330, "studio_get_context");
+      assert.equal(overAll.result.isError, true);
+      assert.match(overAll.result.content[0].text, /130/);
+      return { threadId: "t-cm-1", text: "ok" };
+    };
+    await service.runTurn({ ...baseInput, turnId: "turn-cm-5", externalSessionId: "t-cm-1", prompt: "budget test", isAutoWakeup: false });
+  } finally {
+    await service.closeAll();
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

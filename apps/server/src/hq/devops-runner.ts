@@ -16,6 +16,7 @@ import { evaluateDeployScope } from "./approval-service.js";
 import type { ProjectWriteLockManager } from "./lock-manager.js";
 import { isTokenStudioProject, type HqRegistryService } from "./registry.js";
 import type { GracefulRestartController } from "./restart-controller.js";
+import type { WakeupDispatcher } from "../tasks/wakeup-dispatcher.js";
 
 export interface DevOpsSessionHost {
   runTurn: AgentSessionManager["runTurn"];
@@ -64,6 +65,9 @@ export interface DevOpsJobSnapshot {
 interface InternalDevOpsJob {
   jobId: string;
   projectId: string;
+  projectName: string;
+  callerSessionId?: string;
+  resultObservedByCaller: boolean;
   action: HqDevOpsAction;
   startedAt: number;
   finishedAt?: number;
@@ -331,6 +335,7 @@ export class DevOpsRunner {
       logStore?: Pick<LogStore, "getSessionContextStats">;
       loggerBus?: LoggerBus;
       restartController?: GracefulRestartController;
+      wakeupDispatcher?: Pick<WakeupDispatcher, "enqueueDevOpsFinished" | "consumeDevOpsNotifications">;
     },
   ) {}
 
@@ -430,9 +435,13 @@ export class DevOpsRunner {
       return { started: false, alreadyRunning: true, job: { ...existing, alreadyRunning: true } };
     }
     const jobId = `devops-${crypto.randomUUID().slice(0, 12)}`;
+    const projectName = this.repo.getProject(input.projectId)?.name ?? input.projectId;
     const job: InternalDevOpsJob = {
       jobId,
       projectId: input.projectId,
+      projectName,
+      callerSessionId: input.callerSessionId,
+      resultObservedByCaller: false,
       action: input.action,
       startedAt: Date.now(),
       status: "running",
@@ -441,12 +450,32 @@ export class DevOpsRunner {
     this.jobs.set(jobId, job);
     this.activeJobByNode.set(nodeKey, jobId);
 
+    const maybeNotifyCaller = (snap: DevOpsJobSnapshot) => {
+      if (!job.callerSessionId || job.resultObservedByCaller || job.callerSessionId === snap.devopsSessionId || snap.status === "running" || snap.status === "pending_restart" || snap.restartScheduled || this.opts.restartController?.isDrainingOrRestarting()) return;
+      this.opts.wakeupDispatcher?.enqueueDevOpsFinished({
+        callerSessionId: job.callerSessionId,
+        jobId: snap.jobId,
+        projectId: snap.projectId,
+        projectName: job.projectName,
+        action: snap.action,
+        status: snap.status,
+        durationMs: snap.elapsedMs,
+        summary: snap.summary,
+        sha: snap.sha,
+        restarted: snap.restarted,
+        restartScheduled: snap.restartScheduled,
+        pendingRestartId: snap.pendingRestartId,
+      });
+    };
+
     job.promise = this.dispatch(input)
       .then((res) => {
         job.result = res;
         job.status = res.status;
         job.finishedAt = Date.now();
-        return this.toSnapshot(job);
+        const snap = this.toSnapshot(job);
+        maybeNotifyCaller(snap);
+        return snap;
       })
       .catch((err) => {
         const msg = err instanceof Error ? err.message : String(err);
@@ -459,7 +488,9 @@ export class DevOpsRunner {
         };
         job.status = "failed";
         job.finishedAt = Date.now();
-        return this.toSnapshot(job);
+        const snap = this.toSnapshot(job);
+        maybeNotifyCaller(snap);
+        return snap;
       })
       .finally(() => {
         if (this.activeJobByNode.get(nodeKey) === jobId) {
@@ -471,10 +502,23 @@ export class DevOpsRunner {
     return { started: true, alreadyRunning: false, job: this.toSnapshot(job) };
   }
 
-  async waitJob(jobId: string, timeoutMs: number): Promise<DevOpsJobSnapshot | null> {
+  markJobObserved(jobId: string, callerSessionId?: string): void {
+    const job = this.jobs.get(jobId);
+    if (!job || job.status === "running") return;
+    if (!callerSessionId || !job.callerSessionId || job.callerSessionId === callerSessionId) {
+      job.resultObservedByCaller = true;
+    }
+    const targetSessionId = callerSessionId ?? job.callerSessionId;
+    if (targetSessionId) {
+      this.opts.wakeupDispatcher?.consumeDevOpsNotifications(targetSessionId, jobId);
+    }
+  }
+
+  async waitJob(jobId: string, timeoutMs: number, observerSessionId?: string): Promise<DevOpsJobSnapshot | null> {
     const job = this.jobs.get(jobId);
     if (!job) return null;
     if (job.status !== "running" || timeoutMs <= 0) {
+      if (job.status !== "running" && observerSessionId) this.markJobObserved(jobId, observerSessionId);
       return this.toSnapshot(job);
     }
     let timer: ReturnType<typeof setTimeout> | null = null;
@@ -488,6 +532,7 @@ export class DevOpsRunner {
     } finally {
       if (timer) clearTimeout(timer);
     }
+    if (job.status !== "running" && observerSessionId) this.markJobObserved(jobId, observerSessionId);
     return this.toSnapshot(job);
   }
 

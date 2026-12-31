@@ -55,6 +55,21 @@ export type PendingWakeupItem =
       message: string;
       messageKind: "info" | "blocked";
       turnSeq?: number;
+    }
+  | {
+      kind: "devops_finished";
+      timestamp: number;
+      jobId: string;
+      projectId: string;
+      projectName: string;
+      action: string;
+      status: "completed" | "failed" | "aborted" | "conflict";
+      durationMs: number;
+      summary: string;
+      sha?: string;
+      restarted?: boolean;
+      restartScheduled?: boolean;
+      pendingRestartId?: string;
     };
 
 export interface WakeupHost {
@@ -74,6 +89,7 @@ export interface WakeupHost {
     permissionMode: PermissionMode;
     apiKey: string;
     globalSystemPrompt?: string;
+    isStaleCleanupWakeup?: boolean;
   }): Promise<void>;
   broadcast(event: StudioEvent): void;
 }
@@ -82,15 +98,21 @@ function formatWakeupItems(items: PendingWakeupItem[]): string {
   const hasOnlySubagent = items.every(
     (it) => it.kind === "subagent_finished" || it.kind === "subagent_message",
   );
+  const hasOnlyDevOps = items.every((it) => it.kind === "devops_finished");
   const sections: string[] = hasOnlySubagent
     ? [
         "[SUBAGENT NOTIFICATION]",
         "The following update(s) arrived from your spawned subagent(s):",
       ]
-    : [
-        "[BACKGROUND TASK / SCHEDULE NOTIFICATION]",
-        "The following asynchronous event(s) arrived while idle:",
-      ];
+    : hasOnlyDevOps
+      ? [
+          "[DEVOPS NOTIFICATION]",
+          "The following @devops job(s) finished while idle:",
+        ]
+      : [
+          "[BACKGROUND TASK / SCHEDULE NOTIFICATION]",
+          "The following asynchronous event(s) arrived while idle:",
+        ];
 
   for (const item of items) {
     if (item.kind === "task_finished") {
@@ -135,6 +157,20 @@ function formatWakeupItems(items: PendingWakeupItem[]): string {
         }${item.turnSeq ? ` | Turn #${item.turnSeq}` : ""}`,
         `- Message:\n${item.message}`,
       );
+    } else if (item.kind === "devops_finished") {
+      const dur = `${(item.durationMs / 1000).toFixed(1)}s`;
+      const trimmedSummary = item.summary.trim();
+      const clipped = trimmedSummary.length > 4000 ? `${trimmedSummary.slice(0, 4000)}\n…(truncated — call ask_devops(action="status", jobId="${item.jobId}") for details)` : trimmedSummary;
+      const extras = [
+        item.sha ? `SHA: \`${item.sha}\`` : "",
+        item.restarted ? "restarted: true" : "",
+        item.restartScheduled ? `restartScheduled: true${item.pendingRestartId ? ` (${item.pendingRestartId})` : ""}` : "",
+      ].filter(Boolean);
+      sections.push(
+        `\n### @devops Job Finished: ${item.jobId} (${item.action} on ${item.projectName})`,
+        `- Status: ${item.status} | Duration: ${dur}${extras.length > 0 ? ` | ${extras.join(" | ")}` : ""}`,
+        clipped ? `- Summary:\n${clipped}` : "- Summary: (empty)",
+      );
     } else {
       const j = item.job;
       sections.push(
@@ -163,6 +199,7 @@ export class WakeupDispatcher {
     Array<Extract<PendingWakeupItem, { kind: "subagent_message" }>>
   >();
   private readonly seenTaskCompletions = new Map<string, Set<string>>();
+  private readonly seenDevOpsCompletions = new Map<string, Set<string>>();
   private readonly acknowledgedSubagentTurnSeq = new Map<string, number>();
   private readonly flushTimers = new Map<string, NodeJS.Timeout>();
   private readonly flushWindowFirstAt = new Map<string, number>();
@@ -265,9 +302,11 @@ export class WakeupDispatcher {
   }
 
   private filterStaleItems(parentSessionId: string, items: PendingWakeupItem[]): PendingWakeupItem[] {
-    const seen = this.seenTaskCompletions.get(parentSessionId);
+    const seenTasks = this.seenTaskCompletions.get(parentSessionId);
+    const seenDevOps = this.seenDevOpsCompletions.get(parentSessionId);
     return items.filter((item) => {
-      if (item.kind === "task_finished") return !seen?.has(item.task.id);
+      if (item.kind === "task_finished") return !seenTasks?.has(item.task.id);
+      if (item.kind === "devops_finished") return !seenDevOps?.has(item.jobId);
       return !this.isSubagentItemStale(parentSessionId, item);
     });
   }
@@ -400,6 +439,46 @@ export class WakeupDispatcher {
    * Prunes pending background-task wakeup items (`task_finished` / `task_pattern`)
    * once the agent or user has observed completion or killed the task.
    */
+  enqueueDevOpsFinished(params: {
+    callerSessionId: string;
+    jobId: string;
+    projectId: string;
+    projectName: string;
+    action: string;
+    status: "completed" | "failed" | "aborted" | "conflict";
+    durationMs: number;
+    summary: string;
+    sha?: string;
+    restarted?: boolean;
+    restartScheduled?: boolean;
+    pendingRestartId?: string;
+  }): void {
+    if (this.seenDevOpsCompletions.get(params.callerSessionId)?.has(params.jobId)) return;
+    this.pushItem(params.callerSessionId, {
+      kind: "devops_finished",
+      timestamp: Date.now(),
+      jobId: params.jobId,
+      projectId: params.projectId,
+      projectName: params.projectName,
+      action: params.action,
+      status: params.status,
+      durationMs: params.durationMs,
+      summary: params.summary,
+      ...(params.sha ? { sha: params.sha } : {}),
+      ...(params.restarted !== undefined ? { restarted: params.restarted } : {}),
+      ...(params.restartScheduled !== undefined ? { restartScheduled: params.restartScheduled } : {}),
+      ...(params.pendingRestartId ? { pendingRestartId: params.pendingRestartId } : {}),
+    });
+  }
+
+  consumeDevOpsNotifications(sessionId: string, jobId: string): number {
+    const seen = this.seenDevOpsCompletions.get(sessionId) ?? new Set<string>();
+    seen.add(jobId);
+    if (seen.size > 256) seen.delete(seen.values().next().value!);
+    this.seenDevOpsCompletions.set(sessionId, seen);
+    return this.prunePendingItems(sessionId, (item) => item.kind === "devops_finished" && item.jobId === jobId);
+  }
+
   consumeTaskNotifications(
     sessionId: string,
     taskId: string,
@@ -576,6 +655,7 @@ export class WakeupDispatcher {
 
   clearSession(sessionId: string): void {
     this.seenTaskCompletions.delete(sessionId);
+    this.seenDevOpsCompletions.delete(sessionId);
     const t = this.flushTimers.get(sessionId);
     if (t) {
       clearTimeout(t);
@@ -611,6 +691,7 @@ export class WakeupDispatcher {
     this.pendingBySession.clear();
     this.passiveSubagentMessages.clear();
     this.seenTaskCompletions.clear();
+    this.seenDevOpsCompletions.clear();
     this.acknowledgedSubagentTurnSeq.clear();
     this.activeCronJobIds.clear();
     this.inflightCronJobsBySession.clear();
@@ -745,6 +826,22 @@ export class WakeupDispatcher {
       : hasSubagent
         ? "subagent"
         : "wakeup";
+    let isStaleCleanupWakeup = false;
+    if (session.sessionType === "sub" && trigger === "wakeup" && batch.length > 0) {
+      const latestTurn = this.repo.getSessionWithTurns(sessionId, { turnLimit: 1 })?.turns.at(-1);
+      if (latestTurn && latestTurn.status === "completed" && typeof latestTurn.finishedAt === "number") {
+        isStaleCleanupWakeup = batch.every(
+          (item) =>
+            item.kind === "task_finished" &&
+            item.task.status === "completed" &&
+            item.task.exitCode === 0 &&
+            Boolean(item.task.originTurnId) &&
+            item.task.originTurnId === latestTurn.id &&
+            typeof item.task.finishedAt === "number" &&
+            item.task.finishedAt <= latestTurn.finishedAt!,
+        );
+      }
+    }
 
     let delivered = false;
     try {
@@ -758,6 +855,7 @@ export class WakeupDispatcher {
         permissionMode: session.permissionMode,
         apiKey: defaults?.apiKey ?? "",
         globalSystemPrompt: defaults?.globalSystemPrompt,
+        ...(isStaleCleanupWakeup ? { isStaleCleanupWakeup: true } : {}),
       });
       delivered = true;
       return true;

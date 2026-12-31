@@ -2502,3 +2502,120 @@ test("WakeupDispatcher.setPaused logs deduped wakeup.paused warning via bus", as
     env.cleanup();
   }
 });
+
+test("WakeupDispatcher: flags stale same-turn exitCode=0 cleanup wakeups on subagents and preserves fresh/non-zero ones", async () => {
+  const env = createTestEnv();
+  const sm = new ScheduleManager({ repo: env.repo });
+  const sub = env.repo.createSession({
+    kind: "conversation",
+    projectId: null,
+    workDir: env.workDir,
+    isScratch: false,
+    title: "Worker Sub",
+    adapterId: "codex-openai",
+    model: "gpt-6.3-astra",
+    permissionMode: "acceptEdits",
+    sessionType: "sub",
+    parentSessionId: env.session.id,
+    subagentRole: "Worker",
+  });
+  const t0 = Date.now() - 5000;
+  const turn = env.repo.createTurn({
+    id: "sub-turn-stale-1",
+    sessionId: sub.id,
+    prompt: "verify ui",
+    adapterId: "codex-openai",
+    model: "gpt-6.3-astra",
+    permissionMode: "acceptEdits",
+    trigger: "subagent",
+    status: "running",
+    startedAt: t0,
+  });
+  const finishedTurnAt = t0 + 2000;
+  env.repo.finishTurn(turn.id, { thinking: "", text: "done", tools: [], blocks: [], permissions: [], status: "completed", finishedAt: finishedTurnAt, durationMs: 2000 });
+
+  const calls = [];
+  const wd = new WakeupDispatcher({
+    repo: env.repo,
+    scheduleManager: sm,
+    coalesceMs: 10,
+    host: {
+      isSessionBusy: () => false,
+      isQueuePaused: () => false,
+      clearQueuePaused: () => {},
+      hasQueuedMessages: () => false,
+      getRuntimeDefaultsSafe: () => ({ apiKey: "" }),
+      runWakeupTurn: async (p) => { calls.push(p); },
+      broadcast: () => {},
+    },
+  });
+
+  try {
+    // Same-turn task completed before turn ended with exitCode=0 -> stale cleanup
+    wd.enqueueTaskFinished({
+      id: "task_stale_1",
+      sessionId: sub.id,
+      originTurnId: turn.id,
+      kind: "command",
+      summary: "preview",
+      command: "node mock.cjs",
+      cwd: env.workDir,
+      tty: false,
+      status: "completed",
+      exitCode: 0,
+      wakeOnExit: true,
+      patternMatched: false,
+      logBytes: 0,
+      startedAt: t0 + 100,
+      finishedAt: finishedTurnAt - 50,
+    }, "");
+    await waitUntil(() => calls.length === 1, 3000);
+    assert.equal(calls[0].isStaleCleanupWakeup, true);
+
+    // Task finished AFTER turn ended -> NOT stale
+    wd.enqueueTaskFinished({
+      id: "task_fresh_2",
+      sessionId: sub.id,
+      originTurnId: turn.id,
+      kind: "command",
+      summary: "build",
+      command: "pnpm build",
+      cwd: env.workDir,
+      tty: false,
+      status: "completed",
+      exitCode: 0,
+      wakeOnExit: true,
+      patternMatched: false,
+      logBytes: 10,
+      startedAt: t0 + 100,
+      finishedAt: finishedTurnAt + 500,
+    }, "ok");
+    await waitUntil(() => calls.length === 2, 3000);
+    assert.ok(!calls[1].isStaleCleanupWakeup);
+
+    // Non-zero exitCode -> NOT stale
+    wd.enqueueTaskFinished({
+      id: "task_fail_3",
+      sessionId: sub.id,
+      originTurnId: turn.id,
+      kind: "command",
+      summary: "preview crash",
+      command: "node mock.cjs",
+      cwd: env.workDir,
+      tty: false,
+      status: "failed",
+      exitCode: 1,
+      wakeOnExit: true,
+      patternMatched: false,
+      logBytes: 10,
+      startedAt: t0 + 100,
+      finishedAt: finishedTurnAt - 50,
+    }, "boom");
+    await waitUntil(() => calls.length === 3, 3000);
+    assert.ok(!calls[2].isStaleCleanupWakeup);
+  } finally {
+    wd.disposeAll();
+    sm.shutdownAll();
+    env.cleanup();
+  }
+});

@@ -2624,6 +2624,7 @@ export interface MuseRunInput {
   autoApproveWrites?: boolean;
   sandboxExec?: boolean;
   isSubagent?: boolean;
+  isAutoWakeup?: boolean;
   redactPromptInsteadOfThrow?: boolean;
   requestSessionTitle?: boolean;
   onSessionTitle?: (title: string) => boolean | void;
@@ -2683,6 +2684,7 @@ interface MuseLease {
   contextBundle: MuseTurnContextBundle;
   contextReadVersion: string | null;
   contextNudged: boolean;
+  todoNudged: boolean;
   onSessionTitle?: (title: string) => boolean | void;
   extMcpToken: string | null;
   taskMcpToken: string | null;
@@ -2715,8 +2717,9 @@ interface MuseLease {
 }
 
 const MAX_CONCURRENT_MCP_CALLS = 4;
-const MAX_MCP_CALLS_PER_TURN = 60;
-const CONTEXT_RECOVERY_BUDGET_EXTRA = 5;
+export const MAX_MCP_CALLS_PER_TURN = 120;
+export const RESERVED_WRAPUP_MCP_BUDGET = 10;
+const WRAPUP_BUDGET_TOOLS = new Set(["studio_get_context", "todo_list", "todo_write", "list_subagents", "send_to_subagent", "spawn_subagent", "read_subagent", "close_subagent", "ask_devops"]);
 const SUSPECT_ALLOWED_READONLY_TOOLS = new Set([
   "studio_get_context",
   "node_tree",
@@ -5793,6 +5796,7 @@ export class MuseService {
           contextBundle: initialContextBundle,
           contextReadVersion: null,
           contextNudged: false,
+          todoNudged: false,
           onSessionTitle: input.onSessionTitle,
           extMcpToken: null,
           taskMcpToken: null,
@@ -6056,8 +6060,17 @@ export class MuseService {
               // ignore title callback failure
             }
           };
+          const cleanTodosForWakeup =
+            isCleanMode && input.isAutoWakeup && sanitizedTodos
+              ? stripLeaseTokenHintsForCleanMode(sanitizedTodos)
+              : "";
+          if (cleanTodosForWakeup) {
+            lease.todoNudged = true;
+          }
           const musePrompt = isCleanMode
-            ? promptText
+            ? cleanTodosForWakeup
+              ? `${promptText}\n\n${cleanTodosForWakeup}\n(If any open checklist item above is now finished or changed by this update, call todo_write with mode="merge" before concluding.)`
+              : promptText
             : [
                 `[K Studio · project: ${projectName} · connector: k-studio · leaseToken: ${leaseToken}${modeTag}]`,
                 ...(includeModeInstruction ? [fullModeInstruction] : []),
@@ -6692,21 +6705,26 @@ export class MuseService {
           ),
         );
       }
-      const maxCallsForTool =
-        toolName === "studio_get_context"
-          ? MAX_MCP_CALLS_PER_TURN + CONTEXT_RECOVERY_BUDGET_EXTRA
-          : MAX_MCP_CALLS_PER_TURN;
+      const isWrapupTool = WRAPUP_BUDGET_TOOLS.has(toolName);
+      const maxCallsForTool = isWrapupTool
+        ? MAX_MCP_CALLS_PER_TURN + RESERVED_WRAPUP_MCP_BUDGET
+        : MAX_MCP_CALLS_PER_TURN;
       if (lease.totalMcpCalls >= maxCallsForTool) {
         this.loggerBus?.warn(
           "http",
           "muse.mcp.rate_limited",
           `Rejected Muse MCP "${toolName}" — exceeded MAX_MCP_CALLS_PER_TURN (${maxCallsForTool}).`,
         );
+        const remainingWrapup = MAX_MCP_CALLS_PER_TURN + RESERVED_WRAPUP_MCP_BUDGET - lease.totalMcpCalls;
+        const wrapupHint =
+          !isWrapupTool && remainingWrapup > 0
+            ? ` ${remainingWrapup} reserved wrap-up call(s) remain for todo_write, send_to_subagent, ask_devops, or studio_get_context.`
+            : "";
         return c.json(
           jsonRpcResult(
             id,
             mcpToolErr(
-              `Exceeded maximum MCP tool calls for this turn (limit: ${maxCallsForTool}).`,
+              `Exceeded maximum MCP tool calls for this turn (limit: ${maxCallsForTool}).${wrapupHint}`,
             ),
           ),
         );
@@ -6761,25 +6779,31 @@ export class MuseService {
           } else if (
             lease.cleanMessageMode &&
             toolName !== "studio_get_context" &&
-            toolName !== "studio_set_title" &&
-            !lease.contextNudged
+            toolName !== "studio_set_title"
           ) {
-            const curVer = lease.contextBundle.contextVersion;
-            const prevRead = lease.resolvedThreadId
-              ? this.lastReadContextByThread.get(`${lease.accountId}:${lease.resolvedThreadId}`)
-              : undefined;
-            if (lease.contextReadVersion !== curVer && prevRead !== curVer) {
-              lease.contextNudged = true;
-              result = {
-                ...result,
-                content: [
-                  {
-                    type: "text",
-                    text: "[K Studio Notice: Active workspace context/mode/rules changed — call studio_get_context to load current rules, mode, skills, and todos.]",
-                  },
-                  ...result.content,
-                ],
-              } as ReturnType<typeof mcpToolOk>;
+            const extraContent = [...result.content];
+            if (!lease.contextNudged) {
+              const curVer = lease.contextBundle.contextVersion;
+              const prevRead = lease.resolvedThreadId
+                ? this.lastReadContextByThread.get(`${lease.accountId}:${lease.resolvedThreadId}`)
+                : undefined;
+              if (lease.contextReadVersion !== curVer && prevRead !== curVer) {
+                lease.contextNudged = true;
+                extraContent.unshift({
+                  type: "text",
+                  text: "[K Studio Notice: Active workspace context/mode/rules changed — call studio_get_context to load current rules, mode, skills, and todos.]",
+                });
+              }
+            }
+            if (toolName !== "todo_list" && toolName !== "todo_write" && !lease.todoNudged && lease.contextBundle.todos) {
+              lease.todoNudged = true;
+              extraContent.push({
+                type: "text",
+                text: `${stripLeaseTokenHintsForCleanMode(lease.contextBundle.todos)}\nReminder: update/close completed items via todo_write (mode="merge") before concluding.`,
+              });
+            }
+            if (extraContent.length !== result.content.length) {
+              result = { ...result, content: extraContent } as ReturnType<typeof mcpToolOk>;
             }
           }
         }
@@ -6958,6 +6982,21 @@ export class MuseService {
           rawArgs,
         );
         if (combinedSignal.aborted) return errOut("Muse lease aborted.");
+        if (!res.isError) {
+          lease.todoNudged = true;
+          if (name === "todo_write") {
+            const firstText = res.content.find(
+              (item): item is { type: "text"; text: string } =>
+                Boolean(item) && typeof item === "object" && (item as { type?: unknown }).type === "text" && typeof (item as { text?: unknown }).text === "string",
+            );
+            if (firstText) {
+              try {
+                const parsedTodo = JSON.parse(firstText.text) as { summary?: { open?: number } };
+                if (parsedTodo?.summary?.open === 0) lease.contextBundle.todos = "";
+              } catch {}
+            }
+          }
+        }
         return this.sanitizeMcpBridgeResult(res);
       }
 
@@ -8436,14 +8475,16 @@ export class MuseService {
               ? (await this.hqDevOpsRunner.waitJob(
                   targetJob.jobId,
                   Math.min(parsed.data.waitSeconds ?? 15, 20) * 1_000,
+                  lease.sessionId,
                 )) ?? targetJob
               : targetJob;
+          if (snap.status !== "running") this.hqDevOpsRunner.markJobObserved(snap.jobId, lease.sessionId);
           return mcpToolOk(
             redactObjectDeep(
               snap.status === "running"
                 ? {
                     ...snap,
-                    nextStep: `Call ask_devops({ action: "status", jobId: "${snap.jobId}" }) to keep polling until completion.`,
+                    nextStep: `Still running — keep polling with ask_devops({ action: "status", jobId: "${snap.jobId}" }), or end your turn and K Studio will auto-wake you when @devops finishes.`,
                   }
                 : snap,
               this.redactContext,
@@ -8552,7 +8593,7 @@ export class MuseService {
             const activeJob = this.hqDevOpsRunner.getActiveJobForProject(lease.projectId);
             if (activeJob) {
               const waited =
-                (await this.hqDevOpsRunner.waitJob(activeJob.jobId, Math.min(15_000, maxInlineWaitMs))) ??
+                (await this.hqDevOpsRunner.waitJob(activeJob.jobId, Math.min(15_000, maxInlineWaitMs), lease.sessionId)) ??
                 activeJob;
               if (waited.status === "running") {
                 return mcpToolOk(
@@ -8560,8 +8601,8 @@ export class MuseService {
                     {
                       ...waited,
                       alreadyRunning: true,
-                      summary: `@devops đang bận chạy tác vụ trước đó (${waited.action}). Gọi ask_devops(action='status', jobId='${waited.jobId}') để theo dõi.`,
-                      nextStep: `Call ask_devops({ action: "status", jobId: "${waited.jobId}" }) until finished.`,
+                      summary: `@devops đang bận chạy tác vụ trước đó (${waited.action}). Gọi ask_devops(action='status', jobId='${waited.jobId}') để theo dõi hoặc kết thúc lượt để K Studio tự đánh thức.`,
+                      nextStep: `Call ask_devops({ action: "status", jobId: "${waited.jobId}" }) until finished, or end your turn and K Studio will auto-wake you when @devops finishes.`,
                     },
                     this.redactContext,
                   ),
@@ -8591,15 +8632,17 @@ export class MuseService {
                 ? (await this.hqDevOpsRunner.waitJob(
                     started.job.jobId,
                     Math.min(remainingWaitMs, maxInlineWaitMs),
+                    lease.sessionId,
                   )) ?? started.job
                 : started.job;
+          if (finalSnap.status !== "running") this.hqDevOpsRunner.markJobObserved(finalSnap.jobId, lease.sessionId);
 
           return mcpToolOk(
             redactObjectDeep(
               finalSnap.status === "running"
                 ? {
                     ...finalSnap,
-                    nextStep: `Still running — poll with ask_devops({ action: "status", jobId: "${finalSnap.jobId}" }) instead of re-calling ${parsed.data.action}.`,
+                    nextStep: `Still running — poll with ask_devops({ action: "status", jobId: "${finalSnap.jobId}" }) instead of re-calling ${parsed.data.action}, or end your turn and K Studio will auto-wake you when @devops finishes.`,
                   }
                 : finalSnap,
               this.redactContext,
@@ -8789,17 +8832,27 @@ export class MuseService {
           }
         };
 
+        const cleanHint = (s: string | undefined) =>
+          s && lease.cleanMessageMode ? stripLeaseTokenHintsForCleanMode(s) : s;
+        const cleanTodos = wants("todos") && bundle.todos ? cleanHint(bundle.todos) : undefined;
+
         if (includeAll && ifNoneMatch && ifNoneMatch === bundle.contextVersion) {
           recordFullRead();
+          if (cleanTodos) lease.todoNudged = true;
           return mcpToolOk({
             changed: false,
             contextVersion: bundle.contextVersion,
+            ...(cleanTodos ? { todos: cleanTodos } : {}),
           });
         }
 
         const projected: Record<string, unknown> = {
           project: { name: bundle.projectName },
         };
+        if (cleanTodos) {
+          projected.todos = cleanTodos;
+          lease.todoNudged = true;
+        }
         if (wants("mode")) {
           projected.mode = {
             permissionMode: bundle.permissionMode,
@@ -8814,8 +8867,6 @@ export class MuseService {
         if (wants("system_prompt") && bundle.systemPrompt) {
           projected.systemPrompt = bundle.systemPrompt;
         }
-        const cleanHint = (s: string | undefined) =>
-          s && lease.cleanMessageMode ? stripLeaseTokenHintsForCleanMode(s) : s;
         if ((wants("rules") || wants("skills")) && (bundle.workspaceSkills || bundle.activatedSkills)) {
           projected.workspaceSkills = cleanHint(bundle.workspaceSkills || undefined);
           projected.activatedSkills = cleanHint(bundle.activatedSkills || undefined);
@@ -8823,9 +8874,6 @@ export class MuseService {
         if (wants("mcp") && (bundle.mcpContext || bundle.activatedMcp)) {
           projected.mcpContext = cleanHint(bundle.mcpContext || undefined);
           projected.activatedMcp = cleanHint(bundle.activatedMcp || undefined);
-        }
-        if (wants("todos") && bundle.todos) {
-          projected.todos = cleanHint(bundle.todos);
         }
         if (wants("handover") && bundle.handover) {
           projected.handover = bundle.handover;
@@ -8849,6 +8897,7 @@ export class MuseService {
           return mcpToolOk({
             changed: false,
             contextVersion: effectiveVersion,
+            ...(cleanTodos ? { todos: cleanTodos } : {}),
           });
         }
 
