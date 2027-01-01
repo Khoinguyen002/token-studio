@@ -45,6 +45,7 @@ import {
   ArrowRight,
   ArrowUp,
   Bot,
+  Camera,
   Check,
   ChevronDown,
   FileCode2,
@@ -146,6 +147,7 @@ import {
   MuseAccountQuotaCircle,
 } from "../ui/QuotaCircle";
 import { TabRail } from "../ui/TabRail";
+import { CameraCaptureModal } from "./CameraCaptureModal";
 import { formatBytes, formatRelativeAgo } from "./formatters";
 import type { PreviewImageItem } from "./ImagePreviewModal";
 import { extractUserPromptHistory, stepPromptHistory } from "./input-history";
@@ -631,6 +633,7 @@ export const ChatComposer = memo(function ChatComposer({
     }
   }, [draft, subagentTarget]);
   const [dragActive, setDragActive] = useState(false);
+  const [cameraOpen, setCameraOpen] = useState(false);
   const [cursorPos, setCursorPos] = useState(0);
   const [slashDismissed, setSlashDismissed] = useState(false);
   const [slashHighlightIdx, setSlashHighlightIdx] = useState(0);
@@ -659,6 +662,20 @@ export const ChatComposer = memo(function ChatComposer({
   const editorRef = useRef<SlashTokenInputHandle | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const cameraInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Direct camera capture: touch devices and the Android app open the native
+  // camera through <input capture> (better optics/flash, and the WebView
+  // denies getUserMedia); desktop falls back to a webcam preview modal.
+  const openCamera = () => {
+    setOpenMenu(null);
+    const coarsePointer = window.matchMedia("(pointer: coarse)").matches;
+    if (isAndroidApp() || coarsePointer || !navigator.mediaDevices?.getUserMedia) {
+      cameraInputRef.current?.click();
+    } else {
+      setCameraOpen(true);
+    }
+  };
   const composerId = useId();
   const projectMenuId = `${composerId}-project`;
   const attachMenuId = `${composerId}-attach`;
@@ -3150,6 +3167,20 @@ export const ChatComposer = memo(function ChatComposer({
               e.target.value = "";
             }}
           />
+          {/* capture=environment: mobile browsers + Android app open the
+              rear camera directly instead of the photo picker. */}
+          <input
+            ref={cameraInputRef}
+            type="file"
+            accept="image/*"
+            capture="environment"
+            className="hidden"
+            onChange={(e) => {
+              const files = e.target.files ? Array.from(e.target.files) : [];
+              if (files.length > 0) onAddFiles(files);
+              e.target.value = "";
+            }}
+          />
 
           {subagentTarget && (
             <div className="px-3 pt-1.5 pb-1.5 border-b border-white/[0.06] bg-white/[0.02] flex flex-wrap items-center gap-1.5">
@@ -3318,7 +3349,7 @@ export const ChatComposer = memo(function ChatComposer({
 
           <div className="relative px-1.5 sm:px-2.5 pb-1.5 sm:pb-2.5 pt-1.5 sm:pt-1 flex items-center justify-between gap-1.5 sm:gap-2">
             <div className="flex-1 min-w-0 flex items-center gap-1">
-              {/* Attach menu: + opens separate image / file pickers */}
+              {/* Attach menu: + opens camera / image / file pickers */}
               <div ref={attachMenuRef} className="relative shrink-0">
                 <Button
                   ref={attachTriggerRef}
@@ -3327,8 +3358,8 @@ export const ChatComposer = memo(function ChatComposer({
                   aria-controls={openMenu === "attach" ? attachMenuId : undefined}
                   size="icon-md"
                   onClick={() => setOpenMenu((m) => (m === "attach" ? null : "attach"))}
-                  title="Đính kèm ảnh hoặc file (hoặc dán bằng Cmd+V)"
-                  aria-label="Đính kèm ảnh hoặc file (hoặc dán bằng Cmd+V)"
+                  title="Chụp ảnh, đính kèm ảnh hoặc file (hoặc dán bằng Cmd+V)"
+                  aria-label="Chụp ảnh, đính kèm ảnh hoặc file (hoặc dán bằng Cmd+V)"
 
                   className={cn(
                     TOOLBAR_BTN,
@@ -3345,6 +3376,21 @@ export const ChatComposer = memo(function ChatComposer({
                 </Button>
                 {openMenu === "attach" && (
                   <div id={attachMenuId} role="menu" aria-label="Đính kèm" className="agy-pop-in origin-bottom-left absolute left-0 bottom-full mb-2 w-52 rounded-xl bg-agy-canvas border border-white/[0.12] shadow-[0_12px_32px_rgba(0,0,0,0.55)] p-1 z-40 space-y-px">
+                    <Button
+                      role="menuitem"
+                      variant="bare"
+                      size="auto"
+                      fullWidth
+                      align="start"
+                      onClick={openCamera}
+                      className="px-2.5 py-2 text-left gap-2.5 text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
+                    >
+                      <Camera aria-hidden="true" className="w-4 h-4 shrink-0 text-amber-200/90" />
+                      <div className="flex-1 min-w-0 whitespace-normal">
+                        <div className="text-xs font-medium leading-tight">Chụp ảnh</div>
+                        <div className="text-[10px] text-zinc-500 mt-0.5">Mở camera chụp trực tiếp</div>
+                      </div>
+                    </Button>
                     <Button
                       role="menuitem"
                       variant="bare"
@@ -3489,6 +3535,18 @@ export const ChatComposer = memo(function ChatComposer({
                 </Button>
 
                 {adapterId === "muse" && isRunning && <MusePanel key={session.id} sessionId={session.id}/>}
+                <CameraCaptureModal
+                  open={cameraOpen}
+                  onClose={() => setCameraOpen(false)}
+                  onCapture={(file) => {
+                    setCameraOpen(false);
+                    onAddFiles([file]);
+                  }}
+                  onUploadFallback={() => {
+                    setCameraOpen(false);
+                    imageInputRef.current?.click();
+                  }}
+                />
                 <MuseSetupModal
                   open={museSetupOpen}
                   onClose={() => {

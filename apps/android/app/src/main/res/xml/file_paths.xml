@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- FileProvider roots: camera captures land in cacheDir/camera and are
+     handed to the camera app (write) and back to the WebView (read). -->
+<paths>
+    <cache-path name="camera" path="camera/" />
+</paths>

@@ -37,6 +37,7 @@ import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.view.ContentInfoCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -49,12 +50,15 @@ import com.google.firebase.messaging.FirebaseMessaging
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
     private lateinit var webView: WebView
     private var fileCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingCameraUri: Uri? = null
+    private var pendingCameraFile: File? = null
 
     @Volatile
     private var currentUrl: String? = null
@@ -310,6 +314,13 @@ class MainActivity : AppCompatActivity() {
             ): Boolean {
                 fileCallback?.onReceiveValue(null)
                 fileCallback = callback
+                // <input capture> ("Chụp ảnh"): open the system camera
+                // directly. createIntent() alone would only show the file
+                // picker, so capture needs an explicit IMAGE_CAPTURE intent.
+                // Falls through to the picker if no camera app can take it.
+                if (params.isCaptureEnabled && acceptsImage(params) && launchCameraCapture()) {
+                    return true
+                }
                 return try {
                     val intent = params.createIntent()
                     if (params.mode == FileChooserParams.MODE_OPEN_MULTIPLE) {
@@ -365,6 +376,84 @@ class MainActivity : AppCompatActivity() {
         } else {
             webView.loadUrl(BuildConfig.STUDIO_URL.trimEnd('/') + safePath)
         }
+    }
+
+    private fun acceptsImage(params: WebChromeClient.FileChooserParams): Boolean {
+        val types = params.acceptTypes?.filter { it.isNotBlank() }.orEmpty()
+        return types.isEmpty() || types.any {
+            it.equals("image/*", ignoreCase = true) ||
+                it.startsWith("image/", ignoreCase = true) ||
+                it == "*/*"
+        }
+    }
+
+    /**
+     * Launch the system camera writing into a FileProvider URI under
+     * cacheDir/camera. Returns false (caller falls back to the file picker)
+     * when no camera app resolves or the temp file cannot be created.
+     * No CAMERA permission: capture is delegated to the camera app.
+     */
+    private fun launchCameraCapture(): Boolean {
+        // Never delete a previous capture here: the WebView may not have
+        // read it yet (upload happens on send). Old captures live in
+        // cacheDir and are reclaimed by the OS.
+        pendingCameraUri = null
+        pendingCameraFile = null
+        return try {
+            val dir = File(cacheDir, "camera").apply { mkdirs() }
+            val file = File(dir, "camera-${System.currentTimeMillis()}.jpg")
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+            val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
+                putExtra(MediaStore.EXTRA_OUTPUT, uri)
+                addFlags(
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            }
+            // Some camera apps ignore the intent flags for EXTRA_OUTPUT;
+            // grant each resolved package explicitly (needs <queries>).
+            val resolved = packageManager.queryIntentActivities(
+                intent,
+                PackageManager.MATCH_DEFAULT_ONLY,
+            )
+            if (resolved.isEmpty()) {
+                file.delete()
+                return false
+            }
+            for (info in resolved) {
+                grantUriPermission(
+                    info.activityInfo.packageName,
+                    uri,
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            }
+            pendingCameraUri = uri
+            pendingCameraFile = file
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, REQ_CAMERA)
+            true
+        } catch (_: Exception) {
+            discardPendingCamera()
+            false
+        }
+    }
+
+    private fun discardPendingCamera() {
+        pendingCameraUri?.let { uri ->
+            try {
+                revokeUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            } catch (_: Exception) {
+                // Best-effort cleanup only.
+            }
+        }
+        pendingCameraFile?.delete()
+        pendingCameraUri = null
+        pendingCameraFile = null
     }
 
     private fun handleReceiveContent(payload: ContentInfoCompat): ContentInfoCompat? {
@@ -614,6 +703,28 @@ class MainActivity : AppCompatActivity() {
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == REQ_CAMERA) {
+            val uri = pendingCameraUri
+            val file = pendingCameraFile
+            pendingCameraUri = null
+            pendingCameraFile = null
+            // Some OEM camera apps report RESULT_CANCELED even after saving
+            // the photo, so a non-empty output file counts as success.
+            val result: Array<Uri>? =
+                if (uri != null && file != null && file.length() > 0 &&
+                    (resultCode == Activity.RESULT_OK || resultCode == Activity.RESULT_CANCELED)
+                ) {
+                    // Keep the file: the WebView reads it after this callback.
+                    // It lives in cacheDir, so the OS reclaims it eventually.
+                    arrayOf(uri)
+                } else {
+                    file?.delete()
+                    null
+                }
+            fileCallback?.onReceiveValue(result)
+            fileCallback = null
+            return
+        }
         if (requestCode == REQ_FILE) {
             val result: Array<Uri>? = if (resultCode == Activity.RESULT_OK && data != null) {
                 val clip = data.clipData
@@ -643,6 +754,7 @@ class MainActivity : AppCompatActivity() {
         const val KEY_TOKEN = "fcm_token"
         const val EXTRA_URL = "url"
         private const val REQ_FILE = 1001
+        private const val REQ_CAMERA = 1002
         private const val MAX_NATIVE_IMAGE_BYTES = 10 * 1024 * 1024
         private const val MAX_PENDING_PAYLOADS = 10
         private val IMAGE_MIME_TYPES = arrayOf("image/*")
