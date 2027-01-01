@@ -6252,6 +6252,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
     const terminalBgTaskIds = new Set<string>();
     const postBgReplyBaseline = new Map<string, string>();
     let lastMutationAt = Date.now();
+    let lastMcpActiveAt = 0;
     let lastSig = "";
     let lastStatusKey = "";
     let latestSnap: MuseDomSnapshot | null = null;
@@ -7416,12 +7417,18 @@ export class ChromeCdpMuseTransport implements MuseTransport {
       }
 
       const mcpActivity = cb.getMcpActivity?.() ?? { inFlight: 0, lastFinishedAt: 0 };
+      if (mcpActivity.inFlight > 0) {
+        lastMcpActiveAt = now;
+      }
+      const effectiveMcpLastAt =
+        mcpActivity.lastFinishedAt > 0 ? Math.min(mcpActivity.lastFinishedAt, now) : 0;
+      const lastActivityAt = Math.max(lastMutationAt, lastMcpActiveAt, effectiveMcpLastAt);
       if (
         !activePendingApproval &&
         anyBgTaskBusy &&
         !hasCurrentAssistant &&
         mcpActivity.inFlight === 0 &&
-        now - lastMutationAt >= this.bgTaskMaxWaitMs
+        now - lastActivityAt >= this.bgTaskMaxWaitMs
       ) {
         finishErr(new Error("Tác vụ nền của Muse (browser-task) chạy quá lâu không phản hồi."));
         return;
@@ -7431,7 +7438,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
         (anyGoalBusy || anyBannerBusy) &&
         !hasCurrentAssistant &&
         mcpActivity.inFlight === 0 &&
-        ((this.goalActivityMaxWaitMs > 0 && now - lastMutationAt >= this.goalActivityMaxWaitMs) ||
+        ((this.goalActivityMaxWaitMs > 0 && now - lastActivityAt >= this.goalActivityMaxWaitMs) ||
           (this.goalActivityHardCapMs > 0 &&
             goalWorkStartedAt > 0 &&
             now - goalWorkStartedAt >= this.goalActivityHardCapMs))
@@ -7469,7 +7476,7 @@ export class ChromeCdpMuseTransport implements MuseTransport {
         hasCurrentAssistant &&
         mcpActivity.inFlight === 0 &&
         this.goalActivityMaxWaitMs > 0 &&
-        now - lastMutationAt >= this.goalActivityMaxWaitMs;
+        now - lastActivityAt >= this.goalActivityMaxWaitMs;
       const hardCapGoalFallback =
         anyAsyncWorkBusy &&
         hasCurrentAssistant &&

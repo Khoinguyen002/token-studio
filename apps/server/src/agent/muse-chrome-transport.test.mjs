@@ -12867,5 +12867,435 @@ test("inline approval card detection, status emission, timeout guard, and baseli
   }
 });
 
+test("MCP activity refreshes bgTask/goal stall timers and idleGoalFallback without disabling genuine stall timeout", async () => {
+  async function runScenario({
+    tid,
+    accountId,
+    userId,
+    prompt,
+    transportOpts,
+    initialMcpState,
+    onDispatched,
+    runAssert,
+  }) {
+    const curUrl = `https://muse.ai/thread/${tid}`;
+    let bridgeToken = "";
+    let emitFn = null;
+    let latestSnap = null;
+    let mousePressed = false;
+    let mcpState = { ...initialMcpState };
+    const timers = [];
+    const schedule = (ms, fn) => {
+      const id = setTimeout(fn, ms);
+      timers.push(id);
+      return id;
+    };
+
+    const mkTurnSnap = (over = {}) => ({
+      bridgeToken,
+      url: curUrl,
+      path: `/thread/${tid}`,
+      threadId: tid,
+      routeKey: "thread",
+      slotState: "closed",
+      hasStop: false,
+      hasLogin: false,
+      connStatus: "",
+      unreadCount: 0,
+      statusPanelOpen: true,
+      activeGoalKeys: [],
+      activeGoalProgressSig: "",
+      hasBrowserBanner: false,
+      pendingApproval: null,
+      userItems: [],
+      assistantItems: [],
+      ...over,
+    });
+
+    const emitSnap = (over = {}) => {
+      latestSnap = mkTurnSnap(over);
+      emitFn?.("Runtime.bindingCalled", {
+        name: "__kstudio_dom_event",
+        payload: JSON.stringify(latestSnap),
+      });
+    };
+
+    const srv = await createFakeCdpServer({
+      getUrl: () => curUrl,
+      onCommand: (method, params, { emit }) => {
+        emitFn = emit;
+        if (method === "Runtime.evaluate") {
+          const expr = params.expression || "";
+          if (expr.includes("shellReady") && expr.includes("hasComposeBtn")) {
+            return {
+              result: {
+                value: {
+                  url: curUrl,
+                  path: `/thread/${tid}`,
+                  hasLogin: false,
+                  shellReady: true,
+                  hasTextarea: true,
+                  hasComposeBtn: false,
+                  routeKey: "thread",
+                  msgCount: 0,
+                  hasStop: false,
+                  connStatus: "",
+                },
+              },
+            };
+          }
+          if (
+            expr.includes("__kstudio_muse_bridge_cleanup") &&
+            !expr.includes("if (typeof window.__kstudio_muse_bridge_cleanup === 'function')")
+          ) {
+            const m = expr.match(/"bridgeToken":"([^"]+)"/);
+            if (m) bridgeToken = m[1];
+            latestSnap = mkTurnSnap();
+            return { result: { value: latestSnap } };
+          }
+          if (expr.includes("HTMLTextAreaElement.prototype")) {
+            return { result: { value: { ok: true, msgCount: 0, msgIds: [] } } };
+          }
+          if (expr.includes("__kstudio_wait_send_ready")) return { result: { value: true } };
+          if (expr.includes("__kstudio_check_send_accepted")) {
+            if (!mousePressed) {
+              return {
+                result: {
+                  value: {
+                    status: "pending",
+                    taMissing: false,
+                    msgCount: 0,
+                    msgIds: [],
+                    msgCountIncreased: false,
+                    slotOpen: true,
+                    sendEnabled: true,
+                    draftMatches: true,
+                    hasRect: true,
+                    x: 100,
+                    y: 100,
+                  },
+                },
+              };
+            }
+            return {
+              result: {
+                value: {
+                  status: "accepted",
+                  taMissing: false,
+                  msgCount: 1,
+                  msgIds: [userId],
+                  msgCountIncreased: true,
+                  slotOpen: false,
+                  sendEnabled: false,
+                  draftMatches: false,
+                  hasRect: false,
+                  x: 0,
+                  y: 0,
+                },
+              },
+            };
+          }
+          if (expr.includes("__kstudio_muse_snapshot")) {
+            return { result: { value: latestSnap } };
+          }
+          return { result: { value: false } };
+        }
+        if (method === "Input.dispatchMouseEvent" && params.type === "mousePressed") {
+          mousePressed = true;
+          const u = makeTestUserBubble(userId, prompt, 0);
+          schedule(15, () => {
+            onDispatched({
+              u,
+              emitSnap,
+              schedule,
+              setMcpState: (next) => {
+                mcpState = { ...next };
+              },
+            });
+          });
+          return {};
+        }
+        return {};
+      },
+    });
+
+    const transport = new ChromeCdpMuseTransport({
+      cdpUrl: srv.cdpUrl,
+      accountId,
+      existingThreadHydrateMs: 0,
+      bgTaskDiscoveryGraceMs: 0,
+      bgTaskPostCooldownMs: 30,
+      settleQuietMs: 30,
+      mcpPostToolCooldownMs: 30,
+      ...transportOpts,
+    });
+    try {
+      await runAssert(() =>
+        transport.runTurn(
+          { threadId: tid, prompt, signal: AbortSignal.timeout(4_000) },
+          { getMcpActivity: () => mcpState },
+        ),
+      );
+    } finally {
+      for (const id of timers) clearTimeout(id);
+      await transport.close();
+      await srv.close();
+    }
+  }
+
+  // 1. Exact Turn #3 replay: goalActivityMaxWaitMs must not fire right after a long MCP tool returns
+  await runScenario({
+    tid: "11111111-2222-4333-8444-555555555531",
+    accountId: "acc-mcp-goal",
+    userId: "u-mcp-1",
+    prompt: "run long tool",
+    transportOpts: { goalActivityMaxWaitMs: 180 },
+    initialMcpState: { inFlight: 1, lastFinishedAt: 0 },
+    onDispatched: ({ u, emitSnap, schedule, setMcpState }) => {
+      const frozenSnap = {
+        activeGoalKeys: ["dom-stop-task:0"],
+        userItems: [u],
+        assistantItems: [],
+      };
+      emitSnap(frozenSnap);
+      schedule(235, () => {
+        setMcpState({ inFlight: 0, lastFinishedAt: Date.now() });
+      });
+      schedule(250, () => {
+        emitSnap(frozenSnap);
+      });
+      schedule(315, () => {
+        emitSnap({
+          activeGoalKeys: [],
+          userItems: [u],
+          assistantItems: [
+            {
+              id: "a-mcp-1",
+              turnId: "mt-mcp-1",
+              busy: false,
+              streaming: false,
+              domIndex: 1,
+              markdown: "Done after long tool",
+              imageSrcs: [],
+            },
+          ],
+        });
+      });
+      schedule(360, () => {
+        emitSnap({
+          activeGoalKeys: [],
+          userItems: [u],
+          assistantItems: [
+            {
+              id: "a-mcp-1",
+              turnId: "mt-mcp-1",
+              busy: false,
+              streaming: false,
+              domIndex: 1,
+              markdown: "Done after long tool",
+              imageSrcs: [],
+            },
+          ],
+        });
+      });
+    },
+    runAssert: async (run) => {
+      const res = await run();
+      assert.equal(res.text, "Done after long tool");
+      assert.equal(res.unfinishedBgWork, false);
+    },
+  });
+
+  // 2. Fast MCP call between snapshots (inFlight never observed > 0) refreshes timer, then genuine stall times out
+  let mcpFinishedAt = 0;
+  await runScenario({
+    tid: "11111111-2222-4333-8444-555555555532",
+    accountId: "acc-mcp-fast",
+    userId: "u-mcp-2",
+    prompt: "fast tool then stall",
+    transportOpts: { goalActivityMaxWaitMs: 180 },
+    initialMcpState: { inFlight: 0, lastFinishedAt: 0 },
+    onDispatched: ({ u, emitSnap, schedule, setMcpState }) => {
+      const frozenSnap = {
+        activeGoalKeys: ["dom-stop-task:0"],
+        userItems: [u],
+        assistantItems: [],
+      };
+      emitSnap(frozenSnap);
+      schedule(95, () => {
+        mcpFinishedAt = Date.now();
+        setMcpState({ inFlight: 0, lastFinishedAt: mcpFinishedAt });
+      });
+      schedule(205, () => {
+        emitSnap(frozenSnap);
+      });
+      schedule(325, () => {
+        emitSnap(frozenSnap);
+      });
+    },
+    runAssert: async (run) => {
+      await assert.rejects(run, /Tác vụ nền của Muse chạy quá lâu không phản hồi/);
+      assert.ok(mcpFinishedAt > 0);
+      assert.ok(
+        Date.now() - mcpFinishedAt >= 160,
+        `expected timeout only after post-MCP silence, got ${Date.now() - mcpFinishedAt}ms`,
+      );
+    },
+  });
+
+  // 3. Sibling bgTaskMaxWaitMs must not fire right after a long MCP tool returns
+  await runScenario({
+    tid: "11111111-2222-4333-8444-555555555533",
+    accountId: "acc-mcp-bg",
+    userId: "u-mcp-3",
+    prompt: "bg task with mcp",
+    transportOpts: { bgTaskMaxWaitMs: 180, bgTaskPostCooldownMs: 30 },
+    initialMcpState: { inFlight: 1, lastFinishedAt: 0 },
+    onDispatched: ({ u, emitSnap, schedule, setMcpState }) => {
+      const frozenSnap = {
+        userItems: [u],
+        assistantItems: [
+          {
+            id: "browser-task:mcp",
+            turnId: "mt-bg-mcp",
+            busy: true,
+            streaming: false,
+            isBgTask: true,
+            bgTaskState: "working",
+            domIndex: 1,
+            markdown: "",
+            imageSrcs: [],
+          },
+        ],
+      };
+      emitSnap(frozenSnap);
+      schedule(235, () => {
+        setMcpState({ inFlight: 0, lastFinishedAt: Date.now() });
+      });
+      schedule(250, () => {
+        emitSnap(frozenSnap);
+      });
+      schedule(315, () => {
+        emitSnap({
+          userItems: [u],
+          assistantItems: [
+            {
+              id: "browser-task:mcp",
+              turnId: "mt-bg-mcp",
+              busy: false,
+              streaming: false,
+              isBgTask: true,
+              bgTaskState: "terminal",
+              domIndex: 1,
+              markdown: "",
+              imageSrcs: [],
+            },
+            {
+              id: "a-bg-mcp",
+              turnId: "mt-bg-mcp",
+              busy: false,
+              streaming: false,
+              domIndex: 2,
+              markdown: "Bg task finished after MCP",
+              imageSrcs: [],
+            },
+          ],
+        });
+      });
+      schedule(365, () => {
+        emitSnap({
+          userItems: [u],
+          assistantItems: [
+            {
+              id: "browser-task:mcp",
+              turnId: "mt-bg-mcp",
+              busy: false,
+              streaming: false,
+              isBgTask: true,
+              bgTaskState: "terminal",
+              domIndex: 1,
+              markdown: "",
+              imageSrcs: [],
+            },
+            {
+              id: "a-bg-mcp",
+              turnId: "mt-bg-mcp",
+              busy: false,
+              streaming: false,
+              domIndex: 2,
+              markdown: "Bg task finished after MCP",
+              imageSrcs: [],
+            },
+          ],
+        });
+      });
+    },
+    runAssert: async (run) => {
+      const res = await run();
+      assert.equal(res.text, "Bg task finished after MCP");
+    },
+  });
+
+  // 4. Sibling idleGoalFallback must not settle early right after a long MCP tool returns
+  await runScenario({
+    tid: "11111111-2222-4333-8444-555555555534",
+    accountId: "acc-mcp-idle-fallback",
+    userId: "u-mcp-4",
+    prompt: "interim then long mcp",
+    transportOpts: { goalActivityMaxWaitMs: 180, settleQuietMs: 30, mcpPostToolCooldownMs: 30 },
+    initialMcpState: { inFlight: 1, lastFinishedAt: 0 },
+    onDispatched: ({ u, emitSnap, schedule, setMcpState }) => {
+      const interimBubble = {
+        id: "a-int-1",
+        turnId: "mt-idle-mcp",
+        busy: false,
+        streaming: false,
+        domIndex: 1,
+        markdown: "Đang chạy...",
+        imageSrcs: [],
+      };
+      const frozenSnap = {
+        activeGoalKeys: ["dom-stop-task:0"],
+        userItems: [u],
+        assistantItems: [interimBubble],
+      };
+      emitSnap(frozenSnap);
+      schedule(225, () => {
+        setMcpState({ inFlight: 0, lastFinishedAt: Date.now() });
+      });
+      schedule(270, () => {
+        emitSnap(frozenSnap);
+      });
+      const finalSnap = {
+        activeGoalKeys: [],
+        userItems: [u],
+        assistantItems: [
+          interimBubble,
+          {
+            id: "a-int-2",
+            turnId: "mt-idle-mcp",
+            busy: false,
+            streaming: false,
+            domIndex: 2,
+            markdown: "Xong hẳn rồi",
+            imageSrcs: [],
+          },
+        ],
+      };
+      schedule(325, () => {
+        emitSnap(finalSnap);
+      });
+      schedule(370, () => {
+        emitSnap(finalSnap);
+      });
+    },
+    runAssert: async (run) => {
+      const res = await run();
+      assert.equal(res.unfinishedBgWork, false);
+      assert.ok(res.text.includes("Xong hẳn rồi"), `unexpected final text: ${res.text}`);
+    },
+  });
+});
+
 
 
